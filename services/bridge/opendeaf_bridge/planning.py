@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from pathlib import Path
-from typing import Annotated, Literal, Sequence
+from typing import Annotated, Any, Literal, Sequence
 
 from pydantic import BaseModel, Field, StrictBool, StringConstraints
 
@@ -88,8 +89,172 @@ def _norm_apostrophes(text: str) -> str:
     return text.replace("’", "'").replace("‘", "'").replace("ʼ", "'")
 
 
+_DOSAGE_OR_FINANCIAL_RE = re.compile(
+    r"\b(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[-\s]+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+    r"hundred|thousand|million|dozen|half|quarter|double|triple|single|couple|few|several|extra|an?|\d+(?:[./]\d+)?)"
+    r"(?:\s+(?:of|an?))*\s+"
+    r"(?:milligrams?|micrograms?|grams?|millilit(?:er|re)s?|lit(?:er|re)s?|teaspoons?|tablespoons?|international\s+units?|"
+    r"mg|mcg|ug|\u00b5g|\u03bcg|ml|cc|iu|units?|pills?|tablets?|capsules?|drops?|puffs?|doses?|shots?|vials?|ampoules?|suppositor(?:y|ies)|patches?)\b|"
+    r"\b\d+(?:[./]\d+)?\s*(?:mg|mcg|ug|\u00b5g|\u03bcg|g|ml|cc|iu|u)\b|"
+    r"(?:\d+|[零〇一二兩两三四五六七八九十百千萬万半幾几]+)\s*[個个隻只支枝盒樽瓶包袋次份]?\s*(?:粒|片|丸|毫升|毫克|微克|公克|克|單位|单位|支針|支针|針|针|劑|剂|滴|匙|勺|膠囊|胶囊|藥水|药水)|"
+    r"(?:\$|HK\$|US\$|¥|€|£)\s*\d|\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:dollars?|hkd|usd|rmb|cny|eur|gbp)\b",
+    re.IGNORECASE,
+)
+
+
 def is_high_stakes_text(text: str) -> bool:
-    return bool(DANGER.search(_norm_apostrophes(unicodedata.normalize("NFKC", text))))
+    norm = _norm_apostrophes(unicodedata.normalize("NFKC", text))
+    return bool(DANGER.search(norm) or _DOSAGE_OR_FINANCIAL_RE.search(norm))
+
+
+_PROHIBITIVE_NEGATION_RE = re.compile(
+    r"唔好|咪|不要|別|别|不可|禁止|切勿|唔准|不准|"
+    r"(?<![A-Za-z])(?:do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|"
+    r"must\s+not|mustn't|never|cannot|can't|will\s+not|won't|refuse|stop|avoid|prohibit|forbid)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+_HIGH_CONSEQUENCE_DIRECTIVE_RE = re.compile(
+    r"必須|必须|一定要|危險|危险|小心|立即|馬上|马上|立刻|"
+    r"(?<![A-Za-z])(?:must|immediately|urgent|warning|caution|danger|right\s+now|asap)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _load_everyday_safe_vocab() -> tuple[frozenset[str], frozenset[str], frozenset[str], int]:
+    vocab_path = (
+        Path(__file__).resolve().parents[3]
+        / "packages"
+        / "safety-lexicon"
+        / "everyday-safe-vocab.json"
+    )
+    data = json.loads(vocab_path.read_text(encoding="utf-8"))
+    en_fn = frozenset(str(w).strip().lower() for w in data["en_function_words"])
+    en_fam = frozenset(str(w).strip().lower() for w in data["en_family_words"])
+    cjk = frozenset(str(t).strip() for t in data["cjk_safe_terms"] if str(t).strip())
+    max_cjk_len = max((len(t) for t in cjk), default=1)
+    return en_fn, en_fam, cjk, max_cjk_len
+
+
+_SAFE_EN_FN, _SAFE_EN_FAMILY, _SAFE_CJK_TERMS, _SAFE_CJK_MAX_LEN = _load_everyday_safe_vocab()
+_SAFE_EN_ALL = _SAFE_EN_FN | _SAFE_EN_FAMILY
+_SAFE_CHARS_RE = re.compile(r"^[\sA-Za-z'\u3400-\u9fff,.!?;:\-()、。，！？；：（）]+$")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
+_CJK_RUN_RE = re.compile(r"[\u3400-\u9fff]+")
+
+
+def estimate_neural_text_tokens(text: str, nmm_tags: Sequence[str] = ()) -> int:
+    """Conservative Qwen subword budget estimate aligned with runtime NMM tag prefixing."""
+    norm = _norm_apostrophes(unicodedata.normalize("NFKC", text)).strip()
+    if not norm:
+        return 0
+    tag_tokens = len(list(nmm_tags)) * 5
+    cjk_chars = len(re.findall(r"[\u3400-\u9fff]", norm))
+    latin_or_num_words = re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?", norm)
+    word_tokens = sum(max(1, math.ceil(len(w) / 6.0)) for w in latin_or_num_words)
+    return tag_tokens + math.ceil(cjk_chars * 1.5) + word_tokens
+
+
+def _is_verified_everyday_family_phrase(norm: str) -> bool:
+    if not norm or re.search(r"\d", norm) or not _SAFE_CHARS_RE.match(norm):
+        return False
+    latin_words = _LATIN_WORD_RE.findall(norm)
+    cjk_runs = _CJK_RUN_RE.findall(norm)
+    if not latin_words and not cjk_runs:
+        return False
+
+    has_content = False
+    for w in latin_words:
+        wl = w.lower()
+        if wl not in _SAFE_EN_ALL:
+            return False
+        if wl in _SAFE_EN_FAMILY:
+            has_content = True
+
+    for run in cjk_runs:
+        i = 0
+        n = len(run)
+        while i < n:
+            matched = False
+            for k in range(min(_SAFE_CJK_MAX_LEN, n - i), 0, -1):
+                if run[i : i + k] in _SAFE_CJK_TERMS:
+                    i += k
+                    matched = True
+                    has_content = True
+                    break
+            if not matched:
+                return False
+
+    return has_content
+
+
+def evaluate_neural_slg_eligibility(
+    text: str,
+    *,
+    sign_language: str,
+    nmm_tags: Sequence[str] = (),
+    supported_sign_languages: Sequence[str] = ("hksl", "csl", "asl"),
+    max_chars: int = 240,
+    max_tokens: int = 47,
+) -> dict[str, Any]:
+    """Fail-closed eligibility decision for approximate neural sign generation.
+
+    Blocks any medical/legal/financial/emergency/prohibitive turn first, then allows
+    approximate neural preview ONLY for verified everyday family phrases within limits.
+    """
+    norm = _norm_apostrophes(unicodedata.normalize("NFKC", text)).strip()
+    if not norm:
+        return {"eligible": False, "status": "caption_only", "is_high_stakes": False, "reason": "Empty caption."}
+
+    joined_tags = " ".join(nmm_tags)
+    cleaned_for_neg = (
+        CLAUSE_FINAL_MEI.sub("", A_NOT_A.sub("", norm))
+        .replace("唔該", "")
+        .replace("唔该", "")
+        .replace("唔好意思", "")
+    )
+    if (
+        is_high_stakes_text(norm)
+        or is_high_stakes_text(joined_tags)
+        or "[HEADSHAKE_NEG]" in nmm_tags
+        or _PROHIBITIVE_NEGATION_RE.search(cleaned_for_neg)
+        or _HIGH_CONSEQUENCE_DIRECTIVE_RE.search(norm)
+    ):
+        return {
+            "eligible": False,
+            "status": "blocked_high_stakes",
+            "is_high_stakes": True,
+            "reason": "OpenDeaf never synthesizes neural signs for medical, legal, financial, emergency, or prohibitive turns.",
+        }
+
+    sign_lang = sign_language.strip().lower()
+    if sign_lang not in {s.strip().lower() for s in supported_sign_languages}:
+        return {
+            "eligible": False,
+            "status": "unsupported_language",
+            "is_high_stakes": False,
+            "reason": f"Unsupported neural sign language {sign_language!r}; supported: {list(supported_sign_languages)}.",
+        }
+
+    est_tokens = estimate_neural_text_tokens(norm, nmm_tags)
+    if len(norm) > max_chars or est_tokens > max_tokens:
+        return {
+            "eligible": False,
+            "status": "input_too_long",
+            "is_high_stakes": False,
+            "reason": f"Caption exceeds neural preview limit ({len(norm)}/{max_chars} chars, ~{est_tokens}/{max_tokens} tokens).",
+        }
+
+    if not _is_verified_everyday_family_phrase(norm):
+        return {
+            "eligible": False,
+            "status": "caption_only",
+            "is_high_stakes": False,
+            "reason": "Caption only — approximate neural preview is limited to verified everyday family phrases.",
+        }
+
+    return {"eligible": True, "status": "ok", "is_high_stakes": False, "reason": ""}
 
 
 def merge_nmm_tags(base_tags: Sequence[Tag], extra_tags: Sequence[Tag] = ()) -> list[Tag]:

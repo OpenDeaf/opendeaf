@@ -1,31 +1,64 @@
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
+import math
 import os
 from typing import Annotated
 from urllib.parse import urlparse
+import weakref
 
+import anyio
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from .neural_runtime import (
+    InputTooLongError,
+    MAX_NEURAL_SLT_FRAMES,
+    MAX_NEURAL_TEXT_TOKENS,
+    SUPPORTED_NEURAL_SIGN_LANGUAGES,
+    UnsupportedSignLanguageError,
+    get_neural_runtime,
+    neural_backend,
+)
 from .planning import (
     ChatRequest,
+    Code,
     Label,
     PlanRequest,
     PlanResponse,
     SignPlan,
     Tag,
     Text,
+    evaluate_neural_slg_eligibility,
     is_high_stakes_text,
     local_plan,
     merge_nmm_tags,
 )
 
-app = FastAPI(title="OpenDeaf family bridge")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if os.getenv("OPENDEAF_NEURAL_PRELOAD", "").strip() == "1":
+        rt = get_neural_runtime()
+        if rt is not None:
+            rt.generate_slg(text="你好", sign_language="hksl", written_script="zh-Hant-HK", max_sign_steps=4, min_sign_steps=2)
+    yield
+
+
+def _cors_origins() -> list[str]:
+    raw = os.getenv("OPENDEAF_CORS_ORIGINS", "").strip()
+    if not raw:
+        return ["http://localhost:5173", "http://127.0.0.1:5173"]
+    return [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+
+
+app = FastAPI(title="OpenDeaf family bridge", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_cors_origins(),
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
 )
@@ -73,11 +106,16 @@ def asr_backend() -> str:
 
 
 @app.get("/api/health")
+@app.get("/health")
 def health():
     return {
         "status": "ok",
         "llm_backend": llm_backend(),
         "asr_backend": asr_backend(),
+        "neural_backend": neural_backend(),
+        "neural_supported_sign_languages": list(SUPPORTED_NEURAL_SIGN_LANGUAGES),
+        "neural_max_text_tokens": MAX_NEURAL_TEXT_TOKENS,
+        "neural_max_slt_frames": MAX_NEURAL_SLT_FRAMES,
         "supported_languages": {
             "spoken": ["yue", "zh", "en"],
             "sign": ["hksl", "csl", "asl", "family"],
@@ -321,3 +359,235 @@ async def transcribe(
         raise HTTPException(
             502, "ASR server unavailable or returned an invalid transcript."
         ) from err
+
+
+class NeuralSLGRequest(BaseModel):
+    text: Text
+    sign_language: Code = "hksl"
+    written_script: Code = "zh-Hant-HK"
+    nmm_tags: list[Tag] = Field(default_factory=list, max_length=8)
+    max_sign_steps: int = Field(default=36, ge=4, le=96)
+    min_sign_steps: int = Field(default=6, ge=1, le=48)
+
+
+class NeuralSLTRequest(BaseModel):
+    features: list[list[float]] = Field(min_length=1, max_length=2400)
+    sign_language: Code = "hksl"
+    written_script: Code = "zh-Hant-HK"
+    has_arkit_face: bool = False
+
+    @field_validator("features")
+    @classmethod
+    def _validate_features(cls, value: list[list[float]]) -> list[list[float]]:
+        for idx, frame in enumerate(value):
+            if len(frame) != 356:
+                raise ValueError(f"Frame {idx} must have length 356, got {len(frame)}")
+            if not all(math.isfinite(float(x)) for x in frame):
+                raise ValueError(f"Frame {idx} contains non-finite coordinates")
+        return value
+
+
+_NEURAL_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_neural_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _NEURAL_SEMAPHORES.get(loop)
+    max_inflight = max(1, int(os.getenv("OPENDEAF_NEURAL_MAX_INFLIGHT", "2")))
+    if sem is None or getattr(sem, "_opendeaf_cap", None) != max_inflight:
+        sem = asyncio.Semaphore(max_inflight)
+        setattr(sem, "_opendeaf_cap", max_inflight)
+        _NEURAL_SEMAPHORES[loop] = sem
+    return sem
+
+
+async def _run_neural_bounded(request: Request, fn, *args, **kwargs):
+    if await request.is_disconnected():
+        raise HTTPException(499, "Client disconnected before neural inference started.")
+    sem = _get_neural_semaphore()
+    timeout = max(0.05, float(os.getenv("OPENDEAF_NEURAL_QUEUE_TIMEOUT", "0.25")))
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=timeout)
+    except asyncio.TimeoutError as err:
+        raise HTTPException(
+            503,
+            detail="Neural GPU worker busy; retry shortly.",
+            headers={"Retry-After": "1"},
+        ) from err
+    try:
+        if await request.is_disconnected():
+            raise HTTPException(499, "Client disconnected before neural execution.")
+        return await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
+    finally:
+        sem.release()
+
+
+@app.post("/api/neural-slg")
+async def neural_slg(req: NeuralSLGRequest, request: Request):
+    backend = neural_backend()
+    # Hard fail-closed gate BEFORE touching neural runtime or queueing GPU work.
+    elig = evaluate_neural_slg_eligibility(
+        req.text,
+        sign_language=req.sign_language,
+        nmm_tags=req.nmm_tags,
+        supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
+        max_chars=240,
+        max_tokens=MAX_NEURAL_TEXT_TOKENS,
+    )
+    if not elig["eligible"]:
+        return {
+            "status": elig["status"],
+            "is_high_stakes": elig["is_high_stakes"],
+            "fps": 24,
+            "frames": [],
+            "generated_ticks": 0,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": elig["reason"],
+        }
+
+    rt = get_neural_runtime()
+    if rt is None:
+        return {
+            "status": "unconfigured",
+            "is_high_stakes": False,
+            "fps": 24,
+            "frames": [],
+            "generated_ticks": 0,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": "unconfigured",
+        }
+    try:
+        out = await _run_neural_bounded(
+            request,
+            rt.generate_slg,
+            text=req.text,
+            sign_language=req.sign_language,
+            written_script=req.written_script,
+            nmm_tags=req.nmm_tags,
+            max_sign_steps=req.max_sign_steps,
+            min_sign_steps=req.min_sign_steps,
+        )
+    except UnsupportedSignLanguageError as err:
+        return {
+            "status": "unsupported_language",
+            "is_high_stakes": False,
+            "fps": 24,
+            "frames": [],
+            "generated_ticks": 0,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": str(err),
+        }
+    except InputTooLongError as err:
+        return {
+            "status": "input_too_long",
+            "is_high_stakes": False,
+            "fps": 24,
+            "frames": [],
+            "generated_ticks": 0,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": str(err),
+        }
+    except FileNotFoundError as err:
+        raise HTTPException(503, str(err)) from err
+    return {
+        "status": "ok",
+        "is_high_stakes": False,
+        "backend": "opendeaf-bilm",
+        **out,
+    }
+
+
+@app.post("/api/neural-slt")
+async def neural_slt(req: NeuralSLTRequest, request: Request):
+    backend = neural_backend()
+    sign_lang = req.sign_language.strip().lower()
+    if sign_lang not in SUPPORTED_NEURAL_SIGN_LANGUAGES:
+        return {
+            "status": "unsupported_language",
+            "text": "",
+            "confidence": 0.0,
+            "requires_signer_confirmation": True,
+            "is_high_stakes": False,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": f"Unsupported neural sign language {req.sign_language!r}; supported: {list(SUPPORTED_NEURAL_SIGN_LANGUAGES)}.",
+        }
+    if len(req.features) > MAX_NEURAL_SLT_FRAMES:
+        return {
+            "status": "input_too_long",
+            "text": "",
+            "confidence": 0.0,
+            "requires_signer_confirmation": True,
+            "is_high_stakes": False,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": (
+                f"Capture has {len(req.features)} frames, exceeding the "
+                f"{MAX_NEURAL_SLT_FRAMES}-frame neural limit."
+            ),
+        }
+    rt = get_neural_runtime()
+    if rt is None:
+        return {
+            "status": "unconfigured",
+            "text": "",
+            "confidence": 0.0,
+            "requires_signer_confirmation": True,
+            "is_high_stakes": False,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": "unconfigured",
+        }
+    try:
+        out = await _run_neural_bounded(
+            request,
+            rt.translate_slt,
+            features=req.features,
+            sign_language=req.sign_language,
+            written_script=req.written_script,
+            has_arkit_face=req.has_arkit_face,
+        )
+    except UnsupportedSignLanguageError as err:
+        return {
+            "status": "unsupported_language",
+            "text": "",
+            "confidence": 0.0,
+            "requires_signer_confirmation": True,
+            "is_high_stakes": False,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": str(err),
+        }
+    except InputTooLongError as err:
+        return {
+            "status": "input_too_long",
+            "text": "",
+            "confidence": 0.0,
+            "requires_signer_confirmation": True,
+            "is_high_stakes": False,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": str(err),
+        }
+    except FileNotFoundError as err:
+        raise HTTPException(503, str(err)) from err
+    text = str(out.get("text", ""))
+    return {
+        **out,
+        "requires_signer_confirmation": True,
+        "is_high_stakes": is_high_stakes_text(text) if text else False,
+        "backend": "opendeaf-bilm",
+    }

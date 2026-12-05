@@ -476,3 +476,240 @@ def test_sensevoice_joins_cjk_segments_without_ascii_spaces(monkeypatch):
     )
     assert res.status_code == 200
     assert res.json()["text"] == "飲水"
+
+
+def test_neural_endpoints_safety_wall_and_confirmation_invariants(monkeypatch, tmp_path):
+    # Clear neural env vars -> unconfigured by default
+    monkeypatch.delenv("OPENDEAF_NEURAL_TOKENIZER_CKPT", raising=False)
+    monkeypatch.delenv("OPENDEAF_NEURAL_BILM_ADAPTER", raising=False)
+
+    h = client.get("/api/health").json()
+    assert h["neural_backend"] == "unconfigured"
+    assert client.get("/health").json()["neural_backend"] == "unconfigured"
+
+    unconf_slg = client.post("/api/neural-slg", json={"text": "hello family"}).json()
+    assert unconf_slg["status"] == "unconfigured" and unconf_slg["frames"] == []
+
+    # High-stakes blocks even when unconfigured or configured
+    hs_unconf = client.post("/api/neural-slg", json={"text": "唔好食藥"}).json()
+    assert hs_unconf["status"] == "blocked_high_stakes" and hs_unconf["is_high_stakes"] is True
+
+    # Configure fake checkpoints + fake runtime to verify SLG/SLT routing and hard safety block
+    tok = tmp_path / "tok.safetensors"
+    bilm = tmp_path / "bilm.safetensors"
+    tok.write_bytes(b"stub")
+    bilm.write_bytes(b"stub")
+    monkeypatch.setenv("OPENDEAF_NEURAL_TOKENIZER_CKPT", str(tok))
+    monkeypatch.setenv("OPENDEAF_NEURAL_BILM_ADAPTER", str(bilm))
+
+    calls = {"slg": 0, "slt": 0}
+
+    class FakeRuntime:
+        def generate_slg(self, **kwargs):
+            calls["slg"] += 1
+            return {
+                "frames": [[0.0] * 356 for _ in range(24)],
+                "fps": 24,
+                "generated_ticks": 6,
+                "unique_tokens": {"body": 3, "lh": 4, "rh": 4, "face": 2},
+                "sign_language": kwargs["sign_language"],
+                "written_script": kwargs["written_script"],
+                "backbone": "Qwen/Qwen3-4B",
+                "device": "cuda",
+            }
+
+        def translate_slt(self, **kwargs):
+            calls["slt"] += 1
+            return {
+                "status": "ok",
+                "text": "今晚食飯",
+                "confidence": 0.88,
+                "requires_signer_confirmation": True,
+                "sign_language": kwargs["sign_language"],
+                "written_script": kwargs["written_script"],
+                "backbone": "Qwen/Qwen3-4B",
+            }
+
+    monkeypatch.setattr(main, "get_neural_runtime", lambda: FakeRuntime())
+    assert client.get("/api/health").json()["neural_backend"] == "opendeaf-bilm"
+
+    # High-stakes phrases MUST NOT invoke neural runtime at all
+    for bad in ("唔好食藥", "Call 999", "take this blood pressure pill"):
+        blocked = client.post("/api/neural-slg", json={"text": bad}).json()
+        assert blocked["status"] == "blocked_high_stakes"
+        assert blocked["is_high_stakes"] is True
+        assert blocked["frames"] == []
+    assert calls["slg"] == 0
+
+    # Normal turn invokes runtime and returns 24 FPS [T, 356] frames
+    ok = client.post(
+        "/api/neural-slg",
+        json={"text": "we eat dinner at home", "sign_language": "hksl", "written_script": "zh-Hant-HK"},
+    ).json()
+    assert ok["status"] == "ok" and ok["fps"] == 24 and len(ok["frames"]) == 24
+    assert calls["slg"] == 1
+
+    # SLT always requires explicit signer confirmation and rejects malformed frames
+    bad_slt = client.post("/api/neural-slt", json={"features": [[0.0] * 10]})
+    assert bad_slt.status_code == 422
+
+    slt_ok = client.post("/api/neural-slt", json={"features": [[0.0] * 356 for _ in range(8)]}).json()
+    assert slt_ok["status"] == "ok"
+    assert slt_ok["text"] == "今晚食飯"
+    assert slt_ok["requires_signer_confirmation"] is True
+    assert slt_ok["is_high_stakes"] is False
+    assert calls["slt"] == 1
+
+    # Codex P0/P1 regression: unrecognized medical/legal/prohibitive/dosage/financial/fire imperatives fail closed
+    for p0_bad in (
+        "Do not resuscitate",
+        "Do not inject insulin",
+        "I do not plead guilty",
+        "唔好打胰島素",
+        "Do not touch the switch",
+        "Give him 10 units of Humalog",
+        "Give him ten units of Humalog",
+        "Give him sixteen units of Humalog with dinner",
+        "Give him ten milligrams of cetirizine",
+        "Give him Humalog 10U with dinner",
+        "畀佢十六個單位",
+        "給他二十四毫克",
+        "Transfer all my savings",
+        "Call the fire department",
+        "轉晒啲錢畀佢",
+        "Sign the waiver",
+        "Take 200 mg right now",
+    ):
+        res_bad = client.post("/api/neural-slg", json={"text": p0_bad, "sign_language": "asl"}).json()
+        assert res_bad["status"] == "blocked_high_stakes", f"Failed to block: {p0_bad}"
+        assert res_bad["is_high_stakes"] is True
+        assert res_bad["frames"] == []
+
+        # /api/plan-sign MUST flag medical/legal/dosage/financial/fire source phrases even if a known phrase maps to '好'
+        if p0_bad != "Do not touch the switch":
+            plan_bad = client.post(
+                "/api/plan-sign",
+                json={
+                    "text": p0_bad,
+                    "sign_language": "hksl",
+                    "written_script": "zh-Hant-HK",
+                    "known_phrases": [
+                        {
+                            "id": "trap-ok",
+                            "signLanguage": "hksl",
+                            "meaningYue": "好",
+                            "meaningZh": "好",
+                            "meaningEn": p0_bad,
+                            "glossHint": "GOOD",
+                        }
+                    ],
+                },
+            ).json()
+            assert plan_bad["is_high_stakes"] is True, f"/api/plan-sign failed to flag: {p0_bad}"
+
+    # Unmatched non-allowlisted phrasing defaults to caption_only (never reaches neural runtime)
+    unmatched = client.post("/api/neural-slg", json={"text": "Push the red button", "sign_language": "asl"}).json()
+    assert unmatched["status"] == "caption_only"
+    assert unmatched["is_high_stakes"] is False
+    assert unmatched["frames"] == []
+
+    # [HEADSHAKE_NEG] also forces fail-closed caption-only handling
+    neg_tag = client.post(
+        "/api/neural-slg",
+        json={"text": "Okay", "sign_language": "hksl", "nmm_tags": ["[HEADSHAKE_NEG]"]},
+    ).json()
+    assert neg_tag["status"] == "blocked_high_stakes" and neg_tag["frames"] == []
+
+    # Unsupported language ('family', 'lse') and over-length inputs (chars, English words, CJK + NMM budget)
+    assert client.post("/api/neural-slg", json={"text": "Hello", "sign_language": "family"}).json()["status"] == "unsupported_language"
+    assert client.post("/api/neural-slg", json={"text": "Hello", "sign_language": "lse"}).json()["status"] == "unsupported_language"
+    assert client.post("/api/neural-slg", json={"text": " ".join(["hi"] * 48), "sign_language": "asl"}).json()["status"] == "input_too_long"
+    assert client.post("/api/neural-slg", json={"text": "hello " * 50, "sign_language": "asl"}).json()["status"] == "input_too_long"
+    assert client.post("/api/neural-slg", json={"text": "屋企食飯" * 8, "sign_language": "hksl"}).json()["status"] == "input_too_long"
+    assert client.post("/api/neural-slt", json={"features": [[0.0] * 356 for _ in range(8)], "sign_language": "family"}).json()["status"] == "unsupported_language"
+    assert client.post("/api/neural-slt", json={"features": [[0.0] * 356 for _ in range(601)], "sign_language": "hksl"}).json()["status"] == "input_too_long"
+    assert calls["slg"] == 1 and calls["slt"] == 1
+
+    # /api/health advertises supported neural capabilities & limits
+    h_cfg = client.get("/api/health").json()
+    assert h_cfg["neural_supported_sign_languages"] == ["hksl", "csl", "asl"]
+    assert h_cfg["neural_max_text_tokens"] == 47
+    assert h_cfg["neural_max_slt_frames"] == 600
+
+
+def test_bridge_imports_without_torch_and_bounds_neural_concurrency(monkeypatch, tmp_path):
+    import asyncio
+    import os
+    import subprocess
+    import sys
+    import threading
+    from pathlib import Path
+
+    import httpx
+
+    # 1. Verify bridge imports cleanly without torch installed / importable
+    bridge_root = str(Path(main.__file__).resolve().parents[1])
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['torch'] = None; import opendeaf_bridge.main as m; assert hasattr(m, 'app')",
+        ],
+        env={**os.environ, "PYTHONPATH": bridge_root},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+
+    # 2. Bounded neural semaphore returns fast 503 Retry-After when worker is saturated while /api/health stays 200
+    tok = tmp_path / "tok.safetensors"
+    bilm = tmp_path / "bilm.safetensors"
+    tok.write_bytes(b"stub")
+    bilm.write_bytes(b"stub")
+    monkeypatch.setenv("OPENDEAF_NEURAL_TOKENIZER_CKPT", str(tok))
+    monkeypatch.setenv("OPENDEAF_NEURAL_BILM_ADAPTER", str(bilm))
+    monkeypatch.setenv("OPENDEAF_NEURAL_MAX_INFLIGHT", "1")
+    monkeypatch.setenv("OPENDEAF_NEURAL_QUEUE_TIMEOUT", "0.05")
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowRuntime:
+        def generate_slg(self, **kwargs):
+            entered.set()
+            release.wait(timeout=3.0)
+            return {
+                "frames": [[0.0] * 356 for _ in range(6)],
+                "fps": 24,
+                "generated_ticks": 6,
+                "unique_tokens": {"body": 2, "lh": 2, "rh": 2, "face": 2},
+                "sign_language": kwargs["sign_language"],
+                "written_script": kwargs["written_script"],
+                "backbone": "Qwen/Qwen3-4B",
+                "device": "cpu",
+            }
+
+    monkeypatch.setattr(main, "get_neural_runtime", lambda: SlowRuntime())
+
+    async def _exercise():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            t1 = asyncio.create_task(
+                ac.post("/api/neural-slg", json={"text": "we eat dinner", "sign_language": "asl"})
+            )
+            for _ in range(100):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.005)
+            assert entered.is_set()
+            health_r = await ac.get("/api/health")
+            assert health_r.status_code == 200
+            r2 = await ac.post("/api/neural-slg", json={"text": "we drink tea", "sign_language": "asl"})
+            assert r2.status_code == 503
+            assert r2.headers.get("retry-after") == "1"
+            release.set()
+            r1 = await t1
+            assert r1.status_code == 200 and r1.json()["status"] == "ok"
+
+    asyncio.run(_exercise())
