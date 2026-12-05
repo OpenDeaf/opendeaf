@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlparse
 import weakref
@@ -12,6 +13,7 @@ import anyio
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .neural_runtime import (
@@ -591,3 +593,30 @@ async def neural_slt(req: NeuralSLTRequest, request: Request):
         "is_high_stakes": is_high_stakes_text(text) if text else False,
         "backend": "opendeaf-bilm",
     }
+
+
+def _resolve_static_dir() -> Path | None:
+    raw = os.getenv("OPENDEAF_STATIC_DIR", "").strip()
+    if not raw:
+        return None
+    root = Path(raw).resolve()
+    return root if root.is_dir() else None
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_pwa(full_path: str = ""):
+    if full_path == "api" or full_path.startswith("api/") or full_path == "health":
+        raise HTTPException(404)
+    static_dir = _resolve_static_dir()
+    if static_dir is None:
+        raise HTTPException(404)
+    candidate = (static_dir / full_path).resolve() if full_path else static_dir / "index.html"
+    if not candidate.is_relative_to(static_dir):
+        raise HTTPException(404)
+    if candidate.is_file():
+        return FileResponse(candidate)
+    index_file = static_dir / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file)
+    raise HTTPException(404)

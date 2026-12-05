@@ -713,3 +713,32 @@ def test_bridge_imports_without_torch_and_bounds_neural_concurrency(monkeypatch,
             assert r1.status_code == 200 and r1.json()["status"] == "ok"
 
     asyncio.run(_exercise())
+
+
+def test_bridge_optional_static_pwa_serving_and_traversal_guard(monkeypatch, tmp_path):
+    static_root = tmp_path / "dist"
+    assets_dir = static_root / "assets"
+    assets_dir.mkdir(parents=True)
+    index_html = static_root / "index.html"
+    index_html.write_text("<html><body>OpenDeaf Family Beta</body></html>", encoding="utf-8")
+    js_file = assets_dir / "app.js"
+    js_file.write_text("console.log('opendeaf');", encoding="utf-8")
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("TOP_SECRET", encoding="utf-8")
+
+    monkeypatch.setenv("OPENDEAF_STATIC_DIR", str(static_root))
+    client = TestClient(main.app)
+
+    root_res = client.get("/")
+    assert root_res.status_code == 200 and "OpenDeaf Family Beta" in root_res.text
+
+    asset_res = client.get("/assets/app.js")
+    assert asset_res.status_code == 200 and "opendeaf" in asset_res.text
+
+    spa_res = client.get("/studio/recordings")
+    assert spa_res.status_code == 200 and "OpenDeaf Family Beta" in spa_res.text
+
+    assert client.get("/api/missing").status_code == 404
+    with pytest.raises(main.HTTPException) as exc:
+        main.serve_pwa("../secret.txt")
+    assert exc.value.status_code == 404
