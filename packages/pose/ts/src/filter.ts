@@ -110,14 +110,35 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
+const MAX_HAND_BRIDGE_GAP_MS = 100;
+
 function lerpLandmarks(
   a: Landmark3D[] | null | undefined,
   b: Landmark3D[] | null | undefined,
   alpha: number,
+  options?: { allowSingleEndpoint?: boolean; gapMs?: number; halfStepMs?: number },
 ): Landmark3D[] | null | undefined {
   if (!a && !b) return null;
-  if (!a) return b ? b.map((lm) => ({ ...lm })) : null;
-  if (!b) return a.map((lm) => ({ ...lm }));
+  const gap = options?.gapMs ?? 0;
+  const halfStep = options?.halfStepMs ?? 1000 / (2 * CANONICAL_FPS);
+  if (options?.allowSingleEndpoint === false && gap > MAX_HAND_BRIDGE_GAP_MS) {
+    // Partition the timeline into half-open canonical bins [t - halfStep, t + halfStep)
+    // so each measured endpoint snaps to at most one canonical grid timestamp.
+    const distFromA = alpha * gap;
+    const distFromB = (1 - alpha) * gap;
+    if (a && distFromA < halfStep - 1e-6) return a.map((lm) => ({ ...lm }));
+    if (b && distFromB <= halfStep + 1e-6) return b.map((lm) => ({ ...lm }));
+    return null;
+  }
+  if (!a || !b) {
+    if (options?.allowSingleEndpoint === false) {
+      if (a && alpha <= 0.25) return a.map((lm) => ({ ...lm }));
+      if (b && alpha >= 0.75) return b.map((lm) => ({ ...lm }));
+      return null;
+    }
+    const present = a ?? b;
+    return present ? present.map((lm) => ({ ...lm })) : null;
+  }
   return a.map((la, i) => {
     const lb = b[i] ?? la;
     return {
@@ -173,8 +194,16 @@ export function resampleToCanonicalFps(
     resampled.push({
       timestampMs: Math.round(i * stepMs),
       body: lerpLandmarks(f0.body, f1.body, alpha) ?? f0.body,
-      leftHand: lerpLandmarks(f0.leftHand, f1.leftHand, alpha),
-      rightHand: lerpLandmarks(f0.rightHand, f1.rightHand, alpha),
+      leftHand: lerpLandmarks(f0.leftHand, f1.leftHand, alpha, {
+        allowSingleEndpoint: false,
+        gapMs: span,
+        halfStepMs: stepMs / 2,
+      }),
+      rightHand: lerpLandmarks(f0.rightHand, f1.rightHand, alpha, {
+        allowSingleEndpoint: false,
+        gapMs: span,
+        halfStepMs: stepMs / 2,
+      }),
       arkitBlendshapes: lerpArray(f0.arkitBlendshapes, f1.arkitBlendshapes, alpha, NUM_ARKIT_BLENDSHAPES),
       faceRatios: lerpArray(f0.faceRatios, f1.faceRatios, alpha, NUM_FACE_RATIOS),
       headRot6d: lerpArray(f0.headRot6d, f1.headRot6d, alpha, 6),

@@ -243,4 +243,138 @@ describe("@opendeaf/pose canonical contract", () => {
       expect(decoded.frames[2].features[i]).toBeCloseTo(clip.frames[2].features[i], 5);
     }
   });
+
+  it("estimates level head orientation from ear-to-eye axis and responds accurately to nods and shakes", () => {
+    const prov = {
+      source: "synthetic",
+      extractorVersion: "1",
+      license: "private-local",
+      allowPublicTraining: false,
+      allowCommercialRedistribution: false,
+    };
+
+    const headPitchDeg = (rot6d: number[]) => {
+      const [exX, exY, exZ, eyX, eyY, eyZ] = rot6d;
+      // ez = ex x ey; downward pitch tilts forward vector ez toward -Y (ey toward +Z)
+      const ezY = exZ * eyX - exX * eyZ;
+      const ezZ = exX * eyY - exY * eyX;
+      return (Math.atan2(-ezY, ezZ) * 180) / Math.PI;
+    };
+
+    const headYawDeg = (rot6d: number[]) => {
+      const [exX, exY, exZ, eyX, eyY, eyZ] = rot6d;
+      const ezX = exY * eyZ - exZ * eyY;
+      const ezZ = exX * eyY - exY * eyX;
+      return (Math.atan2(ezX, ezZ) * 180) / Math.PI;
+    };
+
+    // 1. Default synthetic body fixture (eyes y=0.34, z=0.04; ears y=0.32, z=-0.02):
+    //    must avoid the old 53-76 deg downward pitch bug (ey.y > 0.94, |pitch| < 20 deg)
+    const defaultClip = normalizeHolisticFrames(makeRawClip().slice(0, 2), {
+      clipId: "head-default",
+      signLanguage: "hksl",
+      provenance: prov,
+    });
+    const defaultRot = unpackFrameVector(defaultClip.frames[0].features).face.slice(0, 6);
+    expect(defaultRot[0]).toBeCloseTo(1, 5);
+    expect(defaultRot[4]).toBeGreaterThan(0.94);
+    expect(Math.abs(headPitchDeg(defaultRot))).toBeLessThan(20);
+
+    // 2. Level straight-ahead head (anatomical Frankfort plane): |pitch| < 12 deg
+    const makeLevelBody = () => {
+      const b = makeBody();
+      b[2] = { x: -0.06, y: 0.34, z: 0.05, confidence: 0.95 }; // left_eye
+      b[3] = { x: 0.06, y: 0.34, z: 0.05, confidence: 0.95 }; // right_eye
+      b[4] = { x: -0.11, y: 0.33, z: -0.04, confidence: 0.95 }; // left_ear
+      b[5] = { x: 0.11, y: 0.33, z: -0.04, confidence: 0.95 }; // right_ear
+      return b;
+    };
+    const rotateHead = (body: Landmark3D[], pitchRad: number, yawRad: number): Landmark3D[] => {
+      const pivot = body[1]; // neck
+      const cp = Math.cos(pitchRad), sp = Math.sin(pitchRad);
+      const cy = Math.cos(yawRad), sy = Math.sin(yawRad);
+      return body.map((lm, idx) => {
+        if (![0, 2, 3, 4, 5].includes(idx)) return { ...lm };
+        const dx = lm.x - pivot.x, dy = lm.y - pivot.y, dz = lm.z - pivot.z;
+        // Pitch around +X (positive = nod down: y' = cp*y - sp*z, z' = sp*y + cp*z)
+        const py = cp * dy - sp * dz;
+        const pz = sp * dy + cp * dz;
+        // Yaw around +Y (positive = look toward +X: x' = cy*x + sy*z, z' = -sy*x + cy*z)
+        const yx = cy * dx + sy * pz;
+        const yz = -sy * dx + cy * pz;
+        return { x: pivot.x + yx, y: pivot.y + py, z: pivot.z + yz, confidence: lm.confidence };
+      });
+    };
+
+    const levelBody = makeLevelBody();
+    const nodBody = rotateHead(levelBody, (30 * Math.PI) / 180, 0);
+    const shakeBody = rotateHead(levelBody, 0, (30 * Math.PI) / 180);
+    const missingEarsBody = levelBody.map((lm, idx) =>
+      idx === 4 || idx === 5 ? { x: 0, y: 0, z: 0, confidence: 0 } : { ...lm },
+    );
+
+    const clip = normalizeHolisticFrames(
+      [levelBody, nodBody, shakeBody, missingEarsBody].map((body, idx) => ({
+        timestampMs: Math.round((idx * 1000) / CANONICAL_FPS),
+        body,
+        has3d: true,
+      })),
+      { clipId: "head-motion", signLanguage: "hksl", provenance: prov },
+    );
+
+    const rotLevel = unpackFrameVector(clip.frames[0].features).face.slice(0, 6);
+    const rotNod = unpackFrameVector(clip.frames[1].features).face.slice(0, 6);
+    const rotShake = unpackFrameVector(clip.frames[2].features).face.slice(0, 6);
+    const rotFallback = unpackFrameVector(clip.frames[3].features).face.slice(0, 6);
+
+    const levelPitch = headPitchDeg(rotLevel);
+    expect(Math.abs(levelPitch)).toBeLessThan(12);
+    expect(rotLevel[4]).toBeGreaterThan(0.98);
+
+    // +30 deg downward nod increases pitch by ~+30 deg
+    const nodPitch = headPitchDeg(rotNod);
+    expect(nodPitch - levelPitch).toBeCloseTo(30, 1);
+
+    // +30 deg right shake increases yaw by ~+30 deg
+    expect(headYawDeg(rotShake)).toBeCloseTo(30, 1);
+    expect(rotShake[2]).toBeCloseTo(-Math.sin((30 * Math.PI) / 180), 3);
+
+    // Missing ears cleanly fall back to level [1,0,0, 0,1,0]
+    expect(rotFallback[0]).toBeCloseTo(1, 5);
+    expect(rotFallback[4]).toBeCloseTo(1, 5);
+    expect(Math.abs(headPitchDeg(rotFallback))).toBeLessThan(1e-3);
+  });
+
+  it("does not bridge a single sparse hand frame across long empty gaps during resampling", () => {
+    const body = makeBody();
+    const rw = body[11];
+    const hand = makeHand(rw.x, rw.y, rw.z, 1);
+    const sparseRaw: RawHolisticFrame[] = [
+      { timestampMs: 0, body, leftHand: null, rightHand: null, has3d: true },
+      { timestampMs: 20, body, leftHand: null, rightHand: hand, has3d: true },
+      { timestampMs: 500, body, leftHand: null, rightHand: null, has3d: true },
+      { timestampMs: 530, body, leftHand: null, rightHand: null, has3d: true },
+    ];
+    const resampled = resampleToCanonicalFps(sparseRaw, CANONICAL_FPS);
+    const withRightHand = resampled.filter((f) => Boolean(f.rightHand)).length;
+    expect(withRightHand).toBeLessThanOrEqual(1);
+
+    // Two hand observations 250 ms apart must NOT bridge across the gap (keeps only the 2 endpoints)
+    const twoWide: RawHolisticFrame[] = [
+      { timestampMs: 0, body, leftHand: null, rightHand: hand, has3d: true },
+      { timestampMs: 250, body, leftHand: null, rightHand: hand, has3d: true },
+    ];
+    const resampledWide = resampleToCanonicalFps(twoWide, CANONICAL_FPS);
+    expect(resampledWide.filter((f) => Boolean(f.rightHand)).length).toBe(2);
+
+    // Off-grid midpoint timestamps (145.8 ms, 395.8 ms) must each map to at most 1 canonical frame (2 total, not 4)
+    const offGridMidpoints: RawHolisticFrame[] = [
+      { timestampMs: 0, body, leftHand: null, rightHand: null, has3d: true },
+      { timestampMs: 145.8, body, leftHand: null, rightHand: hand, has3d: true },
+      { timestampMs: 395.8, body, leftHand: null, rightHand: hand, has3d: true },
+      { timestampMs: 542, body, leftHand: null, rightHand: null, has3d: true },
+    ];
+    const resampledOffGrid = resampleToCanonicalFps(offGridMidpoints, CANONICAL_FPS);
+    expect(resampledOffGrid.filter((f) => Boolean(f.rightHand)).length).toBe(2);
+  });
 });

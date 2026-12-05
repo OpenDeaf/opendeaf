@@ -1,13 +1,26 @@
 import json
+import logging
 import os
 from typing import Annotated
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ValidationError
 
-from .planning import ChatRequest, Label, PlanRequest, SignPlan, Tag, Text, local_plan
+from .planning import (
+    ChatRequest,
+    Label,
+    PlanRequest,
+    PlanResponse,
+    SignPlan,
+    Tag,
+    Text,
+    is_high_stakes_text,
+    local_plan,
+    merge_nmm_tags,
+)
 
 app = FastAPI(title="OpenDeaf family bridge")
 app.add_middleware(
@@ -17,22 +30,46 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 )
 
+VALID_LLM_BACKENDS = {"ollama", "openai-compatible"}
+VALID_ASR_BACKENDS = {"sensevoice", "whisper.cpp", "openai-compatible"}
 
-def llm_backend():
-    url = os.getenv("OPENDEAF_LLM_BASE_URL", "").rstrip("/")
+
+def _validated_base_url(env_name: str) -> str:
+    raw = os.getenv(env_name, "").strip().rstrip("/")
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(
+            503,
+            f"Invalid {env_name}: URL must use http:// or https:// scheme.",
+        )
+    return raw
+
+
+def llm_backend() -> str:
+    configured = os.getenv("OPENDEAF_LLM_BACKEND", "").strip()
+    if configured and configured not in VALID_LLM_BACKENDS:
+        raise HTTPException(
+            503,
+            "Invalid OPENDEAF_LLM_BACKEND; expected 'ollama' or 'openai-compatible'.",
+        )
+    url = _validated_base_url("OPENDEAF_LLM_BASE_URL")
     if not url:
         return "local-fallback"
-    return os.getenv("OPENDEAF_LLM_BACKEND") or (
+    return configured or (
         "ollama" if ":11434" in url and not url.endswith("/v1") else "openai-compatible"
     )
 
 
-def asr_backend():
-    return (
-        os.getenv("OPENDEAF_ASR_BACKEND", "openai-compatible")
-        if os.getenv("OPENDEAF_ASR_BASE_URL")
-        else "local-fallback"
-    )
+def asr_backend() -> str:
+    configured = os.getenv("OPENDEAF_ASR_BACKEND", "").strip()
+    if configured and configured not in VALID_ASR_BACKENDS:
+        raise HTTPException(503, "Unknown ASR backend configuration.")
+    url = _validated_base_url("OPENDEAF_ASR_BASE_URL")
+    if not url:
+        return "local-fallback"
+    return configured or "openai-compatible"
 
 
 @app.get("/api/health")
@@ -49,19 +86,19 @@ def health():
     }
 
 
-def headers(env_name):
+def headers(env_name: str) -> dict[str, str]:
     token = os.getenv(env_name)
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
-async def completion(system: str, payload: dict, *, structured=False) -> str:
-    base = os.environ["OPENDEAF_LLM_BASE_URL"].rstrip("/")
+async def completion(system: str, payload: dict, *, structured: bool = False) -> str:
+    base = _validated_base_url("OPENDEAF_LLM_BASE_URL")
     backend = llm_backend()
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
-    body = {
+    body: dict = {
         "model": os.getenv("OPENDEAF_LLM_MODEL", "qwen3:8b"),
         "messages": messages,
         "stream": False,
@@ -106,10 +143,11 @@ REMOTE_FAILURES = (
 )
 
 
-@app.post("/api/plan-sign", response_model=SignPlan)
-async def plan_sign(req: PlanRequest):
+@app.post("/api/plan-sign", response_model=PlanResponse)
+async def plan_sign(req: PlanRequest) -> SignPlan:
     plan = local_plan(req)
-    if llm_backend() != "local-fallback":
+    backend = llm_backend()
+    if backend != "local-fallback":
         try:
             raw = await completion(
                 "Prepare a tentative sign-language plan for the requested language. Return JSON with caption in the requested written_script, "
@@ -119,13 +157,24 @@ async def plan_sign(req: PlanRequest):
                 structured=True,
             )
             proposal = ModelPlan.model_validate_json(raw)
-            if not plan.matched_phrase_ids:
-                plan.gloss_sequence = proposal.gloss_sequence
-                plan.caption = proposal.caption
-            plan.nmm_tags = list(dict.fromkeys(plan.nmm_tags + proposal.nmm_tags))
-            plan.backend = llm_backend()
-        except REMOTE_FAILURES:
-            pass
+            proposal_high_stakes = (
+                is_high_stakes_text(proposal.caption)
+                or is_high_stakes_text(" ".join(proposal.gloss_sequence))
+                or is_high_stakes_text("".join(proposal.gloss_sequence))
+            )
+            if proposal_high_stakes:
+                plan.is_high_stakes = True
+            if not plan.is_high_stakes:
+                if not plan.matched_phrase_ids:
+                    plan.gloss_sequence = proposal.gloss_sequence
+                    if proposal.caption.strip() != plan.caption.strip():
+                        plan.llm_suggestion = proposal.caption.strip()
+                plan.nmm_tags = merge_nmm_tags(plan.nmm_tags, proposal.nmm_tags)
+                plan.backend = backend
+        except REMOTE_FAILURES as err:
+            logging.warning(
+                "Remote LLM sign-planning failed (%s): %s", backend, type(err).__name__
+            )
     return plan
 
 
@@ -140,7 +189,8 @@ async def chat(req: ChatRequest):
     }
     answer = offline.get(req.written_script, offline["en"])
     backend = "local-fallback"
-    if llm_backend() != backend:
+    target_backend = llm_backend()
+    if target_backend != backend:
         try:
             answer = (
                 await completion(
@@ -149,14 +199,18 @@ async def chat(req: ChatRequest):
                     {"confirmed_text": req.text, "written_script": req.written_script},
                 )
             )[:4000]
-            backend = llm_backend()
-        except REMOTE_FAILURES:
-            pass
-    suggested = await plan_sign(
+            backend = target_backend
+        except REMOTE_FAILURES as err:
+            logging.warning(
+                "Remote LLM chat failed (%s): %s", target_backend, type(err).__name__
+            )
+    suggested = local_plan(
         PlanRequest(
             **{**req.model_dump(exclude={"confirmed_by_signer"}), "text": answer}
         )
     )
+    if is_high_stakes_text(req.text):
+        suggested.is_high_stakes = True
     return {
         "label": "AI assistant",
         "text": answer,
@@ -181,7 +235,7 @@ async def transcribe(
     content = await file.read(10 * 1024 * 1024 + 1)
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(413, "Audio exceeds 10 MB.")
-    mime = (file.content_type or "").split(";")[0]
+    mime = (file.content_type or "").split(";")[0].strip().lower()
     types = {
         "audio/wav": "wav",
         "audio/x-wav": "wav",
@@ -192,7 +246,7 @@ async def transcribe(
     }
     if not content or mime not in types:
         raise HTTPException(415, "Choose a supported audio recording.")
-    base = os.environ["OPENDEAF_ASR_BASE_URL"].rstrip("/")
+    base = _validated_base_url("OPENDEAF_ASR_BASE_URL")
     language = {"zh-HK": "yue", "zh-CN": "zh", "en-US": "en"}.get(language, language)
     field = "file"
     if backend == "sensevoice":
@@ -203,14 +257,12 @@ async def transcribe(
         )
     elif backend == "whisper.cpp":
         endpoint, data = "/inference", {"language": language, "response_format": "json"}
-    elif backend == "openai-compatible":
+    else:
         endpoint = "/audio/transcriptions"
         data = {
             "model": os.getenv("OPENDEAF_ASR_MODEL", "whisper-1"),
             "language": "zh" if language == "yue" else language,
         }
-    else:
-        raise HTTPException(503, "Unknown ASR backend configuration.")
     try:
         async with httpx.AsyncClient(timeout=45) as client:
             response = await client.post(
@@ -222,9 +274,13 @@ async def transcribe(
             response.raise_for_status()
             raw = response.json()
         if backend == "sensevoice":
-            text = " ".join(
-                row.get("clean_text", row.get("text", "")) for row in raw["result"]
-            )
+            parts = [
+                row.get("clean_text", row.get("text", "")).strip()
+                for row in raw["result"]
+                if isinstance(row.get("clean_text", row.get("text", "")), str)
+            ]
+            joiner = " " if language == "en" else ""
+            text = joiner.join(part for part in parts if part)
         else:
             text = raw["text"]
         if not isinstance(text, str):
@@ -235,6 +291,9 @@ async def transcribe(
             "text": text.strip(),
         }
     except REMOTE_FAILURES as err:
+        logging.warning(
+            "Remote ASR transcription failed (%s): %s", backend, type(err).__name__
+        )
         raise HTTPException(
             502, "ASR server unavailable or returned an invalid transcript."
         ) from err

@@ -7,6 +7,7 @@ from typing import Optional
 import numpy as np
 
 from .schema import (
+    ARKIT_BLENDSHAPE_NAMES,
     BODY_SLICE,
     CANONICAL_FPS,
     FACE_SLICE,
@@ -25,6 +26,25 @@ from .schema import (
 )
 
 EPS = 1e-6
+
+
+def _build_arkit_mirror_indices() -> np.ndarray:
+    """Derive exact Left <-> Right ARKit blendshape mirror permutation from ARKIT_BLENDSHAPE_NAMES."""
+    name_to_idx = {name: i for i, name in enumerate(ARKIT_BLENDSHAPE_NAMES)}
+    perm = np.arange(len(ARKIT_BLENDSHAPE_NAMES), dtype=np.intp)
+    for i, name in enumerate(ARKIT_BLENDSHAPE_NAMES):
+        if name.endswith("Left"):
+            partner = name[:-4] + "Right"
+            if partner in name_to_idx:
+                perm[i] = name_to_idx[partner]
+        elif name.endswith("Right"):
+            partner = name[:-5] + "Left"
+            if partner in name_to_idx:
+                perm[i] = name_to_idx[partner]
+    return perm
+
+
+_ARKIT_MIRROR_INDICES = _build_arkit_mirror_indices()
 
 
 def _normalize_vec(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
@@ -111,13 +131,39 @@ def _normalize_hand_in_torso(
     return rot6d, palm_joints.astype(np.float32), contacts
 
 
-def _estimate_head_rot6d(body_canonical: np.ndarray, has_3d: bool) -> np.ndarray:
-    nose = body_canonical[0]
+def _estimate_head_rot6d(
+    body_canonical: np.ndarray,
+    has_3d: bool,
+    body_conf: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Estimate head 6D orientation in torso canonical space from eyes and ears.
+
+    Uses the horizontal anatomical ear-to-eye axis (matching TS `estimateHeadRot6dFromBody`).
+    """
     l_eye = body_canonical[2]
     r_eye = body_canonical[3]
-    eye_mid = 0.5 * (l_eye + r_eye)
+    l_ear = body_canonical[4]
+    r_ear = body_canonical[5]
     ex = _normalize_vec(r_eye - l_eye, np.array([1.0, 0.0, 0.0], dtype=np.float32))
-    forward_hint = (nose - eye_mid) if has_3d else np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    fallback_forward = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    forward_hint = fallback_forward
+    if has_3d:
+        l_ear_ok = body_conf is None or float(body_conf[4]) >= 0.05
+        r_ear_ok = body_conf is None or float(body_conf[5]) >= 0.05
+        if l_ear_ok or r_ear_ok:
+            eye_mid = 0.5 * (l_eye + r_eye)
+            if l_ear_ok and r_ear_ok:
+                ear_mid = 0.5 * (l_ear + r_ear)
+            elif l_ear_ok:
+                ear_mid = l_ear
+            else:
+                ear_mid = r_ear
+            candidate = eye_mid - ear_mid
+            cross_cand = np.cross(candidate, ex)
+            if float(np.linalg.norm(cross_cand)) >= EPS and float(cross_cand[1]) >= 0.0:
+                forward_hint = candidate
+
     ey = _normalize_vec(np.cross(forward_hint, ex), np.array([0.0, 1.0, 0.0], dtype=np.float32))
     return np.concatenate([ex, ey], axis=0).astype(np.float32)
 
@@ -240,7 +286,7 @@ def normalize_holistic_sequence(
         h_rot = (
             np.asarray(head_rot6d[t], dtype=np.float32)
             if head_rot6d is not None
-            else _estimate_head_rot6d(b_can, has_3d)
+            else _estimate_head_rot6d(b_can, has_3d, body_conf[t])
         )
         h_rot_vel = np.zeros(6, dtype=np.float32) if prev_head_rot is None else (h_rot - prev_head_rot)
         arkit = (
@@ -395,7 +441,7 @@ def dwpose128_to_canonical(
 
 
 def mirror_canonical_sequence(features: np.ndarray) -> np.ndarray:
-    """Sagittal mirror augmentation on canonical [T, 356] features (swaps L/R hands & flips body x)."""
+    """Sagittal mirror augmentation on canonical [T, 356] features (body, L/R hands, and face/NMM)."""
     out = np.array(features, dtype=np.float32, copy=True)
     # Flip x coords of body positions & velocities + swap L/R symmetric body joints
     body = out[:, BODY_SLICE].reshape(-1, 2, NUM_BODY_JOINTS, 3)
@@ -411,6 +457,21 @@ def mirror_canonical_sequence(features: np.ndarray) -> np.ndarray:
     rh = out[:, RIGHT_HAND_SLICE].copy()
     out[:, LEFT_HAND_SLICE] = rh
     out[:, RIGHT_HAND_SLICE] = lh
+
+    # Mirror Face / NMM stream [282..356):
+    #   [0..6)   headRot6d [ex, ey]  -> R' = M R M where M = diag(-1, 1, 1) => negate ex.y, ex.z, ey.x
+    #   [6..12)  headRotVel          -> linear in headRot6d => same sign mask
+    #   [12..64) 52 ARKit blendshapes -> swap paired Left <-> Right channels
+    #   [64..74) 10 face ratios       -> swap L/R brow height (0<->1), L/R eye open (3<->4), negate lip_corner_asym (9)
+    face = out[:, FACE_SLICE].copy()
+    face[:, [1, 2, 3, 7, 8, 9]] *= -1.0
+    arkit_end = 12 + NUM_ARKIT_BLENDSHAPES
+    face[:, 12:arkit_end] = face[:, 12:arkit_end][:, _ARKIT_MIRROR_INDICES]
+    ratios = face[:, arkit_end:]
+    ratios[:, [0, 1]] = ratios[:, [1, 0]]
+    ratios[:, [3, 4]] = ratios[:, [4, 3]]
+    ratios[:, 9] *= -1.0
+    out[:, FACE_SLICE] = face
     return out
 
 

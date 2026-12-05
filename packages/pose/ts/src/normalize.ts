@@ -198,16 +198,42 @@ export function normalizeHandInTorsoSpace(
 }
 
 /**
- * Estimates head 6D orientation in torso canonical space from nose, eyes, and ears
+ * Estimates head 6D orientation in torso canonical space from eyes and ears
  * when no explicit headRot6d is supplied by the extractor.
+ * Uses the horizontal anatomical ear-to-eye axis (not nose-to-eye, which pitches down ~53-76 deg).
  */
-function estimateHeadRot6dFromBody(bodyCanonical: Vec3[], has3d: boolean): number[] {
-  const nose = bodyCanonical[0];
+function estimateHeadRot6dFromBody(
+  bodyCanonical: Vec3[],
+  has3d: boolean,
+  bodyConf?: number[],
+): number[] {
   const lEye = bodyCanonical[2];
   const rEye = bodyCanonical[3];
-  const eyeMid = scaleVec(add(lEye, rEye), 0.5);
+  const lEar = bodyCanonical[4];
+  const rEar = bodyCanonical[5];
   const ex = normalizeVec(sub(rEye, lEye), { x: 1, y: 0, z: 0 });
-  const forwardHint = has3d ? sub(nose, eyeMid) : { x: 0, y: 0, z: 1 };
+  const fallbackForward: Vec3 = { x: 0, y: 0, z: 1 };
+
+  let forwardHint: Vec3 = fallbackForward;
+  if (has3d) {
+    const lEarOk = !bodyConf || (bodyConf[4] ?? 0) >= 0.05;
+    const rEarOk = !bodyConf || (bodyConf[5] ?? 0) >= 0.05;
+    if (lEarOk || rEarOk) {
+      const eyeMid = scaleVec(add(lEye, rEye), 0.5);
+      const earMid =
+        lEarOk && rEarOk
+          ? scaleVec(add(lEar, rEar), 0.5)
+          : lEarOk
+            ? lEar
+            : rEar;
+      const candidate = sub(eyeMid, earMid);
+      const crossCand = cross(candidate, ex);
+      if (norm(crossCand) >= EPS && crossCand.y >= 0) {
+        forwardHint = candidate;
+      }
+    }
+  }
+
   const ey = normalizeVec(cross(forwardHint, ex), { x: 0, y: 1, z: 0 });
   const ez = normalizeVec(cross(ex, ey), { x: 0, y: 0, z: 1 });
   return basisToRot6d({ ex, ey, ez });
@@ -375,10 +401,14 @@ export function normalizeHolisticFrames(
     const rightBuilt = buildHandVec(rf.rightHand, rightPalmScale, false, prevRightKeyPos);
 
     // 3. Face / NMM (74): headRot6d (6) + headRotVel (6) + 52 ARKit + 10 geometric ratios
+    const bodyConfArr = Array.from(
+      { length: NUM_BODY_JOINTS },
+      (_, j) => rf.body[j]?.confidence ?? 0,
+    );
     const headRot6d =
       rf.headRot6d && rf.headRot6d.length === 6
         ? [...rf.headRot6d]
-        : estimateHeadRot6dFromBody(bodyCanonical, rf.has3d);
+        : estimateHeadRot6dFromBody(bodyCanonical, rf.has3d, bodyConfArr);
     const headRotVel = headRot6d.map((v, idx) => (prevHeadRot6d ? v - prevHeadRot6d[idx] : 0));
     const hasArkitFace = Boolean(rf.arkitBlendshapes && rf.arkitBlendshapes.length === NUM_ARKIT_BLENDSHAPES);
     const arkit = hasArkitFace
