@@ -1,9 +1,9 @@
 /**
- * OpenSign Canonical 24 FPS Holistic Pose Contract (`opensign.pose.v1`).
+ * OpenDeaf Canonical 24 FPS Holistic Pose Contract (`opendeaf.pose.v1`).
  *
  * Shared across:
  *   - Horizon 1 browser capture (MediaPipe Tasks), local DTW phrase matching, and 3D VRM playback
- *   - Horizon 2 Python data pipelines (SignVerse-2M / CSL-News / HKSL), FSQ-VAE tokenizer, and OpenSign-BiLM
+ *   - Horizon 2 Python data pipelines (SignVerse-2M / CSL-News / HKSL), FSQ-VAE tokenizer, and OpenDeaf-BiLM
  *
  * Layout per frame (356 floats total):
  *   Body       [0..78)    : 13 upper-body joints * 3D canonical coords (39) + velocity (39)
@@ -12,7 +12,7 @@
  *   Face / NMM [282..356) : 6D head rot (6) + 6D head rot vel (6) + 52 ARKit blendshapes (52) + 10 geometric face ratios (10)
  */
 
-export const SCHEMA_VERSION = "opensign.pose.v1" as const;
+export const SCHEMA_VERSION = "opendeaf.pose.v1" as const;
 export const CANONICAL_FPS = 24;
 
 export const BODY_JOINT_NAMES = [

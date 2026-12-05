@@ -5,16 +5,16 @@ import {
   type CanonicalPoseFrame,
 } from "./schema.js";
 
-const MAGIC = 0x4f535031; // "OSP1"
+const MAGIC = 0x4f445031; // "ODP1"
 
 /**
- * Compact binary `.ospose` codec:
+ * Compact binary `.odpose` codec:
  *   Header: [magic: u32][headerJsonLen: u32][headerJsonUtf8]
  *   Payload: Float32Array of shape [numFrames, TOTAL_FRAME_DIM]
  *
  * Keeps raw pose streams ~34 KB/sec in float32 (or ~17 KB/sec when gzipped/float16).
  */
-export function encodeOsPoseBinary(clip: CanonicalPoseClip): Uint8Array {
+export function encodeOdPoseBinary(clip: CanonicalPoseClip): Uint8Array {
   const numFrames = clip.frames.length;
   const metadata = {
     schemaVersion: clip.schemaVersion,
@@ -54,11 +54,11 @@ export function encodeOsPoseBinary(clip: CanonicalPoseClip): Uint8Array {
   return u8;
 }
 
-export function decodeOsPoseBinary(bytes: Uint8Array): CanonicalPoseClip {
+export function decodeOdPoseBinary(bytes: Uint8Array): CanonicalPoseClip {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const magic = view.getUint32(0, true);
   if (magic !== MAGIC) {
-    throw new Error(`Invalid .ospose magic header: 0x${magic.toString(16)}`);
+    throw new Error(`Invalid .odpose magic header: 0x${magic.toString(16)}`);
   }
   const headerLen = view.getUint32(4, true);
   const paddedHeaderLen = Math.ceil(headerLen / 4) * 4;

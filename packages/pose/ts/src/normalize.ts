@@ -469,7 +469,7 @@ export function packFrameVector(streams: UnpackedStreams): number[] {
     streams.rightHand.length !== HAND_DIM ||
     streams.face.length !== FACE_DIM
   ) {
-    throw new Error("Stream dimensions do not match opensign.pose.v1 contract");
+    throw new Error("Stream dimensions do not match opendeaf.pose.v1 contract");
   }
   return [...streams.body, ...streams.leftHand, ...streams.rightHand, ...streams.face];
 }

@@ -1,4 +1,4 @@
-"""Frozen constants and Pydantic schemas for `opensign.pose.v1`.
+"""Frozen constants and Pydantic schemas for `opendeaf.pose.v1`.
 
 Exact byte/index parity with `packages/pose/ts/src/schema.ts`.
 """
@@ -11,7 +11,7 @@ from typing import Literal, Optional
 import numpy as np
 from pydantic import BaseModel, Field
 
-SCHEMA_VERSION = "opensign.pose.v1"
+SCHEMA_VERSION = "opendeaf.pose.v1"
 CANONICAL_FPS = 24
 
 BODY_JOINT_NAMES: tuple[str, ...] = (
@@ -106,7 +106,7 @@ FACE_SLICE = slice(BODY_DIM + HAND_DIM * 2, TOTAL_FRAME_DIM)
 
 class ClipProvenance(BaseModel):
     source: str
-    extractor_version: str = "opensign-0.1"
+    extractor_version: str = "opendeaf-0.1"
     license: str = "private-local"
     allow_public_training: bool = False
     allow_commercial_redistribution: bool = False

@@ -7,8 +7,8 @@ import {
   NUM_ARKIT_BLENDSHAPES,
   NUM_FACE_RATIOS,
   TOTAL_FRAME_DIM,
-  decodeOsPoseBinary,
-  encodeOsPoseBinary,
+  decodeOdPoseBinary,
+  encodeOdPoseBinary,
   normalizeHolisticFrames,
   packFrameVector,
   resampleToCanonicalFps,
@@ -93,7 +93,7 @@ function makeRawClip(offsetX = 0, offsetY = 0, scale = 1, pinch = false): RawHol
   });
 }
 
-describe("@opensign/pose canonical contract", () => {
+describe("@opendeaf/pose canonical contract", () => {
   it("packs exact 356-dimensional vectors matching stream slices", () => {
     expect(TOTAL_FRAME_DIM).toBe(356);
     expect(BODY_DIM + HAND_DIM * 2 + FACE_DIM).toBe(356);
@@ -196,7 +196,7 @@ describe("@opensign/pose canonical contract", () => {
     }
   });
 
-  it("smooths jitter with One-Euro filter, resamples to 24 FPS, and round-trips .ospose binary", () => {
+  it("smooths jitter with One-Euro filter, resamples to 24 FPS, and round-trips .odpose binary", () => {
     const raw60 = Array.from({ length: 30 }, (_, i) => {
       const f = makeRawClip(0, 0, 1)[0];
       return {
@@ -234,8 +234,8 @@ describe("@opensign/pose canonical contract", () => {
       },
     });
 
-    const encoded = encodeOsPoseBinary(clip);
-    const decoded = decodeOsPoseBinary(encoded);
+    const encoded = encodeOdPoseBinary(clip);
+    const decoded = decodeOdPoseBinary(encoded);
     expect(decoded.clipId).toBe(clip.clipId);
     expect(decoded.signLanguage).toBe("hksl");
     expect(decoded.frames).toHaveLength(clip.frames.length);

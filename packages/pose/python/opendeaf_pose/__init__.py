@@ -1,4 +1,4 @@
-"""OpenSign Canonical 24 FPS Pose Contract (`opensign.pose.v1`) — Python bindings."""
+"""OpenDeaf Canonical 24 FPS Pose Contract (`opendeaf.pose.v1`) — Python bindings."""
 
 from .schema import (
     ARKIT_BLENDSHAPE_NAMES,

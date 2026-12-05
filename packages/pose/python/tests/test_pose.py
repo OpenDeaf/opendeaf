@@ -1,8 +1,8 @@
-"""Unit tests verifying opensign_pose Python contract parity."""
+"""Unit tests verifying opendeaf_pose Python contract parity."""
 
 import numpy as np
 
-from opensign_pose import (
+from opendeaf_pose import (
     BODY_DIM,
     CANONICAL_FPS,
     FACE_DIM,

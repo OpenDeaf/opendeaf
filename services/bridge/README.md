@@ -1,9 +1,9 @@
 # Run the family chat
 
-From the OpenSign repository root, run the bridge and the Vite app in two terminals.
+From the OpenDeaf repository root, run the bridge and the Vite app in two terminals.
 
 ```sh
-.venv/bin/python -m uvicorn opensign_bridge.main:app --app-dir services/bridge --port 8731
+.venv/bin/python -m uvicorn opendeaf_bridge.main:app --app-dir services/bridge --port 8731
 ```
 
 ```sh
@@ -11,7 +11,7 @@ npm run build
 npm run dev:chat
 ```
 
-Open `http://localhost:5173`. The Vite server proxies `/api` to the bridge. Set `OPENSIGN_BRIDGE_URL` when starting Vite to use another address. A production web host should serve the built app and reverse-proxy `/api` to the bridge. Camera and microphone access require localhost or HTTPS.
+Open `http://localhost:5173`. The Vite server proxies `/api` to the bridge. Set `OPENDEAF_BRIDGE_URL` when starting Vite to use another address. A production web host should serve the built app and reverse-proxy `/api` to the bridge. Camera and microphone access require localhost or HTTPS.
 
 The app starts in Family Home Signs with Cantonese input and traditional Cantonese captions. The seven illustrated demo motions have labels in all three scripts. Choose HKSL, CSL or ASL in Calibration studio to enroll the family’s recordings for that language. Playback uses a full-phrase recording or an ordered sequence of enrolled clauses that covers the whole message. Unfamiliar messages keep their written caption and can show sign-order or fingerspelling cues.
 
@@ -23,14 +23,14 @@ The bridge works without keys. `GET /api/health` reports configuration. When the
 
 | Environment setting | Value |
 | --- | --- |
-| `OPENSIGN_LLM_BASE_URL` | Ollama server root such as `http://127.0.0.1:11434`, or an OpenAI-compatible API base ending in `/v1` |
-| `OPENSIGN_LLM_BACKEND` | `ollama` or `openai-compatible`. The default recognizes the standard Ollama port. |
-| `OPENSIGN_LLM_MODEL` | Installed model identifier. Defaults to `qwen3:8b`. |
-| `OPENSIGN_LLM_API_KEY` | Optional bearer token for the configured LLM |
-| `OPENSIGN_ASR_BACKEND` | `sensevoice`, `whisper.cpp`, or `openai-compatible` |
-| `OPENSIGN_ASR_BASE_URL` | SenseVoiceSmall or whisper.cpp server root, or OpenAI-compatible Whisper API base ending in `/v1` |
-| `OPENSIGN_ASR_MODEL` | OpenAI-compatible transcription model. Defaults to `whisper-1`. |
-| `OPENSIGN_ASR_API_KEY` | Optional bearer token for the configured ASR server |
+| `OPENDEAF_LLM_BASE_URL` | Ollama server root such as `http://127.0.0.1:11434`, or an OpenAI-compatible API base ending in `/v1` |
+| `OPENDEAF_LLM_BACKEND` | `ollama` or `openai-compatible`. The default recognizes the standard Ollama port. |
+| `OPENDEAF_LLM_MODEL` | Installed model identifier. Defaults to `qwen3:8b`. |
+| `OPENDEAF_LLM_API_KEY` | Optional bearer token for the configured LLM |
+| `OPENDEAF_ASR_BACKEND` | `sensevoice`, `whisper.cpp`, or `openai-compatible` |
+| `OPENDEAF_ASR_BASE_URL` | SenseVoiceSmall or whisper.cpp server root, or OpenAI-compatible Whisper API base ending in `/v1` |
+| `OPENDEAF_ASR_MODEL` | OpenAI-compatible transcription model. Defaults to `whisper-1`. |
+| `OPENDEAF_ASR_API_KEY` | Optional bearer token for the configured ASR server |
 
 The app uploads mono 16 kHz WAV when bridge ASR is selected. The adapters use the SenseVoice `/api/v1/asr`, whisper.cpp `/inference`, or Whisper `/audio/transcriptions` HTTP interface.
 

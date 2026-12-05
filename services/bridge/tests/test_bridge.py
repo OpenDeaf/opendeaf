@@ -2,7 +2,7 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from opensign_bridge import main
+from opendeaf_bridge import main
 
 client = TestClient(main.app)
 
@@ -10,9 +10,9 @@ client = TestClient(main.app)
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     for name in (
-        "OPENSIGN_LLM_BASE_URL",
-        "OPENSIGN_ASR_BASE_URL",
-        "OPENSIGN_LLM_BACKEND",
+        "OPENDEAF_LLM_BASE_URL",
+        "OPENDEAF_ASR_BASE_URL",
+        "OPENDEAF_LLM_BACKEND",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -96,9 +96,9 @@ def test_asr_unconfigured():
     [("ollama", "/api/chat"), ("openai-compatible", "/v1/chat/completions")],
 )
 def test_configured_llm(monkeypatch, backend, endpoint):
-    monkeypatch.setenv("OPENSIGN_LLM_BACKEND", backend)
+    monkeypatch.setenv("OPENDEAF_LLM_BACKEND", backend)
     monkeypatch.setenv(
-        "OPENSIGN_LLM_BASE_URL",
+        "OPENDEAF_LLM_BASE_URL",
         "http://local" + ("/v1" if backend == "openai-compatible" else ""),
     )
 
@@ -133,8 +133,8 @@ def test_configured_llm(monkeypatch, backend, endpoint):
     ],
 )
 def test_asr_adapters(monkeypatch, backend, path, field):
-    monkeypatch.setenv("OPENSIGN_ASR_BASE_URL", "http://local")
-    monkeypatch.setenv("OPENSIGN_ASR_BACKEND", backend)
+    monkeypatch.setenv("OPENDEAF_ASR_BASE_URL", "http://local")
+    monkeypatch.setenv("OPENDEAF_ASR_BACKEND", backend)
 
     async def post(self, url, **kwargs):
         assert url.endswith(path) and field in kwargs["files"]

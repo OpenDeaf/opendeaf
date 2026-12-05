@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .planning import ChatRequest, Label, PlanRequest, SignPlan, Tag, Text, local_plan
 
-app = FastAPI(title="OpenSign family bridge")
+app = FastAPI(title="OpenDeaf family bridge")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -19,18 +19,18 @@ app.add_middleware(
 
 
 def llm_backend():
-    url = os.getenv("OPENSIGN_LLM_BASE_URL", "").rstrip("/")
+    url = os.getenv("OPENDEAF_LLM_BASE_URL", "").rstrip("/")
     if not url:
         return "local-fallback"
-    return os.getenv("OPENSIGN_LLM_BACKEND") or (
+    return os.getenv("OPENDEAF_LLM_BACKEND") or (
         "ollama" if ":11434" in url and not url.endswith("/v1") else "openai-compatible"
     )
 
 
 def asr_backend():
     return (
-        os.getenv("OPENSIGN_ASR_BACKEND", "openai-compatible")
-        if os.getenv("OPENSIGN_ASR_BASE_URL")
+        os.getenv("OPENDEAF_ASR_BACKEND", "openai-compatible")
+        if os.getenv("OPENDEAF_ASR_BASE_URL")
         else "local-fallback"
     )
 
@@ -55,14 +55,14 @@ def headers(env_name):
 
 
 async def completion(system: str, payload: dict, *, structured=False) -> str:
-    base = os.environ["OPENSIGN_LLM_BASE_URL"].rstrip("/")
+    base = os.environ["OPENDEAF_LLM_BASE_URL"].rstrip("/")
     backend = llm_backend()
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
     body = {
-        "model": os.getenv("OPENSIGN_LLM_MODEL", "qwen3:8b"),
+        "model": os.getenv("OPENDEAF_LLM_MODEL", "qwen3:8b"),
         "messages": messages,
         "stream": False,
     }
@@ -76,7 +76,7 @@ async def completion(system: str, payload: dict, *, structured=False) -> str:
             body["response_format"] = {"type": "json_object"}
     async with httpx.AsyncClient(timeout=25) as client:
         response = await client.post(
-            url, json=body, headers=headers("OPENSIGN_LLM_API_KEY")
+            url, json=body, headers=headers("OPENDEAF_LLM_API_KEY")
         )
         response.raise_for_status()
         raw = response.json()
@@ -192,7 +192,7 @@ async def transcribe(
     }
     if not content or mime not in types:
         raise HTTPException(415, "Choose a supported audio recording.")
-    base = os.environ["OPENSIGN_ASR_BASE_URL"].rstrip("/")
+    base = os.environ["OPENDEAF_ASR_BASE_URL"].rstrip("/")
     language = {"zh-HK": "yue", "zh-CN": "zh", "en-US": "en"}.get(language, language)
     field = "file"
     if backend == "sensevoice":
@@ -206,7 +206,7 @@ async def transcribe(
     elif backend == "openai-compatible":
         endpoint = "/audio/transcriptions"
         data = {
-            "model": os.getenv("OPENSIGN_ASR_MODEL", "whisper-1"),
+            "model": os.getenv("OPENDEAF_ASR_MODEL", "whisper-1"),
             "language": "zh" if language == "yue" else language,
         }
     else:
@@ -216,7 +216,7 @@ async def transcribe(
             response = await client.post(
                 base + endpoint,
                 data=data,
-                headers=headers("OPENSIGN_ASR_API_KEY"),
+                headers=headers("OPENDEAF_ASR_API_KEY"),
                 files={field: ("turn." + types[mime], content, mime)},
             )
             response.raise_for_status()
