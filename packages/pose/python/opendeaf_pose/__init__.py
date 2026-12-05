@@ -27,6 +27,7 @@ from .schema import (
     ClipProvenance,
 )
 from .normalize import (
+    coco133_to_dwpose128,
     compute_hand_contact_distances,
     dwpose128_to_canonical,
     mirror_canonical_sequence,
@@ -60,6 +61,7 @@ __all__ = [
     "TOTAL_FRAME_DIM",
     "CanonicalPoseClip",
     "ClipProvenance",
+    "coco133_to_dwpose128",
     "compute_hand_contact_distances",
     "dwpose128_to_canonical",
     "mirror_canonical_sequence",

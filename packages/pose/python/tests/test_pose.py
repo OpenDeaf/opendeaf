@@ -293,3 +293,32 @@ def test_mirror_canonical_sequence_face_slice_and_involution():
     assert np.allclose(mir_ratios[:, 4], ratios[:, 3])
     assert np.allclose(mir_ratios[:, 9], -ratios[:, 9])
     assert np.allclose(mir_ratios[:, [2, 5, 6, 7, 8]], ratios[:, [2, 5, 6, 7, 8]])
+
+
+def test_coco133_to_dwpose128_and_face_ratio_clamping() -> None:
+    from opendeaf_pose import coco133_to_dwpose128, dwpose128_to_canonical
+
+    rng = np.random.default_rng(123)
+    coco = rng.normal(0.0, 0.25, size=(6, 1, 133, 2)).astype(np.float32)
+    coco[:, 0, 5] = [-0.2, 0.0]  # left shoulder
+    coco[:, 0, 6] = [0.2, 0.0]   # right shoulder
+    coco[:, 0, 11] = [-0.15, 0.5]
+    coco[:, 0, 12] = [0.15, 0.5]
+    # Collapse all face eye landmarks on top of each other to trigger division by ~EPS!
+    coco[:, 0, 23:91] = [0.0, -0.3]
+    scores = np.full((6, 1, 133), 0.9, dtype=np.float32)
+
+    dw = coco133_to_dwpose128(coco, scores)
+    assert dw.shape == (6, 128, 3)
+    # Neck = midpoint of shoulders (5 & 6)
+    assert np.allclose(dw[:, 1, :2], 0.0, atol=1e-6)
+
+    clip = dwpose128_to_canonical(
+        dw,
+        clip_id="csl-test",
+        sign_language="csl",
+        provenance=ClipProvenance(source="csl-news", license="research-only"),
+    )
+    assert np.all(np.isfinite(clip.features))
+    face_ratios = unpack_streams(clip.features)["face"][:, 64:74]
+    assert np.all(face_ratios >= -5.0) and np.all(face_ratios <= 5.0)

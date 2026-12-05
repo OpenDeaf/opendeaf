@@ -368,7 +368,58 @@ def compute_face_ratios_from_68(face68_xy: np.ndarray) -> np.ndarray:
             lip_pucker,
             lip_corner_asym,
         ]
-    return ratios
+    # Clamp extreme 2D eye-distance division artifacts while preserving physical facial motion.
+    return np.clip(np.nan_to_num(ratios, nan=0.0, posinf=5.0, neginf=-5.0), -5.0, 5.0).astype(np.float32)
+
+
+def coco133_to_dwpose128(
+    keypoints_xy: np.ndarray,
+    scores: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Convert COCO-WholeBody 133 keypoints (`[T, 133, 2|3]` or `[T, N, 133, 2|3]`) to DWPose-128 `[T, 128, 3]`."""
+    kpts = np.asarray(keypoints_xy, dtype=np.float32)
+    if kpts.ndim == 4:
+        kpts = kpts[:, 0]
+    if kpts.ndim != 3 or kpts.shape[1] != 133 or kpts.shape[2] < 2:
+        raise ValueError(f"Expected COCO-133 shape [T, 133, 2|3], got {kpts.shape}")
+
+    t_len = kpts.shape[0]
+    xy = np.nan_to_num(kpts[:, :, :2], nan=0.0, posinf=0.0, neginf=0.0)
+
+    if scores is not None:
+        sc_arr = np.asarray(scores, dtype=np.float32)
+        if sc_arr.ndim == 3:
+            sc_arr = sc_arr[:, 0]
+        if sc_arr.shape != (t_len, 133):
+            raise ValueError(f"Expected COCO-133 scores shape {(t_len, 133)}, got {sc_arr.shape}")
+        conf = np.clip(np.nan_to_num(sc_arr, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    elif kpts.shape[2] >= 3:
+        conf = np.clip(np.nan_to_num(kpts[:, :, 2], nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    else:
+        conf = np.ones((t_len, 133), dtype=np.float32)
+
+    out = np.zeros((t_len, 128, 3), dtype=np.float32)
+    # OpenPose-18 mapping from COCO-17 body joints
+    coco_to_op18 = (0, None, 6, 8, 10, 5, 7, 9, 12, 14, 16, 11, 13, 15, 2, 1, 4, 3)
+    for op_idx, coco_idx in enumerate(coco_to_op18):
+        if coco_idx is None:
+            # Neck = midpoint of COCO left_shoulder (5) & right_shoulder (6)
+            out[:, op_idx, :2] = 0.5 * (xy[:, 5] + xy[:, 6])
+            out[:, op_idx, 2] = np.minimum(conf[:, 5], conf[:, 6])
+        else:
+            out[:, op_idx, :2] = xy[:, coco_idx]
+            out[:, op_idx, 2] = conf[:, coco_idx]
+
+    # Face (68 landmarks): COCO 23..90 -> DWPose 18..85
+    out[:, 18:86, :2] = xy[:, 23:91]
+    out[:, 18:86, 2] = conf[:, 23:91]
+    # Left Hand (21): COCO 91..111 -> DWPose 86..106
+    out[:, 86:107, :2] = xy[:, 91:112]
+    out[:, 86:107, 2] = conf[:, 91:112]
+    # Right Hand (21): COCO 112..132 -> DWPose 107..127
+    out[:, 107:128, :2] = xy[:, 112:133]
+    out[:, 107:128, 2] = conf[:, 112:133]
+    return out
 
 
 def dwpose128_to_canonical(
