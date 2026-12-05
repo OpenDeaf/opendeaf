@@ -1,0 +1,466 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		7C9AF17054C14FEF8E6AE6C0 /* AvatarStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EADDA9477BBDB28B0F3FF56 /* AvatarStageView.swift */; };
+		17003E04AB4356041E7EFD7F /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9B13999A0623D29A75408DE /* AppViewModel.swift */; };
+		9304CFA4DAD7D0A32065DBA9 /* BridgeClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB89C469EF10C663EF48B86D /* BridgeClient.swift */; };
+		A636CDEF9E9EF5E65A9D9BFB /* CanonicalPoseMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */; };
+		AE16D6162092B096D84596D3 /* PersonalPhraseStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */; };
+		7E8838DF0170AE172CF832F8 /* SafetyGuardrail.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */; };
+		868415BB7F8C7B343FDFB596 /* SpeechEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AF1150278A54BF685A59849 /* SpeechEngine.swift */; };
+		EF8714A43CE00B8161C06055 /* VisionPoseRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA4CC098E6802EC84115E8AC /* VisionPoseRecorder.swift */; };
+		B9F3D6AF6D13ED3A8AB0AF52 /* OpenDeafComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F3650E0C9C7E3ADD2149EB3 /* OpenDeafComponents.swift */; };
+		A3BA1084629FF5B45FE1698F /* OpenDeafTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84F57FF135B12180B7192616 /* OpenDeafTheme.swift */; };
+		61552299FA3677DB2364B2DB /* OpenDeafApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37276896E71AE3F9F8F978E8 /* OpenDeafApp.swift */; };
+		BA143F863BE73052521EEE65 /* OpenDeafContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FFC76250C762899A97F19FA /* OpenDeafContract.swift */; };
+		AD1D1D0A5DD95C16513C99C4 /* CameraSignerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C90D8F7405E8B8D197F7438 /* CameraSignerView.swift */; };
+		CB4F60D2A971D1BB767C51A4 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECFCDFCA4F7D2E185C4CCCD2 /* ContentView.swift */; };
+		625B7CBF77CACD776447C387 /* PersonalStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C27A794B541754C282A92EE9 /* PersonalStudioView.swift */; };
+		C2092C3060B51F80AEAC8966 /* SettingsSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D7C7D5098F7EA475C9C41CA /* SettingsSheetView.swift */; };
+		4E68A6DB50E04C8F4756A87D /* SignStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06C90DF2149764FE0A988097 /* SignStageView.swift */; };
+		BCD4E16EF91E6CB5CCC702A2 /* SafetyAndPoseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7CC87B361BFF9F3678ED1A4 /* SafetyAndPoseTests.swift */; };
+		644EC03CD39FE2A0CF06FC87 /* everyday-safe-vocab.json in Resources */ = {isa = PBXBuildFile; fileRef = B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */; };
+		B02C8111C06EAC165734C450 /* safety-lexicon.json in Resources */ = {isa = PBXBuildFile; fileRef = 5366E224998420275B065545 /* safety-lexicon.json */; };
+		E2DDF29BACCB5AA45FA81F3A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3C9BA4D19A3E0A79CF49B24B /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		F1981E74AB3786725C5F3BF1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = DE4116545217944B4C439E2A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E9C3E42FB70E25D0F3A623DC;
+			remoteInfo = OpenDeaf;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		1E513B660586FD10DA4204D7 /* OpenDeaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenDeaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		840F37AC068B6CD112C4F697 /* OpenDeafTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenDeafTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		7EADDA9477BBDB28B0F3FF56 /* AvatarStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Avatar3D/AvatarStageView.swift"; sourceTree = "<group>"; };
+		F9B13999A0623D29A75408DE /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/AppViewModel.swift"; sourceTree = "<group>"; };
+		FB89C469EF10C663EF48B86D /* BridgeClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/BridgeClient.swift"; sourceTree = "<group>"; };
+		5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/CanonicalPoseMath.swift"; sourceTree = "<group>"; };
+		E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/PersonalPhraseStore.swift"; sourceTree = "<group>"; };
+		A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/SafetyGuardrail.swift"; sourceTree = "<group>"; };
+		9AF1150278A54BF685A59849 /* SpeechEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/SpeechEngine.swift"; sourceTree = "<group>"; };
+		EA4CC098E6802EC84115E8AC /* VisionPoseRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/VisionPoseRecorder.swift"; sourceTree = "<group>"; };
+		6F3650E0C9C7E3ADD2149EB3 /* OpenDeafComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/DesignSystem/OpenDeafComponents.swift"; sourceTree = "<group>"; };
+		84F57FF135B12180B7192616 /* OpenDeafTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/DesignSystem/OpenDeafTheme.swift"; sourceTree = "<group>"; };
+		37276896E71AE3F9F8F978E8 /* OpenDeafApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/OpenDeafApp.swift"; sourceTree = "<group>"; };
+		2FFC76250C762899A97F19FA /* OpenDeafContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Shared/OpenDeafContract.swift"; sourceTree = "<group>"; };
+		5C90D8F7405E8B8D197F7438 /* CameraSignerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Views/CameraSignerView.swift"; sourceTree = "<group>"; };
+		ECFCDFCA4F7D2E185C4CCCD2 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Views/ContentView.swift"; sourceTree = "<group>"; };
+		C27A794B541754C282A92EE9 /* PersonalStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Views/PersonalStudioView.swift"; sourceTree = "<group>"; };
+		2D7C7D5098F7EA475C9C41CA /* SettingsSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Views/SettingsSheetView.swift"; sourceTree = "<group>"; };
+		06C90DF2149764FE0A988097 /* SignStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Views/SignStageView.swift"; sourceTree = "<group>"; };
+		F7CC87B361BFF9F3678ED1A4 /* SafetyAndPoseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeafTests/SafetyAndPoseTests.swift"; sourceTree = "<group>"; };
+		B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "OpenDeaf/Resources/everyday-safe-vocab.json"; sourceTree = "<group>"; };
+		5366E224998420275B065545 /* safety-lexicon.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "OpenDeaf/Resources/safety-lexicon.json"; sourceTree = "<group>"; };
+		3C9BA4D19A3E0A79CF49B24B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "OpenDeaf/Assets.xcassets"; sourceTree = "<group>"; };
+		CFCEE0535823E30740FE8632 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "OpenDeaf/Info.plist"; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		F001BC2AF9EB5498B3360756 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D6B208DB47DA230159E08E40 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		E3585FAD1AA41C8DE0C73551 /* ROOT */ = {
+			isa = PBXGroup;
+			children = (
+				115BB632AB723030E3F1E760 /* OpenDeaf */,
+				0F2AD966D034AAC788FE842A /* OpenDeafTests */,
+				FE09FC8ADF379301B19F0D84 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		115BB632AB723030E3F1E760 /* OpenDeaf */ = {
+			isa = PBXGroup;
+			children = (
+				3725033BEBC939955FB82F26 /* Avatar3D */,
+				726C0691B791472D174D9F20 /* Core */,
+				5F4DD5A909662BA68551D969 /* DesignSystem */,
+				D9E79880AD421C152107A873 /* Resources */,
+				7F99B8BED1A080F4E3C5E166 /* Shared */,
+				487A5A41B56C87CA6AC3F4F2 /* Views */,
+				3C9BA4D19A3E0A79CF49B24B /* Assets.xcassets */,
+				CFCEE0535823E30740FE8632 /* Info.plist */,
+				37276896E71AE3F9F8F978E8 /* OpenDeafApp.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		3725033BEBC939955FB82F26 /* OpenDeaf/Avatar3D */ = {
+			isa = PBXGroup;
+			children = (
+				7EADDA9477BBDB28B0F3FF56 /* AvatarStageView.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		726C0691B791472D174D9F20 /* OpenDeaf/Core */ = {
+			isa = PBXGroup;
+			children = (
+				F9B13999A0623D29A75408DE /* AppViewModel.swift */,
+				FB89C469EF10C663EF48B86D /* BridgeClient.swift */,
+				5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */,
+				E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */,
+				A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */,
+				9AF1150278A54BF685A59849 /* SpeechEngine.swift */,
+				EA4CC098E6802EC84115E8AC /* VisionPoseRecorder.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		5F4DD5A909662BA68551D969 /* OpenDeaf/DesignSystem */ = {
+			isa = PBXGroup;
+			children = (
+				6F3650E0C9C7E3ADD2149EB3 /* OpenDeafComponents.swift */,
+				84F57FF135B12180B7192616 /* OpenDeafTheme.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		D9E79880AD421C152107A873 /* OpenDeaf/Resources */ = {
+			isa = PBXGroup;
+			children = (
+				B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */,
+				5366E224998420275B065545 /* safety-lexicon.json */,
+			);
+			sourceTree = "<group>";
+		};
+		7F99B8BED1A080F4E3C5E166 /* OpenDeaf/Shared */ = {
+			isa = PBXGroup;
+			children = (
+				2FFC76250C762899A97F19FA /* OpenDeafContract.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		487A5A41B56C87CA6AC3F4F2 /* OpenDeaf/Views */ = {
+			isa = PBXGroup;
+			children = (
+				5C90D8F7405E8B8D197F7438 /* CameraSignerView.swift */,
+				ECFCDFCA4F7D2E185C4CCCD2 /* ContentView.swift */,
+				C27A794B541754C282A92EE9 /* PersonalStudioView.swift */,
+				2D7C7D5098F7EA475C9C41CA /* SettingsSheetView.swift */,
+				06C90DF2149764FE0A988097 /* SignStageView.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		0F2AD966D034AAC788FE842A /* OpenDeafTests */ = {
+			isa = PBXGroup;
+			children = (
+				F7CC87B361BFF9F3678ED1A4 /* SafetyAndPoseTests.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		FE09FC8ADF379301B19F0D84 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				1E513B660586FD10DA4204D7 /* OpenDeaf.app */,
+				840F37AC068B6CD112C4F697 /* OpenDeafTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		E9C3E42FB70E25D0F3A623DC /* OpenDeaf */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 23746EFE221170E24101FE05 /* Build configuration list for PBXNativeTarget "OpenDeaf" */;
+			buildPhases = (
+				8682261519D15BD64A9E5D31 /* Sources */,
+				F001BC2AF9EB5498B3360756 /* Frameworks */,
+				E28FAD8F60ECDED9B4AD087A /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = OpenDeaf;
+			productName = OpenDeaf;
+			productReference = 1E513B660586FD10DA4204D7 /* OpenDeaf.app */;
+			productType = "com.apple.product-type.application";
+		};
+		5F17008F398BD7A494E741F0 /* OpenDeafTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 48751F087EE6031B0313610C /* Build configuration list for PBXNativeTarget "OpenDeafTests" */;
+			buildPhases = (
+				29BEEA3D856852A8CC3247ED /* Sources */,
+				D6B208DB47DA230159E08E40 /* Frameworks */,
+				96B4702EF39C73C4DCF44E6C /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				8C6CC8DB85E0E4FCFD7EC63E /* PBXTargetDependency */,
+			);
+			name = OpenDeafTests;
+			productName = OpenDeafTests;
+			productReference = 840F37AC068B6CD112C4F697 /* OpenDeafTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		DE4116545217944B4C439E2A /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2640;
+				LastUpgradeCheck = 2640;
+				TargetAttributes = {
+					E9C3E42FB70E25D0F3A623DC = {
+						CreatedOnToolsVersion = 26.4;
+					};
+					5F17008F398BD7A494E741F0 = {
+						CreatedOnToolsVersion = 26.4;
+						TestTargetID = E9C3E42FB70E25D0F3A623DC;
+					};
+				};
+			};
+			buildConfigurationList = 3D29D9F3A882C4202964FB56 /* Build configuration list for PBXProject "OpenDeaf" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = E3585FAD1AA41C8DE0C73551;
+			productRefGroup = FE09FC8ADF379301B19F0D84 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				E9C3E42FB70E25D0F3A623DC /* OpenDeaf */,
+				5F17008F398BD7A494E741F0 /* OpenDeafTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		E28FAD8F60ECDED9B4AD087A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				644EC03CD39FE2A0CF06FC87 /* everyday-safe-vocab.json */,
+				B02C8111C06EAC165734C450 /* safety-lexicon.json */,
+				E2DDF29BACCB5AA45FA81F3A /* Assets.xcassets */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		96B4702EF39C73C4DCF44E6C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		8682261519D15BD64A9E5D31 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7C9AF17054C14FEF8E6AE6C0 /* AvatarStageView.swift */,
+				17003E04AB4356041E7EFD7F /* AppViewModel.swift */,
+				9304CFA4DAD7D0A32065DBA9 /* BridgeClient.swift */,
+				A636CDEF9E9EF5E65A9D9BFB /* CanonicalPoseMath.swift */,
+				AE16D6162092B096D84596D3 /* PersonalPhraseStore.swift */,
+				7E8838DF0170AE172CF832F8 /* SafetyGuardrail.swift */,
+				868415BB7F8C7B343FDFB596 /* SpeechEngine.swift */,
+				EF8714A43CE00B8161C06055 /* VisionPoseRecorder.swift */,
+				B9F3D6AF6D13ED3A8AB0AF52 /* OpenDeafComponents.swift */,
+				A3BA1084629FF5B45FE1698F /* OpenDeafTheme.swift */,
+				61552299FA3677DB2364B2DB /* OpenDeafApp.swift */,
+				BA143F863BE73052521EEE65 /* OpenDeafContract.swift */,
+				AD1D1D0A5DD95C16513C99C4 /* CameraSignerView.swift */,
+				CB4F60D2A971D1BB767C51A4 /* ContentView.swift */,
+				625B7CBF77CACD776447C387 /* PersonalStudioView.swift */,
+				C2092C3060B51F80AEAC8966 /* SettingsSheetView.swift */,
+				4E68A6DB50E04C8F4756A87D /* SignStageView.swift */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		29BEEA3D856852A8CC3247ED /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BCD4E16EF91E6CB5CCC702A2 /* SafetyAndPoseTests.swift */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		8C6CC8DB85E0E4FCFD7EC63E /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E9C3E42FB70E25D0F3A623DC /* OpenDeaf */;
+			targetProxy = F1981E74AB3786725C5F3BF1 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		855D4B0C75ECD556474FD8F5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		4E74312DBBD620AE1CB5D771 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		967DE5DAE8F9C3546488D3FD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = ;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = OpenDeaf/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.opendeaf.familybeta;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		70A5F3AAC43D0790B57ED51A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = ;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = OpenDeaf/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.opendeaf.familybeta;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		616BE68C55EDB13288068B2F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = ;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.opendeaf.familybeta.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenDeaf.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenDeaf";
+			};
+			name = Debug;
+		};
+		E78E6D81968C56020FDC7FF2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = ;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.opendeaf.familybeta.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenDeaf.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenDeaf";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		3D29D9F3A882C4202964FB56 /* Build configuration list for PBXProject "OpenDeaf" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				855D4B0C75ECD556474FD8F5 /* Debug */,
+				4E74312DBBD620AE1CB5D771 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		23746EFE221170E24101FE05 /* Build configuration list for PBXNativeTarget "OpenDeaf" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				967DE5DAE8F9C3546488D3FD /* Debug */,
+				70A5F3AAC43D0790B57ED51A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		48751F087EE6031B0313610C /* Build configuration list for PBXNativeTarget "OpenDeafTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				616BE68C55EDB13288068B2F /* Debug */,
+				E78E6D81968C56020FDC7FF2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = DE4116545217944B4C439E2A /* Project object */;
+}

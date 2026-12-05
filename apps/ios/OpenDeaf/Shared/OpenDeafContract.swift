@@ -1,0 +1,422 @@
+import CoreGraphics
+import Foundation
+
+public enum SignLanguage: String, CaseIterable, Codable, Identifiable, Sendable {
+    case hksl
+    case csl
+    case asl
+    case family
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .hksl: return "HKSL 香港手語"
+        case .csl: return "CSL 中國手語"
+        case .asl: return "ASL"
+        case .family: return "Family Home Signs"
+        }
+    }
+
+    public var nativeBadge: String {
+        switch self {
+        case .hksl: return "HKSL"
+        case .csl: return "CSL"
+        case .asl: return "ASL"
+        case .family: return "Family"
+        }
+    }
+
+    public var supportsNeural: Bool {
+        self != .family
+    }
+}
+
+public enum SpokenLanguage: String, CaseIterable, Codable, Identifiable, Sendable {
+    case yue
+    case zh
+    case en
+
+    public var id: String { rawValue }
+
+    public var localeIdentifier: String {
+        switch self {
+        case .yue: return "zh-HK"
+        case .zh: return "zh-CN"
+        case .en: return "en-US"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .yue: return "廣東話 · Cantonese"
+        case .zh: return "普通話 · Mandarin"
+        case .en: return "English · US"
+        }
+    }
+}
+
+public enum WrittenScript: String, CaseIterable, Codable, Identifiable, Sendable {
+    case zhHantHK = "zh-Hant-HK"
+    case zhHans = "zh-Hans"
+    case en = "en"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .zhHantHK: return "繁體粵文"
+        case .zhHans: return "簡體中文"
+        case .en: return "English"
+        }
+    }
+}
+
+public enum PlaybackTier: String, Equatable, Sendable {
+    case personalClip
+    case neuralBiLM
+    case composedPreview
+    case captionOnly
+    case verifying
+    case blockedHighStakes
+
+    public var badgeTitle: String {
+        switch self {
+        case .personalClip: return "Personal recording"
+        case .neuralBiLM: return "Neural preview (OpenDeaf-BiLM)"
+        case .composedPreview: return "Gloss preview (illustrative)"
+        case .captionOnly: return "Caption only"
+        case .verifying: return "Caption only · Verifying plan"
+        case .blockedHighStakes: return "Caption only · Safety guardrail"
+        }
+    }
+
+    public var isPlayable: Bool {
+        switch self {
+        case .personalClip, .neuralBiLM, .composedPreview:
+            return true
+        case .captionOnly, .verifying, .blockedHighStakes:
+            return false
+        }
+    }
+}
+
+public enum PlaybackSpeed: Double, CaseIterable, Identifiable, Sendable {
+    case half = 0.5
+    case slow = 0.75
+    case normal = 1.0
+    case fast = 1.25
+
+    public var id: Double { rawValue }
+
+    public var label: String {
+        switch self {
+        case .half: return "0.5×"
+        case .slow: return "0.75×"
+        case .normal: return "1×"
+        case .fast: return "1.25×"
+        }
+    }
+}
+
+public struct PoseFrame: Codable, Equatable, Sendable {
+    public var features: [Float]
+    public var hasLeftHand: Bool
+    public var hasRightHand: Bool
+    public var hasArkitFace: Bool
+
+    public init(
+        features: [Float],
+        hasLeftHand: Bool = true,
+        hasRightHand: Bool = true,
+        hasArkitFace: Bool = false
+    ) {
+        self.features = features
+        self.hasLeftHand = hasLeftHand
+        self.hasRightHand = hasRightHand
+        self.hasArkitFace = hasArkitFace
+    }
+}
+
+public struct CanonicalClip: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var fps: Double
+    public var signLanguage: String
+    public var writtenScript: String
+    public var leftPalmScale: Float
+    public var rightPalmScale: Float
+    public var frames: [PoseFrame]
+    public var source: String
+    public var durationSeconds: Double
+
+    public init(
+        id: String,
+        fps: Double = 24.0,
+        signLanguage: String,
+        writtenScript: String,
+        leftPalmScale: Float = 0.22,
+        rightPalmScale: Float = 0.22,
+        frames: [PoseFrame],
+        source: String = "opendeaf-bilm",
+        durationSeconds: Double? = nil
+    ) {
+        self.id = id
+        self.fps = fps > 0 ? fps : 24.0
+        self.signLanguage = signLanguage
+        self.writtenScript = writtenScript
+        self.leftPalmScale = leftPalmScale
+        self.rightPalmScale = rightPalmScale
+        self.frames = frames
+        self.source = source
+        self.durationSeconds = durationSeconds ?? (Double(frames.count) / max(1.0, self.fps))
+    }
+}
+
+public struct PersonalPhrase: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var signLanguage: SignLanguage
+    public var meaningYue: String
+    public var meaningZh: String
+    public var meaningEn: String
+    public var glossHint: String
+    public var isHighStakes: Bool
+    public var clips: [CanonicalClip]
+    public var createdAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        signLanguage: SignLanguage,
+        meaningYue: String,
+        meaningZh: String,
+        meaningEn: String,
+        glossHint: String,
+        isHighStakes: Bool = false,
+        clips: [CanonicalClip],
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.signLanguage = signLanguage
+        self.meaningYue = meaningYue
+        self.meaningZh = meaningZh
+        self.meaningEn = meaningEn
+        self.glossHint = glossHint
+        self.isHighStakes = isHighStakes
+        self.clips = clips
+        self.createdAt = createdAt
+    }
+
+    public func label(for script: WrittenScript) -> String {
+        switch script {
+        case .zhHantHK:
+            return meaningYue.isEmpty ? (meaningZh.isEmpty ? meaningEn : meaningZh) : meaningYue
+        case .zhHans:
+            return meaningZh.isEmpty ? (meaningYue.isEmpty ? meaningEn : meaningYue) : meaningZh
+        case .en:
+            return meaningEn.isEmpty ? (meaningYue.isEmpty ? meaningZh : meaningYue) : meaningEn
+        }
+    }
+}
+
+public struct SignPlanResult: Codable, Equatable, Sendable {
+    public var caption: String
+    public var llmSuggestion: String?
+    public var signLanguage: String
+    public var writtenScript: String
+    public var glossSequence: [String]
+    public var nmmTags: [String]
+    public var matchedPhraseIds: [String]
+    public var fingerspellingSpans: [String]
+    public var isHighStakes: Bool
+    public var backend: String
+
+    public init(
+        caption: String,
+        llmSuggestion: String? = nil,
+        signLanguage: String,
+        writtenScript: String,
+        glossSequence: [String] = [],
+        nmmTags: [String] = [],
+        matchedPhraseIds: [String] = [],
+        fingerspellingSpans: [String] = [],
+        isHighStakes: Bool = false,
+        backend: String = "device"
+    ) {
+        self.caption = caption
+        self.llmSuggestion = llmSuggestion
+        self.signLanguage = signLanguage
+        self.writtenScript = writtenScript
+        self.glossSequence = glossSequence
+        self.nmmTags = nmmTags
+        self.matchedPhraseIds = matchedPhraseIds
+        self.fingerspellingSpans = fingerspellingSpans
+        self.isHighStakes = isHighStakes
+        self.backend = backend
+    }
+}
+
+public struct SafetyEligibility: Equatable, Sendable {
+    public var eligible: Bool
+    public var isEverydaySafe: Bool
+    public var isHighStakes: Bool
+    public var status: String
+    public var reason: String
+
+    public init(
+        eligible: Bool,
+        isEverydaySafe: Bool,
+        isHighStakes: Bool,
+        status: String,
+        reason: String
+    ) {
+        self.eligible = eligible
+        self.isEverydaySafe = isEverydaySafe
+        self.isHighStakes = isHighStakes
+        self.status = status
+        self.reason = reason
+    }
+}
+
+public struct BridgeHealthStatus: Equatable, Sendable {
+    public var reachable: Bool
+    public var neuralAvailable: Bool
+    public var neuralBackend: String
+    public var supportedSignLanguages: [String]
+    public var maxTextTokens: Int
+    public var maxSltFrames: Int
+    public var latencyMs: Int?
+    public var errorMessage: String?
+
+    public init(
+        reachable: Bool = false,
+        neuralAvailable: Bool = false,
+        neuralBackend: String = "unconfigured",
+        supportedSignLanguages: [String] = ["hksl", "csl", "asl"],
+        maxTextTokens: Int = 47,
+        maxSltFrames: Int = 600,
+        latencyMs: Int? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.reachable = reachable
+        self.neuralAvailable = neuralAvailable
+        self.neuralBackend = neuralBackend
+        self.supportedSignLanguages = supportedSignLanguages
+        self.maxTextTokens = maxTextTokens
+        self.maxSltFrames = maxSltFrames
+        self.latencyMs = latencyMs
+        self.errorMessage = errorMessage
+    }
+}
+
+public struct ChatMessage: Identifiable, Equatable, Sendable {
+    public var id: UUID
+    public var senderLabel: String
+    public var isAI: Bool
+    public var isDad: Bool
+    public var text: String
+    public var timestamp: Date
+    public var isHighStakes: Bool
+
+    public init(
+        id: UUID = UUID(),
+        senderLabel: String,
+        isAI: Bool = false,
+        isDad: Bool = false,
+        text: String,
+        timestamp: Date = Date(),
+        isHighStakes: Bool = false
+    ) {
+        self.id = id
+        self.senderLabel = senderLabel
+        self.isAI = isAI
+        self.isDad = isDad
+        self.text = text
+        self.timestamp = timestamp
+        self.isHighStakes = isHighStakes
+    }
+}
+
+public struct PendingSltReview: Equatable, Sendable {
+    public var text: String
+    public var confidence: Double
+    public var status: String
+    public var isHighStakes: Bool
+    public var capturedClip: CanonicalClip
+    public var isConfirmed: Bool
+
+    public init(
+        text: String,
+        confidence: Double,
+        status: String,
+        isHighStakes: Bool,
+        capturedClip: CanonicalClip,
+        isConfirmed: Bool = false
+    ) {
+        self.text = text
+        self.confidence = confidence
+        self.status = status
+        self.isHighStakes = isHighStakes
+        self.capturedClip = capturedClip
+        self.isConfirmed = isConfirmed
+    }
+}
+
+public enum AppTab: String, CaseIterable, Identifiable, Sendable {
+    case signStage
+    case cameraSigner
+    case studio
+    case settings
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .signStage: return "Sign"
+        case .cameraSigner: return "Camera"
+        case .studio: return "Studio"
+        case .settings: return "Connect"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .signStage: return "hand.wave.fill"
+        case .cameraSigner: return "video.fill"
+        case .studio: return "square.grid.2x2.fill"
+        case .settings: return "antenna.radiowaves.left.and.right"
+        }
+    }
+}
+
+public struct SkeletonOverlayPoint: Equatable, Sendable {
+    public var x: CGFloat
+    public var y: CGFloat
+    public var confidence: Float
+
+    public init(x: CGFloat, y: CGFloat, confidence: Float) {
+        self.x = x
+        self.y = y
+        self.confidence = confidence
+    }
+}
+
+public struct LivePoseOverlay: Equatable, Sendable {
+    public var bodyPoints: [SkeletonOverlayPoint]
+    public var leftHandPoints: [SkeletonOverlayPoint]
+    public var rightHandPoints: [SkeletonOverlayPoint]
+    public var frameCount: Int
+    public var handConfidence: Float
+
+    public init(
+        bodyPoints: [SkeletonOverlayPoint] = [],
+        leftHandPoints: [SkeletonOverlayPoint] = [],
+        rightHandPoints: [SkeletonOverlayPoint] = [],
+        frameCount: Int = 0,
+        handConfidence: Float = 0
+    ) {
+        self.bodyPoints = bodyPoints
+        self.leftHandPoints = leftHandPoints
+        self.rightHandPoints = rightHandPoints
+        self.frameCount = frameCount
+        self.handConfidence = handConfidence
+    }
+}
