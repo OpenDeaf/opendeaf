@@ -121,19 +121,24 @@ public struct BridgeClient: Sendable {
   }
   public func generateNeuralSlg(
     serverURL: String, text: String, signLanguage: SignLanguage, writtenScript: WrittenScript,
-    nmmTags: [String]
+    nmmTags: [String], unrestricted: Bool = false, maxSignSteps: Int = 36
   )
     async throws -> (status: String, isHighStakes: Bool, clip: CanonicalClip?, message: String?)
   {
+    let effectiveLang: SignLanguage =
+      (unrestricted && signLanguage == .family) ? .hksl : signLanguage
     let r: SLG = try await request(
       serverURL, "neural-slg",
       body: [
-        "text": text, "sign_language": signLanguage.rawValue,
+        "text": text, "sign_language": effectiveLang.rawValue,
         "written_script": writtenScript.rawValue, "nmm_tags": nmmTags,
+        "unrestricted": unrestricted,
+        "max_sign_steps": maxSignSteps,
+        "min_sign_steps": min(4, maxSignSteps),
       ], timeout: 120)
     var clip: CanonicalClip?
-    if r.status == "ok" && !r.isHighStakes {
-      guard r.generatedTicks > 0, r.fps > 0, r.signLanguage == signLanguage.rawValue,
+    if r.status == "ok" && (unrestricted || !r.isHighStakes) {
+      guard r.generatedTicks > 0, r.fps > 0, r.signLanguage == effectiveLang.rawValue,
         r.writtenScript == writtenScript.rawValue,
         !r.frames.isEmpty, r.frames.allSatisfy({ $0.count == 356 && $0.allSatisfy(\.isFinite) })
       else { throw URLError(.cannotParseResponse) }
@@ -142,7 +147,7 @@ public struct BridgeClient: Sendable {
         writtenScript: r.writtenScript,
         frames: r.frames.map { PoseFrame(features: $0) })
     }
-    return (r.status, r.isHighStakes, clip, r.message)
+    return (r.status, unrestricted ? false : r.isHighStakes, clip, r.message)
   }
   private struct SLT: Decodable {
     let status, text: String

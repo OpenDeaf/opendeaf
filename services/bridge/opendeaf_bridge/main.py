@@ -368,8 +368,9 @@ class NeuralSLGRequest(BaseModel):
     sign_language: Code = "hksl"
     written_script: Code = "zh-Hant-HK"
     nmm_tags: list[Tag] = Field(default_factory=list, max_length=8)
-    max_sign_steps: int = Field(default=36, ge=4, le=96)
+    max_sign_steps: int = Field(default=36, ge=4, le=120)
     min_sign_steps: int = Field(default=6, ge=1, le=48)
+    unrestricted: bool = False
 
 
 class NeuralSLTRequest(BaseModel):
@@ -405,11 +406,15 @@ def _get_neural_semaphore() -> asyncio.Semaphore:
     return sem
 
 
-async def _run_neural_bounded(request: Request, fn, *args, **kwargs):
+async def _run_neural_bounded(request: Request, fn, *args, queue_timeout: float | None = None, **kwargs):
     if await request.is_disconnected():
         raise HTTPException(499, "Client disconnected before neural inference started.")
     sem = _get_neural_semaphore()
-    timeout = max(0.05, float(os.getenv("OPENDEAF_NEURAL_QUEUE_TIMEOUT", "0.25")))
+    timeout = (
+        queue_timeout
+        if queue_timeout is not None
+        else max(0.05, float(os.getenv("OPENDEAF_NEURAL_QUEUE_TIMEOUT", "0.25")))
+    )
     try:
         await asyncio.wait_for(sem.acquire(), timeout=timeout)
     except asyncio.TimeoutError as err:
@@ -429,27 +434,32 @@ async def _run_neural_bounded(request: Request, fn, *args, **kwargs):
 @app.post("/api/neural-slg")
 async def neural_slg(req: NeuralSLGRequest, request: Request):
     backend = neural_backend()
-    # Hard fail-closed gate BEFORE touching neural runtime or queueing GPU work.
-    elig = evaluate_neural_slg_eligibility(
-        req.text,
-        sign_language=req.sign_language,
-        nmm_tags=req.nmm_tags,
-        supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
-        max_chars=240,
-        max_tokens=MAX_NEURAL_TEXT_TOKENS,
-    )
-    if not elig["eligible"]:
-        return {
-            "status": elig["status"],
-            "is_high_stakes": elig["is_high_stakes"],
-            "fps": 24,
-            "frames": [],
-            "generated_ticks": 0,
-            "sign_language": req.sign_language,
-            "written_script": req.written_script,
-            "backend": backend,
-            "message": elig["reason"],
-        }
+    effective_lang = req.sign_language
+    if req.unrestricted:
+        if effective_lang.strip().lower() == "family":
+            effective_lang = "hksl"
+    else:
+        # Hard fail-closed gate BEFORE touching neural runtime or queueing GPU work.
+        elig = evaluate_neural_slg_eligibility(
+            req.text,
+            sign_language=req.sign_language,
+            nmm_tags=req.nmm_tags,
+            supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
+            max_chars=240,
+            max_tokens=MAX_NEURAL_TEXT_TOKENS,
+        )
+        if not elig["eligible"]:
+            return {
+                "status": elig["status"],
+                "is_high_stakes": elig["is_high_stakes"],
+                "fps": 24,
+                "frames": [],
+                "generated_ticks": 0,
+                "sign_language": req.sign_language,
+                "written_script": req.written_script,
+                "backend": backend,
+                "message": elig["reason"],
+            }
 
     rt = get_neural_runtime()
     if rt is None:
@@ -459,20 +469,23 @@ async def neural_slg(req: NeuralSLGRequest, request: Request):
             "fps": 24,
             "frames": [],
             "generated_ticks": 0,
-            "sign_language": req.sign_language,
+            "sign_language": effective_lang,
             "written_script": req.written_script,
             "backend": "unconfigured",
         }
     try:
+        extra_kwargs = {"unrestricted": True} if req.unrestricted else {}
         out = await _run_neural_bounded(
             request,
             rt.generate_slg,
+            queue_timeout=4.0 if req.unrestricted else None,
             text=req.text,
-            sign_language=req.sign_language,
+            sign_language=effective_lang,
             written_script=req.written_script,
             nmm_tags=req.nmm_tags,
             max_sign_steps=req.max_sign_steps,
             min_sign_steps=req.min_sign_steps,
+            **extra_kwargs,
         )
     except UnsupportedSignLanguageError as err:
         return {

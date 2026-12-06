@@ -14,7 +14,13 @@ import SwiftUI
   @Published public private(set) var nmmTags = [String]()
   @Published public private(set) var fingerspellingSpans = [String]()
   @Published public private(set) var activeClip: CanonicalClip?
-  @Published public var isPlaying = false
+  @Published public var isPlaying = false {
+    didSet {
+      if oldValue && !isPlaying && playbackProgress >= 0.99 {
+        advanceLiveQueueIfNeeded()
+      }
+    }
+  }
   @Published public var playbackSpeed: PlaybackSpeed = .normal
   @Published public var playbackProgress = 0.0
   @Published public private(set) var isGeneratingNeural = false
@@ -34,6 +40,17 @@ import SwiftUI
   @Published public var highContrastLightMode = UserDefaults.standard.bool(forKey: "OpenDeaf.light")
   {
     didSet { UserDefaults.standard.set(highContrastLightMode, forKey: "OpenDeaf.light") }
+  }
+  @Published public var unrestrictedLiveMode: Bool =
+    UserDefaults.standard.object(forKey: "OpenDeaf.unrestrictedLive") as? Bool ?? true
+  {
+    didSet {
+      UserDefaults.standard.set(unrestrictedLiveMode, forKey: "OpenDeaf.unrestrictedLive")
+      liveFlushTask?.cancel()
+      liveStreamTask?.cancel()
+      queuedClips.removeAll()
+      schedulePlan()
+    }
   }
   @Published public var avatarStyle: AvatarRenderStyle =
     AvatarRenderStyle(rawValue: UserDefaults.standard.string(forKey: "OpenDeaf.avatarStyle") ?? "")
@@ -55,7 +72,10 @@ import SwiftUI
   private let store: PersonalPhraseStore
   private var subscriptions = Set<AnyCancellable>()
   private var planTask: Task<Void, Never>?, healthTask: Task<Void, Never>?,
-    micTask: Task<Void, Never>?, sltTask: Task<Void, Never>?
+    micTask: Task<Void, Never>?, sltTask: Task<Void, Never>?,
+    liveFlushTask: Task<Void, Never>?, liveStreamTask: Task<Void, Never>?
+  private var queuedClips = [CanonicalClip]()
+  private var liveDispatchedPrefixCount = 0
   private var generation = PlanGeneration(key: "", gen: 0)
   private var settled: SettledPlanState?, neural: NeuralClipState?, plan: SignPlanResult?
   private var blockedSources = Set<String>()
@@ -140,6 +160,42 @@ import SwiftUI
       maxTextTokens: min(47, health.maxTextTokens))
   }
   private func render() {
+    if unrestrictedLiveMode {
+      let clips = exactPhrase?.clips ?? []
+      let personal = clips.last { $0.source == "vision-camera" || $0.source == "personal" }
+      let generated = neural?.clip(for: generation)
+      safetyReason = ""
+      if let personal {
+        selectedTier = .personalClip
+        if personal.id != activeClip?.id {
+          activeClip = personal
+          playbackProgress = 0
+          isPlaying = true
+        }
+        return
+      }
+      if let generated {
+        selectedTier = .neuralBiLM
+        if generated.id != activeClip?.id {
+          activeClip = generated
+          playbackProgress = 0
+          isPlaying = true
+        }
+        return
+      }
+      // Keep the current VRM digital human signing or breathing smoothly while the next clip generates.
+      selectedTier = activeClip?.source == "illustrative-starter" ? .composedPreview : .neuralBiLM
+      if activeClip == nil, !SafetyGuardrail.normalize(displayCaption).isEmpty,
+        let starter = composedClipUnrestricted() ?? clips.last
+      {
+        selectedTier = .composedPreview
+        activeClip = starter
+        playbackProgress = 0
+        isPlaying = true
+      }
+      return
+    }
+
     let e = eligibility()
     if e.isHighStakes { blockedSources.insert(sourceKey) }
     let clips = exactPhrase?.clips ?? []
@@ -163,11 +219,7 @@ import SwiftUI
       isPlaying = next != nil
     }
   }
-  private func composedClip(for eligibility: SafetyEligibility) -> CanonicalClip? {
-    guard eligibility.isEverydaySafe, !eligibility.isHighStakes,
-      settled?.matches(generation) == true
-    else { return nil }
-    // These authored motions are illustrative previews for recognizable everyday concepts.
+  private func composedClipUnrestricted() -> CanonicalClip? {
     let caption = SafetyGuardrail.normalize(displayCaption).lowercased()
     let concepts: [(String, CanonicalClip)] = [
       (#"你好|您好|\b(?:hi|hello)\b"#, StarterClips.hello),
@@ -189,9 +241,72 @@ import SwiftUI
       writtenScript: writtenScript.rawValue,
       source: "illustrative-starter")
   }
+  private func composedClip(for eligibility: SafetyEligibility) -> CanonicalClip? {
+    guard eligibility.isEverydaySafe, !eligibility.isHighStakes,
+      settled?.matches(generation) == true
+    else { return nil }
+    // These authored motions are illustrative previews for recognizable everyday concepts.
+    return composedClipUnrestricted()
+  }
+
+  private func adaptiveSignSteps(for text: String) -> Int {
+    let nonSpaceCount = text.unicodeScalars.filter {
+      !CharacterSet.whitespacesAndNewlines.contains($0)
+    }.count
+    if nonSpaceCount <= 5 { return 12 }
+    if nonSpaceCount <= 12 { return 16 }
+    if nonSpaceCount <= 24 { return 22 }
+    return 28
+  }
 
   private func schedulePlan() {
     planTask?.cancel()
+    if unrestrictedLiveMode {
+      let key = [
+        inputText, editedCaption ?? "", signLanguage.rawValue, writtenScript.rawValue,
+        spokenLanguage.rawValue, serverURL, "unrestricted",
+      ].joined(separator: "\u{1f}")
+      generation = generation.next(key: key)
+      let ticket = generation
+      let targetText = SafetyGuardrail.normalize(editedCaption ?? inputText)
+      displayCaption = editedCaption ?? inputText
+      safetyReason = ""
+      nmmTags = []
+      llmSuggestion = nil
+      fingerspellingSpans = []
+      isPlanPending = false
+      if targetText.isEmpty {
+        liveFlushTask?.cancel()
+        liveStreamTask?.cancel()
+        queuedClips.removeAll()
+        isGeneratingNeural = false
+        activeClip = nil
+        selectedTier = .neuralBiLM
+        playbackProgress = 0
+        isPlaying = false
+        return
+      }
+      if let personal = (exactPhrase?.clips ?? []).last(where: {
+        $0.source == "vision-camera" || $0.source == "personal"
+      }) {
+        isGeneratingNeural = false
+        selectedTier = .personalClip
+        if personal.id != activeClip?.id {
+          activeClip = personal
+          playbackProgress = 0
+          isPlaying = true
+        }
+        return
+      }
+      render()
+      planTask = Task { [weak self] in
+        do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        guard let self, self.generation == ticket else { return }
+        await self.resolveUnrestricted(ticket, text: targetText)
+      }
+      return
+    }
+
     let key = [
       inputText, editedCaption ?? "", signLanguage.rawValue, writtenScript.rawValue,
       spokenLanguage.rawValue, serverURL,
@@ -218,6 +333,30 @@ import SwiftUI
       do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
       guard let self, self.generation == ticket else { return }
       await self.resolve(ticket)
+    }
+  }
+  private func resolveUnrestricted(_ ticket: PlanGeneration, text: String) async {
+    isGeneratingNeural = true
+    defer { if generation == ticket { isGeneratingNeural = false } }
+    do {
+      let steps = adaptiveSignSteps(for: text)
+      let r = try await bridge.generateNeuralSlg(
+        serverURL: serverURL, text: text, signLanguage: signLanguage,
+        writtenScript: writtenScript, nmmTags: [], unrestricted: true, maxSignSteps: steps)
+      guard generation == ticket, !Task.isCancelled else { return }
+      if let clip = r.clip {
+        let smoothed = MotionRefiner.smoothClip(clip)
+        neural = .init(generation: ticket, clip: smoothed)
+        settled = .init(generation: ticket, offline: false)
+        selectedTier = .neuralBiLM
+        activeClip = bridgedFromCurrentTail(smoothed)
+        playbackProgress = 0
+        isPlaying = true
+      }
+    } catch {
+      guard generation == ticket, !Task.isCancelled else { return }
+      settled = .init(generation: ticket, offline: true)
+      render()
     }
   }
   private func resolve(_ ticket: PlanGeneration) async {
@@ -279,7 +418,7 @@ import SwiftUI
           if probe.reachable {
             serverURL = candidate
             health = probe
-            if !isGeneratingNeural, neural == nil, eligibility().eligible,
+            if neural == nil, unrestrictedLiveMode || eligibility().eligible,
               selectedTier != .personalClip
             {
               schedulePlan()
@@ -293,7 +432,7 @@ import SwiftUI
       let recovered = !health.neuralAvailable && result.neuralAvailable
       health = result
       if recovered, settled?.matches(generation) == true, !isGeneratingNeural,
-        neural == nil, eligibility().eligible, selectedTier != .personalClip
+        neural == nil, unrestrictedLiveMode || eligibility().eligible, selectedTier != .personalClip
       {
         schedulePlan()
       } else {
@@ -320,15 +459,123 @@ import SwiftUI
       micTask?.cancel()
       micTask = nil
       speech.stopListening()
+      if unrestrictedLiveMode { flushRemainingLiveChunk() }
       return
     }
+    liveFlushTask?.cancel()
+    liveStreamTask?.cancel()
+    liveDispatchedPrefixCount = 0
+    queuedClips.removeAll()
     micTask = Task {
       guard !Task.isCancelled else { return }
       await speech.startListening(spoken: spokenLanguage) { [weak self] text in
-        self?.updateText(text)
+        guard let self else { return }
+        if self.unrestrictedLiveMode {
+          self.handleLiveTranscript(text)
+        } else {
+          self.updateText(text)
+        }
       }
-      if !Task.isCancelled { micTask = nil }
+      if !Task.isCancelled {
+        micTask = nil
+        if unrestrictedLiveMode { flushRemainingLiveChunk() }
+      }
     }
+  }
+
+  private func handleLiveTranscript(_ fullText: String) {
+    inputText = fullText
+    editedCaption = nil
+    displayCaption = fullText
+    selectedTier = .neuralBiLM
+    safetyReason = ""
+    if fullText.count < liveDispatchedPrefixCount {
+      liveDispatchedPrefixCount = 0
+    }
+    let startIdx = fullText.index(
+      fullText.startIndex, offsetBy: min(liveDispatchedPrefixCount, fullText.count))
+    let trimmed = String(fullText[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+
+    let punctuation: Set<Character> = ["，", "。", "？", "！", ",", ".", "?", "!"]
+    let endsClause = trimmed.last.map { punctuation.contains($0) } == true
+    if endsClause || (trimmed.count >= 4 && !isGeneratingNeural) {
+      liveFlushTask?.cancel()
+      liveDispatchedPrefixCount = fullText.count
+      enqueueLiveChunk(trimmed)
+    } else {
+      liveFlushTask?.cancel()
+      liveFlushTask = Task { [weak self] in
+        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+        self?.flushRemainingLiveChunk()
+      }
+    }
+  }
+
+  private func flushRemainingLiveChunk() {
+    let text = inputText
+    if text.count < liveDispatchedPrefixCount {
+      liveDispatchedPrefixCount = 0
+    }
+    let startIdx = text.index(text.startIndex, offsetBy: min(liveDispatchedPrefixCount, text.count))
+    let tail = String(text[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !tail.isEmpty else { return }
+    liveDispatchedPrefixCount = text.count
+    enqueueLiveChunk(tail)
+  }
+
+  private func enqueueLiveChunk(_ chunk: String) {
+    let previousTask = liveStreamTask
+    let server = serverURL
+    let lang = signLanguage
+    let script = writtenScript
+    let steps = adaptiveSignSteps(for: chunk)
+    liveStreamTask = Task { [weak self] in
+      _ = await previousTask?.value
+      guard let self, !Task.isCancelled else { return }
+      self.isGeneratingNeural = true
+      defer { self.isGeneratingNeural = false }
+      do {
+        let r = try await self.bridge.generateNeuralSlg(
+          serverURL: server, text: chunk, signLanguage: lang,
+          writtenScript: script, nmmTags: [], unrestricted: true, maxSignSteps: steps)
+        guard !Task.isCancelled, let rawClip = r.clip else { return }
+        let smoothed = MotionRefiner.smoothClip(rawClip)
+        self.selectedTier = .neuralBiLM
+        if !self.isPlaying || self.activeClip == nil || self.playbackProgress >= 0.92 {
+          self.activeClip = self.bridgedFromCurrentTail(smoothed)
+          self.playbackProgress = 0
+          self.isPlaying = true
+        } else {
+          if self.queuedClips.count >= 8 { self.queuedClips.removeFirst() }
+          self.queuedClips.append(smoothed)
+        }
+      } catch {
+        // Keep streaming subsequent live chunks gracefully even if one network chunk fails.
+      }
+    }
+  }
+
+  private func advanceLiveQueueIfNeeded() {
+    guard !queuedClips.isEmpty else { return }
+    let next = queuedClips.removeFirst()
+    activeClip = bridgedFromCurrentTail(next)
+    playbackProgress = 0
+    isPlaying = true
+  }
+
+  private func bridgedFromCurrentTail(_ smoothed: CanonicalClip) -> CanonicalClip {
+    guard let cur = activeClip, let tail = cur.frames.last else { return smoothed }
+    let lead = CanonicalClip(
+      id: "tail-\(cur.id)", fps: cur.fps, signLanguage: cur.signLanguage,
+      writtenScript: cur.writtenScript, frames: [tail], source: cur.source)
+    return MotionRefiner.composeWithCoArticulation(
+      [lead, smoothed],
+      bridgeFrames: 6,
+      id: smoothed.id,
+      signLanguage: smoothed.signLanguage,
+      writtenScript: smoothed.writtenScript,
+      source: smoothed.source) ?? smoothed
   }
   public func startSignCapture() {
     dismissPendingSlt()

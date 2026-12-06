@@ -742,3 +742,58 @@ def test_bridge_optional_static_pwa_serving_and_traversal_guard(monkeypatch, tmp
     with pytest.raises(main.HTTPException) as exc:
         main.serve_pwa("../secret.txt")
     assert exc.value.status_code == 404
+
+
+def test_bridge_unrestricted_live_slg_bypasses_vocab_length_and_family_limits(monkeypatch, tmp_path):
+    tok = tmp_path / "tok.safetensors"
+    bilm = tmp_path / "bilm.safetensors"
+    tok.write_bytes(b"stub")
+    bilm.write_bytes(b"stub")
+    monkeypatch.setenv("OPENDEAF_NEURAL_TOKENIZER_CKPT", str(tok))
+    monkeypatch.setenv("OPENDEAF_NEURAL_BILM_ADAPTER", str(bilm))
+
+    calls = []
+
+    class UnrestrictedStubRuntime:
+        def generate_slg(self, **kwargs):
+            calls.append(kwargs)
+            steps = kwargs["max_sign_steps"]
+            return {
+                "frames": [[0.1] * 356 for _ in range(steps * 4)],
+                "fps": 24,
+                "generated_ticks": steps,
+                "unique_tokens": {"body": 3, "lh": 3, "rh": 3, "face": 2},
+                "sign_language": kwargs["sign_language"],
+                "written_script": kwargs["written_script"],
+                "backbone": "Qwen/Qwen3-4B",
+                "device": "cpu",
+            }
+
+    monkeypatch.setattr(main, "get_neural_runtime", lambda: UnrestrictedStubRuntime())
+    client = TestClient(main.app)
+
+    # Default unrestricted=False still blocks out-of-vocab text with digits
+    default_res = client.post(
+        "/api/neural-slg",
+        json={"text": "今日天氣好正123，我陣間去飲茶", "sign_language": "hksl"},
+    ).json()
+    assert default_res["status"] == "caption_only" and default_res["frames"] == []
+    assert len(calls) == 0
+
+    # unrestricted=True allows arbitrary out-of-vocab text, digits, >47 tokens, and maps 'family' -> 'hksl'
+    live_res = client.post(
+        "/api/neural-slg",
+        json={
+            "text": "今日天氣好正123，我陣間去飲茶 " * 5,
+            "sign_language": "family",
+            "written_script": "zh-Hant-HK",
+            "max_sign_steps": 14,
+            "min_sign_steps": 4,
+            "unrestricted": True,
+        },
+    ).json()
+    assert live_res["status"] == "ok"
+    assert live_res["sign_language"] == "hksl"
+    assert len(live_res["frames"]) == 56
+    assert calls[0]["unrestricted"] is True
+    assert calls[0]["max_sign_steps"] == 14

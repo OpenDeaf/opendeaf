@@ -397,6 +397,28 @@ private struct PreferencesCard: View {
 
             Rectangle().fill(theme.stroke).frame(height: 1)
 
+            Toggle(isOn: unrestrictedBinding) {
+                HStack(spacing: 12) {
+                    Image(systemName: vm.unrestrictedLiveMode ? "bolt.fill" : "shield.lefthalf.filled")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(vm.unrestrictedLiveMode ? theme.neuralInk : theme.amberInk)
+                        .frame(width: 34, height: 34)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
+                        .contentTransition(.symbolEffect(.replace))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Unrestricted live mode")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text("Generate real-time neural signs for any phrase without vocabulary or length limits")
+                            .font(.system(size: 13))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                }
+            }
+            .tint(theme.isLight ? theme.textPrimary : theme.neural)
+
+            Rectangle().fill(theme.stroke).frame(height: 1)
+
             Toggle(isOn: daylightBinding) {
                 HStack(spacing: 12) {
                     Image(systemName: vm.highContrastLightMode ? "sun.max.fill" : "moon.stars.fill")
@@ -426,6 +448,16 @@ private struct PreferencesCard: View {
                 vm.importCustomVrm(from: url)
             }
         }
+    }
+
+    private var unrestrictedBinding: Binding<Bool> {
+        Binding(
+            get: { vm.unrestrictedLiveMode },
+            set: { newValue in
+                OpenDeafHaptics.impact(.medium)
+                vm.unrestrictedLiveMode = newValue
+            }
+        )
     }
 
     private var daylightBinding: Binding<Bool> {

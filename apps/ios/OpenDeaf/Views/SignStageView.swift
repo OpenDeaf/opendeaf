@@ -161,6 +161,7 @@ private struct HeroStageCard: View {
     private enum StageMode: Equatable { case player, captionCard, guardrail }
 
     private var mode: StageMode {
+        if vm.unrestrictedLiveMode { return .player }
         switch vm.selectedTier {
         case .blockedHighStakes: return .guardrail
         case .captionOnly, .verifying: return .captionCard

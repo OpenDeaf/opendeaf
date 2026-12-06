@@ -129,9 +129,12 @@ class NeuralSignRuntime:
         nmm_tags: Sequence[str] = (),
         max_sign_steps: int = 36,
         min_sign_steps: int = 6,
+        unrestricted: bool = False,
     ) -> dict[str, Any]:
         """Autoregressively synthesize 24 FPS canonical pose frames from text."""
         sign_lang = sign_language.strip().lower()
+        if unrestricted and sign_lang == "family":
+            sign_lang = "hksl"
         if sign_lang not in SUPPORTED_NEURAL_SIGN_LANGUAGES:
             raise UnsupportedSignLanguageError(
                 f"Unsupported neural sign language {sign_language!r}; supported: {list(SUPPORTED_NEURAL_SIGN_LANGUAGES)}."
@@ -153,11 +156,11 @@ class NeuralSignRuntime:
             text_ids = _encode_text_ids(
                 prompt_text,
                 hf_tokenizer=self._hf_tok,
-                max_tokens=None,
+                max_tokens=256 if unrestricted else None,
                 base_vocab_size=vocab.base_vocab_size,
             )
-            # Refuse silently truncating trailing negation / qualification clauses.
-            if len(text_ids) > MAX_NEURAL_TEXT_TOKENS + 1:
+            # Refuse silently truncating trailing negation / qualification clauses when gated.
+            if not unrestricted and len(text_ids) > MAX_NEURAL_TEXT_TOKENS + 1:
                 raise InputTooLongError(
                     f"Prompt exceeds neural token limit ({len(text_ids) - 1} > {MAX_NEURAL_TEXT_TOKENS} tokens)."
                 )
