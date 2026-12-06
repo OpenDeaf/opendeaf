@@ -58,7 +58,7 @@ def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., te
         return_teacher=teacher)
 
 
-def _intervention_rows(val, max_pairs=4):
+def _intervention_rows(val, max_pairs=16):
     """Collect disjoint length-matched caption pairs, independently of DataLoader boundaries."""
     waiting, pairs = {}, []
     fallback = None
@@ -130,7 +130,8 @@ def validate_cfm(model, vae, loader, intervention, device, samples_dir, sample_s
 def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=None, mode=None, steps=1000,
               batch_size=8, max_frames=300, lr=2e-4, weight_decay=0.01, warmup_steps=100, grad_clip_norm=1.,
               fk_loss_weight=0.5, duration_loss_weight=0.25, pair_weight=0.15, eval_every=100, sample_steps=8,
-              workers=0, device="auto", seed=0, release_track=None, sign_language=None):
+              workers=0, device="auto", seed=0, release_track=None, sign_language=None,
+              duration_use_length_feature=False):
     if eval_every < 1 or sample_steps < 1:
         raise ValueError("eval_every and sample_steps must be positive")
     torch.manual_seed(seed)
@@ -148,7 +149,8 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
     encoder = train.cache.metadata
     config = config or CFMConfig()
     config = replace(config, mode=mode or config.mode, latent_dim=vae.config.latent_dim,
-                     cond_dim=encoder["cond_dim"], pair_embedding_dim=encoder["cond_dim"] if pair_weight else None)
+                     cond_dim=encoder["cond_dim"], pair_embedding_dim=encoder["cond_dim"] if pair_weight else None,
+                     duration_use_length_feature=config.duration_use_length_feature or bool(duration_use_length_feature))
     stats = compute_latent_stats(vae, make_loader(train, batch_size, workers=workers), device)
     vae = UnscalingVAEDecoderWrapper(vae, **stats).eval()
     model = PrecisionFlowHead(config).to(device)
@@ -196,6 +198,7 @@ def main():
     parser.add_argument("--duration-loss-weight", type=float, default=0.25)
     parser.add_argument("--pair-weight", type=float, default=0.15)
     parser.add_argument("--sample-steps", type=int, default=8)
+    parser.add_argument("--duration-use-length-feature", action="store_true")
     args = vars(parser.parse_args())
     path = args.pop("model_config")
     config = CFMConfig.from_dict(json.loads(path.read_text())) if path else None

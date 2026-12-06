@@ -230,3 +230,61 @@ def test_factory_shard_without_embedded_caption(tmp_path):
     ds = OD3MShardDataset(tmp_path, split="val")
     assert ds[0]["text"] == clip and ds[0]["clip_id"] == clip and ds[0]["has_3d"]
     assert ds[0]["bone_mask"].item() == 0
+
+
+def test_long_sentence_clause_splitting_retiming_and_so3_bridge():
+    from opensign_v3.inference import (
+        bridge_clauses_so3,
+        estimate_readable_clause_frames,
+        retime_and_smooth_clause,
+        split_signing_clauses,
+    )
+    from opensign_v3.rig import matrix_to_rot6d, rot6d_to_matrix, so3_exp
+
+    assert split_signing_clauses("飲水") == ["飲水"]
+    long_zh = "爸爸，今日落雨記得帶遮，晏晝我會買餸返屋企煮飯，食完飯再一齊睇電視。"
+    zh_clauses = split_signing_clauses(long_zh)
+    assert len(zh_clauses) >= 2 and "".join(zh_clauses) == long_zh
+    long_en = (
+        "Hi dad, today is raining so please remember to bring your umbrella when you go out, "
+        "and I will come home early tonight to cook dinner for the whole family."
+    )
+    en_clauses = split_signing_clauses(long_en)
+    assert len(en_clauses) >= 3
+    assert estimate_readable_clause_frames("你好") >= 56
+    assert sum(estimate_readable_clause_frames(c) for c in en_clauses) >= 300
+
+    torch.manual_seed(0)
+    aa1 = 0.25 * torch.randn(30, 55, 3)
+    aa2 = 0.25 * torch.randn(24, 55, 3)
+    seg1 = retime_and_smooth_clause(
+        torch.zeros(30, 3), matrix_to_rot6d(so3_exp(aa1)), torch.full((30, 52), 0.2),
+        target_frames=48, smooth_sigma=1.1,
+    )
+    seg2 = retime_and_smooth_clause(
+        torch.ones(24, 3) * 0.1, matrix_to_rot6d(so3_exp(aa2)), torch.full((24, 52), 0.5),
+        target_frames=36, smooth_sigma=1.1,
+    )
+    assert seg1[0].shape == (48, 3) and seg1[1].shape == (48, 55, 6)
+    root_all, rot_all, face_all = bridge_clauses_so3([seg1, seg2], bridge_frames=8)
+    assert root_all.shape == (48 + 8 + 36, 3)
+    assert face_all.min().item() >= 0.0 and face_all.max().item() <= 1.0
+    mats = rot6d_to_matrix(rot_all)
+    eye = torch.eye(3).expand_as(mats)
+    torch.testing.assert_close(mats @ mats.transpose(-1, -2), eye, atol=1e-5, rtol=0)
+    assert (torch.linalg.det(mats) > 0.99).all()
+
+
+def test_duration_predictor_length_feature_roundtrip(data, stage1, tmp_path):
+    path, cache, _ = data
+    stage2 = tmp_path / "cfm_len"
+    cfg = CFMConfig(d_model=24, d_ff=48, n_heads=3, num_layers=1, discourse_dim=8,
+                    min_duration_frames=2, max_duration_frames=10, caption_dropout_prob=0.)
+    train_cfm(path, stage2, vae_dir=stage1 / "best", embedding_cache_path=cache, config=cfg,
+              steps=2, batch_size=2, max_frames=9, eval_every=2, sample_steps=2, device="cpu",
+              warmup_steps=1, seed=2, duration_use_length_feature=True)
+    engine = OpenSignV3Engine.from_checkpoints(stage1 / "best", stage2 / "best", device="cpu")
+    assert engine.cfm.config.duration_use_length_feature is True
+    assert engine.cfm.duration_predictor.use_length_feature is True
+    frames = engine.synthesize("飲水", seed=3, num_steps=2)
+    assert 2 <= len(frames) <= 10

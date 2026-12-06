@@ -641,9 +641,9 @@ class MotionV3SynthesisCommand(MotionV3Command):
     text: Text
     sign_language: Code = "hksl"
     nmm_tags: list[Tag] = Field(default_factory=list, max_length=8)
-    num_steps: int = Field(default=8, ge=1, le=64)
+    num_steps: int = Field(default=10, ge=1, le=64)
     duration_frames: int | None = Field(default=None, ge=1, le=600)
-    solver: Literal["euler", "midpoint"] = "euler"
+    solver: Literal["euler", "midpoint"] = "midpoint"
     cfg_scales: Annotated[list[GuidanceScale], Field(min_length=4, max_length=4)] = Field(
         default_factory=lambda: [1.6, 3.2, 3.2, 2.2],
     )

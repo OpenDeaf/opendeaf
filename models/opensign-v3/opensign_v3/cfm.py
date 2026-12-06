@@ -72,6 +72,7 @@ class CFMConfig:
 
     min_duration_frames: int = 15
     max_duration_frames: int = 600
+    duration_use_length_feature: bool = False
     anchor_dropout_prob: float = 0.25
     duration_noise_std: float = 0.08  # Imperfect duration conditioning hygiene during training
 
@@ -217,15 +218,18 @@ class DurationPredictor(nn.Module):
         d_model: int,
         min_frames: int = 15,
         max_frames: int = 600,
+        use_length_feature: bool = False,
     ) -> None:
         super().__init__()
         self.min_frames = float(min_frames)
         self.max_frames = float(max_frames)
+        self.use_length_feature = bool(use_length_feature)
         self.pool_query = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
         self.pool_k = nn.Linear(d_model, d_model)
         self.pool_v = nn.Linear(d_model, d_model)
+        in_dim = 2 * d_model + (2 if self.use_length_feature else 0)
         self.mlp = nn.Sequential(
-            nn.Linear(2 * d_model, d_model),
+            nn.Linear(in_dim, d_model),
             nn.SiLU(),
             nn.Linear(d_model, 2),
         )
@@ -254,7 +258,16 @@ class DurationPredictor(nn.Module):
         weights = F.softmax(scores.masked_fill(~safe[:, None, :], -torch.inf), dim=-1)
         pooled = (weights @ self.pool_v(hidden)).squeeze(1).masked_fill(~has_text, 0)
 
-        params = self.mlp(torch.cat((pooled, discourse_hidden), dim=-1))
+        if self.use_length_feature:
+            valid_len = valid.float().sum(dim=-1, keepdim=True)
+            len_feats = torch.cat(
+                (torch.log1p(valid_len), (valid_len / 64.0).clamp(max=4.0)), dim=-1
+            ).to(pooled.dtype)
+            mlp_in = torch.cat((pooled, discourse_hidden, len_feats), dim=-1)
+        else:
+            mlp_in = torch.cat((pooled, discourse_hidden), dim=-1)
+
+        params = self.mlp(mlp_in)
         mu_log_d = params[..., 0].clamp(math.log(self.min_frames), math.log(self.max_frames))
         log_std = params[..., 1].clamp(-3.0, 1.0)
 
@@ -435,6 +448,7 @@ class ChunkFlowMatchingHead(nn.Module):
             d_model=D,
             min_frames=c.min_duration_frames,
             max_frames=c.max_duration_frames,
+            use_length_feature=c.duration_use_length_feature,
         )
 
         # Global conditioning encoders: timestep t + log-duration D
