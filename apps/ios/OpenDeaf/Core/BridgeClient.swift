@@ -17,6 +17,45 @@ public struct SignPlanRequest {
     self.knownPhrases = knownPhrases
   }
 }
+
+public struct MotionV3StatusResponse: Decodable, Sendable {
+  public let schemaId, rigId, rigHash: String
+  public let fps: Int
+  public let v3ModelReady: Bool
+  public let availableSamples: [String]
+}
+
+public struct MotionV3SamplesResponse: Decodable, Sendable {
+  public struct Sample: Decodable, Identifiable, Sendable {
+    public let name: String
+    public let sizeBytes: Int
+    public var id: String { name }
+  }
+  public let samples: [Sample]
+}
+
+public enum MotionV3StreamRequest: Sendable {
+  case synthesize(text: String, signLanguage: SignLanguage, nmmTags: [String] = [])
+  case sample(name: String)
+
+  fileprivate var command: [String: Any] {
+    switch self {
+    case .synthesize(let text, let signLanguage, let tags):
+      return [
+        "type": "synthesize", "text": text, "sign_language": signLanguage.rawValue,
+        "nmm_tags": tags, "chunk_size": 6,
+      ]
+    case .sample(let name):
+      return ["type": "sample", "name": name, "chunk_size": 6]
+    }
+  }
+}
+
+public struct MotionV3StreamError: Decodable, LocalizedError, Sendable {
+  public let type, code, message: String
+  public var errorDescription: String? { message }
+}
+
 public struct BridgeClient: Sendable {
   #if targetEnvironment(simulator)
   public static let defaultServerURL = "http://127.0.0.1:8731"
@@ -73,6 +112,98 @@ public struct BridgeClient: Sendable {
         latencyMs: Int(elapsed.seconds) * 1000 + Int(elapsed.attoseconds / 1_000_000_000_000_000))
     } catch { return .init(errorMessage: error.localizedDescription) }
   }
+
+  public func fetchMotionV3Status(serverURL: String) async throws -> MotionV3StatusResponse {
+    let status: MotionV3StatusResponse = try await request(serverURL, "v3/status", timeout: 120)
+    guard status.schemaId == MotionWireV3.schemaID, status.rigId == MotionWireV3.rigID,
+      status.rigHash == MotionWireV3.rigHash, status.fps == MotionWireV3.fps
+    else { throw MotionWireV3.WireError.invalidControlMessage }
+    return status
+  }
+
+  public func fetchMotionV3Samples(serverURL: String) async throws -> MotionV3SamplesResponse {
+    try await request(serverURL, "v3/samples", timeout: 8)
+  }
+
+  public func streamMotionV3(
+    serverURL: String, request command: MotionV3StreamRequest
+  ) -> AsyncThrowingStream<MotionWireV3.Chunk, Error> {
+    AsyncThrowingStream { continuation in
+      guard let base = URL(string: serverURL),
+        var components = URLComponents(
+          url: base.appendingPathComponent("api/v3/motion/stream"), resolvingAgainstBaseURL: false),
+        components.host != nil, let scheme = components.scheme?.lowercased(),
+        scheme == "http" || scheme == "https"
+      else {
+        continuation.finish(throwing: URLError(.badURL))
+        return
+      }
+      components.scheme = scheme == "https" ? "wss" : "ws"
+      components.fragment = nil
+      guard let url = components.url else {
+        continuation.finish(throwing: URLError(.badURL))
+        return
+      }
+
+      let socket = session.webSocketTask(with: URLRequest(url: url, timeoutInterval: 120))
+      let receiver = Task {
+        defer { socket.cancel(with: .normalClosure, reason: nil) }
+        do {
+          let payload = try JSONSerialization.data(withJSONObject: command.command)
+          socket.resume()
+          try await socket.send(.string(String(decoding: payload, as: UTF8.self)))
+          var start: MotionWireV3.StartMessage?
+          var loci: MotionWireV3.LociMessage?
+          var nextFrame: UInt64 = 0
+          while true {
+            try Task.checkCancellation()
+            switch try await socket.receive() {
+            case .string(let json):
+              let data = Data(json.utf8)
+              if let failure = try? JSONDecoder().decode(MotionV3StreamError.self, from: data),
+                failure.type == "error"
+              {
+                throw failure
+              }
+              switch try MotionWireV3.decodeControlMessage(data) {
+              case .start(let message):
+                guard start == nil, message.rigID == MotionWireV3.rigID,
+                  message.rigHash == MotionWireV3.rigHash
+                else { throw MotionWireV3.WireError.invalidControlMessage }
+                start = message
+              case .loci(let message):
+                guard let start, message.streamID == start.streamID,
+                  message == loci || message.metadataRevision > (loci?.metadataRevision ?? start.metadataRevision)
+                else { throw MotionWireV3.WireError.invalidControlMessage }
+                loci = message
+              }
+            case .data(let data):
+              let chunk = try MotionWireV3.decodeChunk(data)
+              guard let start, chunk.streamID == start.streamID,
+                chunk.metadataRevision == (loci?.metadataRevision ?? start.metadataRevision),
+                UInt64(chunk.firstFrameIndex) == nextFrame
+              else { throw MotionWireV3.WireError.invalidControlMessage }
+              nextFrame += UInt64(chunk.frames.count)
+              continuation.yield(chunk)
+              if chunk.final {
+                continuation.finish()
+                return
+              }
+            @unknown default:
+              throw MotionWireV3.WireError.invalidControlMessage
+            }
+          }
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { _ in
+        receiver.cancel()
+        socket.cancel(with: .normalClosure, reason: nil)
+      }
+    }
+  }
+
   private struct Plan: Decodable {
     struct Span: Decodable { let text: String }
     let caption, signLanguage, writtenScript, backend: String

@@ -197,6 +197,21 @@ private struct FingerLabSettingsCard: View {
                 .font(.system(size: 13))
                 .foregroundStyle(theme.textSecondary)
 
+            Toggle(isOn: Binding(
+                get: { vm.preferV3MotionStream },
+                set: { vm.setPreferV3MotionStream($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Prefer live 3D motion")
+                    Text(vm.motionV3Status?.v3ModelReady == true
+                         ? "Spark V3 model ready"
+                         : "Spark V3 model unavailable · uses standard signing")
+                        .font(OpenDeafType.monoSmall)
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+            .tint(theme.neural)
+
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 8)], spacing: 8) {
                 ForEach(DiagnosticFixture3D.allCases) { fixture in
                     let isActive = vm.activeDiagnosticFixture == fixture

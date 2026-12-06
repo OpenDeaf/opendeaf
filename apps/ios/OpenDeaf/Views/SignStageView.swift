@@ -163,7 +163,9 @@ private struct HeroStageCard: View {
     private enum StageMode: Equatable { case player, captionCard, guardrail }
 
     private var mode: StageMode {
-        if vm.activeMotionV3Chunk != nil { return .player }
+        if vm.activeMotionV3Chunk != nil || vm.isMotionV3Preview { return .player }
+        if vm.selectedTier == .blockedHighStakes { return .guardrail }
+        if vm.selectedTier == .captionOnly { return .captionCard }
         if vm.unrestrictedLiveMode { return .player }
         switch vm.selectedTier {
         case .blockedHighStakes: return .guardrail
@@ -253,14 +255,15 @@ private struct HeroStageCard: View {
             EmptyView()
         } else {
             HStack(spacing: 8) {
-                if let diag = vm.activeDiagnosticFixture {
+                if let title = vm.activeDiagnosticFixture?.shortTitle ?? vm.activeBridgeSampleName {
                     HStack(spacing: 6) {
                         Image(systemName: "cube.transparent.fill")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(theme.neuralInk)
-                        Text("3D v3 · \(diag.shortTitle)")
+                        Text("3D v3 · \(title)")
                             .font(OpenDeafType.monoSmall)
                             .foregroundStyle(theme.neuralInk)
+                            .lineLimit(1)
                         Button {
                             OpenDeafHaptics.selection()
                             vm.selectDiagnosticFixture(nil)
@@ -276,6 +279,8 @@ private struct HeroStageCard: View {
                     .padding(.vertical, 6)
                     .background(Capsule().fill(.ultraThinMaterial))
                     .overlay(Capsule().strokeBorder(theme.neural.opacity(0.5), lineWidth: 1))
+                } else if vm.activeMotionV3Chunk != nil {
+                    TagChip("Motion v3", systemImage: "cube.transparent", tint: theme.neuralInk)
                 } else {
                     TierBadgePill(tier: vm.selectedTier, compact: true)
                         .animation(.spring(response: 0.4, dampingFraction: 0.8), value: vm.selectedTier)
@@ -303,7 +308,7 @@ private struct HeroStageCard: View {
 
     private var playerLayer: some View {
         ZStack(alignment: .bottom) {
-            if vm.avatarStyle == .realisticVRM || vm.activeMotionV3Chunk != nil {
+            if vm.avatarStyle == .realisticVRM || vm.activeMotionV3Chunk != nil || vm.isMotionV3Preview {
                 VRMAvatarStageView(
                     clip: vm.activeClip,
                     motionChunk: vm.activeMotionV3Chunk,
@@ -312,7 +317,8 @@ private struct HeroStageCard: View {
                     progress: $vm.playbackProgress,
                     isLightSurface: theme.isLight,
                     customVrmURL: vm.customVrmURL,
-                    cameraYawDegrees: vm.stageCameraYawDegrees
+                    cameraYawDegrees: vm.stageCameraYawDegrees,
+                    loopMotionV3: vm.isMotionV3Preview
                 )
             } else {
                 AvatarStageView(
@@ -541,13 +547,23 @@ private struct StageControlStrip: View {
 private struct FingerLabRibbon: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
+    @State private var showSparkSamples = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 SectionLabel("3D Finger Lab · 55-Bone v3", systemImage: "cube.transparent")
                 Spacer()
-                if vm.activeDiagnosticFixture != nil {
+                Button {
+                    OpenDeafHaptics.selection()
+                    showSparkSamples = true
+                } label: {
+                    Label("Spark 3D", systemImage: "bolt.fill")
+                        .font(OpenDeafType.monoSmall)
+                        .foregroundStyle(theme.neuralInk)
+                }
+                .buttonStyle(.plain)
+                if vm.isMotionV3Preview {
                     Button {
                         OpenDeafHaptics.selection()
                         vm.selectDiagnosticFixture(nil)
@@ -557,10 +573,6 @@ private struct FingerLabRibbon: View {
                             .foregroundStyle(theme.amberInk)
                     }
                     .buttonStyle(.plain)
-                } else {
-                    Text("Bundled .od3m")
-                        .font(OpenDeafType.monoSmall)
-                        .foregroundStyle(theme.textTertiary)
                 }
             }
             .padding(.horizontal, 4)
@@ -610,6 +622,61 @@ private struct FingerLabRibbon: View {
                 .padding(.vertical, 2)
             }
             .scrollClipDisabled()
+        }
+        .sheet(isPresented: $showSparkSamples) {
+            SparkMotionSamplePicker()
+                .odPresentationChrome(theme)
+        }
+    }
+}
+
+private struct SparkMotionSamplePicker: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var samples: [MotionV3SamplesResponse.Sample]?
+    @State private var loadError: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let loadError {
+                    ContentUnavailableView(
+                        "Couldn’t load Spark samples", systemImage: "bolt.slash",
+                        description: Text(loadError))
+                } else if let samples {
+                    if samples.isEmpty {
+                        ContentUnavailableView("No Spark samples", systemImage: "cube.transparent")
+                    } else {
+                        List(samples) { sample in
+                            Button {
+                                vm.previewBridgeSample(sample.name)
+                                dismiss()
+                            } label: {
+                                LabeledContent(sample.name) {
+                                    Text(ByteCountFormatter.string(
+                                        fromByteCount: Int64(sample.sizeBytes), countStyle: .file))
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ProgressView("Loading Spark samples")
+                }
+            }
+            .navigationTitle("Spark 3D")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .task {
+            do {
+                samples = try await vm.fetchMotionV3Samples()
+            } catch {
+                if !Task.isCancelled { loadError = error.localizedDescription }
+            }
         }
     }
 }

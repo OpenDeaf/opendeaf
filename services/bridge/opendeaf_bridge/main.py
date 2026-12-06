@@ -5,16 +5,16 @@ import logging
 import math
 import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 import weakref
 
 import anyio
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .neural_runtime import (
     InputTooLongError,
@@ -38,6 +38,14 @@ from .planning import (
     is_high_stakes_text,
     local_plan,
     merge_nmm_tags,
+)
+from .motion_v3_runtime import (
+    DEFAULT_SAMPLE,
+    MAX_CHUNK_FRAMES,
+    ModelBusyError,
+    ModelUnavailableError,
+    MotionV3Runtime,
+    SampleNotFoundError,
 )
 
 
@@ -608,6 +616,140 @@ async def neural_slt(req: NeuralSLTRequest, request: Request):
         "is_high_stakes": is_high_stakes_text(text) if text else False,
         "backend": "opendeaf-bilm",
     }
+
+
+motion_v3_runtime = MotionV3Runtime()
+SampleName = Annotated[str, Field(min_length=1, max_length=255)]
+GuidanceScale = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class MotionV3Command(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    chunk_size: int = Field(default=6, ge=1, le=MAX_CHUNK_FRAMES)
+
+
+class MotionV3SampleCommand(MotionV3Command):
+    type: Literal["sample"] = "sample"
+    mode: Literal["sample"] | None = None
+    name: SampleName = DEFAULT_SAMPLE
+
+
+class MotionV3SynthesisCommand(MotionV3Command):
+    type: Literal["synthesize"]
+    mode: Literal["sample"] | None = None
+    name: SampleName = DEFAULT_SAMPLE
+    text: Text
+    sign_language: Code = "hksl"
+    nmm_tags: list[Tag] = Field(default_factory=list, max_length=8)
+    num_steps: int = Field(default=8, ge=1, le=64)
+    duration_frames: int | None = Field(default=None, ge=1, le=600)
+    solver: Literal["euler", "midpoint"] = "euler"
+    cfg_scales: Annotated[list[GuidanceScale], Field(min_length=4, max_length=4)] = Field(
+        default_factory=lambda: [1.6, 3.2, 3.2, 2.2],
+    )
+    seed: int | None = Field(default=None, ge=0, le=(1 << 63) - 1)
+    fallback_sample: SampleName | bool = False
+
+
+@app.get("/api/v3/status")
+def motion_v3_status():
+    return motion_v3_runtime.status()
+
+
+@app.get("/api/v3/samples")
+def motion_v3_samples():
+    return {"samples": motion_v3_runtime.samples()}
+
+
+@app.get("/api/v3/samples/{name}")
+def motion_v3_sample(name: str):
+    path = motion_v3_runtime.sample_path(name)
+    if path is None:
+        raise HTTPException(404, "OD3M sample not found.")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
+def _motion_v3_payload(command: MotionV3SampleCommand | MotionV3SynthesisCommand):
+    if command.type == "sample" or command.mode == "sample":
+        frames = motion_v3_runtime.sample_frames(command.name)
+    else:
+        try:
+            frames = motion_v3_runtime.synthesize(
+                command.text, sign_language=command.sign_language.lower(),
+                duration_frames=command.duration_frames, num_steps=command.num_steps,
+                solver=command.solver, cfg_scales=tuple(command.cfg_scales), seed=command.seed,
+            )
+            if not frames:
+                raise ValueError("OpenSign V3 returned no motion frames")
+        except ModelUnavailableError:
+            if not command.fallback_sample:
+                raise
+            name = command.name if command.fallback_sample is True else command.fallback_sample
+            frames = motion_v3_runtime.sample_frames(name)
+    return motion_v3_runtime.stream_frames_as_od3m_chunks(frames, chunk_size=command.chunk_size)
+
+
+@app.websocket("/api/v3/motion/stream")
+async def motion_v3_stream(websocket: WebSocket):
+    await websocket.accept()
+
+    async def fail(code: str, message: str):
+        await websocket.send_json({"type": "error", "code": code, "message": message})
+        await websocket.close()
+
+    try:
+        try:
+            message = await asyncio.wait_for(websocket.receive(), timeout=10)
+            if message["type"] == "websocket.disconnect":
+                return
+            raw = message.get("text")
+            if raw is None or len(raw) > 16_384:
+                raise ValueError("Expected a JSON text command")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
+            if data.get("type") == "sample" or (data.get("type") is None and data.get("mode") == "sample"):
+                command = MotionV3SampleCommand.model_validate(data)
+            else:
+                command = MotionV3SynthesisCommand.model_validate(data)
+        except (ValueError, RecursionError, TimeoutError):
+            await fail("invalid_request", "Send a valid V3 synthesis or sample command.")
+            return
+
+        if isinstance(command, MotionV3SynthesisCommand):
+            eligibility = evaluate_neural_slg_eligibility(
+                command.text, sign_language=command.sign_language, nmm_tags=command.nmm_tags,
+                supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
+                max_chars=240, max_tokens=MAX_NEURAL_TEXT_TOKENS,
+            )
+            if not eligibility["eligible"]:
+                code = "safety_blocked" if eligibility["is_high_stakes"] else eligibility["status"]
+                await fail(code, eligibility["reason"])
+                return
+
+        try:
+            start, loci, chunks = await anyio.to_thread.run_sync(_motion_v3_payload, command)
+        except ModelUnavailableError:
+            await fail("v3_model_unavailable", "OpenSign V3 checkpoints are unavailable.")
+            return
+        except ModelBusyError:
+            await fail("v3_model_busy", "The OpenSign V3 worker is busy. Try again shortly.")
+            return
+        except SampleNotFoundError:
+            await fail("sample_not_found", "OD3M sample not found.")
+            return
+        except Exception as exc:
+            logging.warning("OpenSign V3 stream failed (%s)", type(exc).__name__)
+            await fail("motion_failed", "Could not prepare V3 motion.")
+            return
+        await websocket.send_json(start)
+        if loci is not None:
+            await websocket.send_json(loci)
+        for chunk in chunks:
+            await websocket.send_bytes(chunk)
+        await websocket.close()
+    except WebSocketDisconnect:
+        return
 
 
 def _resolve_static_dir() -> Path | None:

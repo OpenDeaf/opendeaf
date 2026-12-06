@@ -107,12 +107,14 @@ public struct ReadyClauseClip: Equatable, Sendable {
   @Published public private(set) var fingerspellingSpans = [String]()
   @Published public private(set) var activeClip: CanonicalClip?
   @Published public private(set) var activeDiagnosticFixture: DiagnosticFixture3D?
+  @Published public private(set) var activeBridgeSampleName: String?
   @Published public private(set) var activeMotionV3Chunk: MotionWireV3.Chunk?
   @Published public var stageCameraYawDegrees: Float = 0
   @Published public var isPlaying = false {
     didSet {
-      if oldValue && !isPlaying && playbackProgress >= 0.999 && activeMotionV3Chunk == nil {
-        advanceLiveQueueIfNeeded()
+      if oldValue && !isPlaying && playbackProgress >= 0.999 {
+        if activeMotionV3Chunk == nil { advanceLiveQueueIfNeeded() }
+        if !isPlaying { resumeLivePlaybackWaiter() }
       }
     }
   }
@@ -123,6 +125,9 @@ public struct ReadyClauseClip: Equatable, Sendable {
   @Published public private(set) var safetyReason = ""
   @Published public private(set) var serverURL: String
   @Published public private(set) var health = BridgeHealthStatus()
+  @Published public private(set) var motionV3Status: MotionV3StatusResponse?
+  @Published public private(set) var preferV3MotionStream =
+    UserDefaults.standard.bool(forKey: "OpenDeaf.preferV3MotionStream")
   @Published public private(set) var messages = [ChatMessage]()
   @Published public private(set) var pendingSltReview: PendingSltReview?
   @Published public private(set) var phrases: [PersonalPhrase]
@@ -143,6 +148,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
   {
     didSet {
       UserDefaults.standard.set(unrestrictedLiveMode, forKey: "OpenDeaf.unrestrictedLive")
+      if !isMotionV3Preview { clearActiveMotionV3() }
       invalidateLiveSession(markCancelled: true)
       schedulePlan()
     }
@@ -180,6 +186,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
     liveFlushTask: Task<Void, Never>?, liveWorkerTask: Task<Void, Never>?
   private var pendingClauses = [PendingClause]()
   private var readyClips = [ReadyClauseClip]()
+  private var livePlaybackWaiter: CheckedContinuation<Void, Never>?
   private var liveSessionID: UInt64 = 0
   private var nextClauseSequence = 0
   private var committedTranscript = ""
@@ -214,18 +221,18 @@ public struct ReadyClauseClip: Equatable, Sendable {
 
   // MARK: - 3D Finger Lab Diagnostic Proofs
 
+  public var isMotionV3Preview: Bool {
+    activeDiagnosticFixture != nil || activeBridgeSampleName != nil
+  }
+
   public func selectDiagnosticFixture(_ fixture: DiagnosticFixture3D?) {
+    planTask?.cancel()
+    clearMotionStage()
     guard let fixture else {
-      activeDiagnosticFixture = nil
-      activeMotionV3Chunk = nil
-      stageCameraYawDegrees = 0
-      playbackProgress = 0
-      isPlaying = false
       schedulePlan()
       return
     }
     invalidateLiveSession(markCancelled: true)
-    planTask?.cancel()
     do {
       let chunk = try fixture.loadChunk()
       avatarStyle = .realisticVRM
@@ -242,38 +249,143 @@ public struct ReadyClauseClip: Equatable, Sendable {
     }
   }
 
+  public func fetchMotionV3Samples() async throws -> [MotionV3SamplesResponse.Sample] {
+    try await bridge.fetchMotionV3Samples(serverURL: serverURL).samples
+  }
+
+  public func previewBridgeSample(_ name: String) {
+    planTask?.cancel()
+    invalidateLiveSession(markCancelled: true)
+    clearMotionStage()
+    activeClip = nil
+    activeBridgeSampleName = name
+    displayCaption = name
+    selectedTier = .neuralBiLM
+    safetyReason = ""
+    isPlanPending = false
+    isGeneratingNeural = true
+    selectedTab = .signStage
+    planTask = Task { [weak self] in
+      guard let self else { return }
+      defer { if !Task.isCancelled { self.isGeneratingNeural = false } }
+      do {
+        try await self.playMotionV3(.sample(name: name))
+      } catch {
+        guard !Task.isCancelled else { return }
+        self.statusBanner = "Could not play \(name): \(error.localizedDescription)"
+      }
+    }
+  }
+
   public func toggleStageCameraAngle() {
     stageCameraYawDegrees = abs(stageCameraYawDegrees) < 1 ? 45 : 0
   }
 
-  private func clearDiagnosticFixtureIfActive() {
-    if activeDiagnosticFixture != nil || activeMotionV3Chunk != nil {
-      activeDiagnosticFixture = nil
-      activeMotionV3Chunk = nil
-      stageCameraYawDegrees = 0
+  private func clearMotionStage() {
+    guard isMotionV3Preview || activeMotionV3Chunk != nil else { return }
+    activeDiagnosticFixture = nil
+    activeBridgeSampleName = nil
+    stageCameraYawDegrees = 0
+    clearActiveMotionV3()
+  }
+
+  private func clearActiveMotionV3() {
+    guard activeMotionV3Chunk != nil else { return }
+    activeMotionV3Chunk = nil
+    playbackProgress = 0
+    isPlaying = false
+  }
+
+  private func playMotionV3(_ request: MotionV3StreamRequest, onStart: () -> Void = {}) async throws {
+    var started = false
+    do {
+      for try await chunk in bridge.streamMotionV3(serverURL: serverURL, request: request) {
+        try Task.checkCancellation()
+        if var buffered = activeMotionV3Chunk, started {
+          buffered.frames.append(contentsOf: chunk.frames)
+          buffered.final = chunk.final
+          activeMotionV3Chunk = buffered
+        } else if !chunk.frames.isEmpty {
+          started = true
+          onStart()
+          activeMotionV3Chunk = chunk
+          activeClip = nil
+          selectedTier = .neuralBiLM
+          safetyReason = ""
+          playbackProgress = 0
+          isPlaying = true
+          isGeneratingNeural = false
+        }
+      }
+      try Task.checkCancellation()
+      guard started else { throw URLError(.zeroByteResource) }
+    } catch {
+      if started && !Task.isCancelled { clearActiveMotionV3() }
+      throw error
+    }
+  }
+
+  private var canStreamV3: Bool {
+    preferV3MotionStream && motionV3Status?.v3ModelReady == true
+  }
+
+  private func tryMotionV3Synthesis(
+    _ text: String, signLanguage: SignLanguage, nmmTags: [String] = [], onStart: () -> Void = {}
+  ) async throws -> Bool {
+    guard canStreamV3 else { return false }
+    do {
+      try await playMotionV3(
+        .synthesize(text: text, signLanguage: signLanguage, nmmTags: nmmTags), onStart: onStart)
+      return true
+    } catch let error as MotionV3StreamError {
+      try Task.checkCancellation()
+      switch error.code {
+      case "v3_model_unavailable":
+        motionV3Status = nil
+        return false
+      case "safety_blocked", "caption_only", "input_too_long", "unsupported_language":
+        clearActiveMotionV3()
+        activeClip = nil
+        playbackProgress = 0
+        isPlaying = false
+        selectedTier = error.code == "safety_blocked" ? .blockedHighStakes : .captionOnly
+        safetyReason = error.message
+        if error.code == "safety_blocked" { blockedSources.insert(sourceKey) }
+        return true
+      default:
+        statusBanner = error.message
+        throw error
+      }
+    } catch {
+      if !Task.isCancelled { statusBanner = "Could not stream 3D motion: \(error.localizedDescription)" }
+      throw error
     }
   }
 
   // MARK: - Text & Language Controls
 
   public func updateText(_ text: String) {
-    guard text != inputText || activeDiagnosticFixture != nil else { return }
-    clearDiagnosticFixtureIfActive()
-    invalidateLiveSession(markCancelled: true)
+    updateText(text, cancelLiveSession: true)
+  }
+
+  private func updateText(_ text: String, cancelLiveSession: Bool) {
+    guard text != inputText || isMotionV3Preview else { return }
+    clearMotionStage()
+    if cancelLiveSession { invalidateLiveSession(markCancelled: true) }
     inputText = text
     editedCaption = nil
     schedulePlan()
   }
   public func updateEditedCaption(_ text: String) {
-    guard text != editedCaption || activeDiagnosticFixture != nil else { return }
-    clearDiagnosticFixtureIfActive()
+    guard text != editedCaption || isMotionV3Preview else { return }
+    clearMotionStage()
     invalidateLiveSession(markCancelled: true)
     editedCaption = text
     schedulePlan()
   }
   public func applyLlmSuggestion() { if let s = llmSuggestion { updateEditedCaption(s) } }
   public func applyQuickPhrase(_ text: String, language: SignLanguage, script: WrittenScript) {
-    clearDiagnosticFixtureIfActive()
+    clearMotionStage()
     invalidateLiveSession(markCancelled: true)
     signLanguage = language
     writtenScript = script
@@ -282,7 +394,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
     schedulePlan()
   }
   public func selectSignLanguage(_ value: SignLanguage) {
-    clearDiagnosticFixtureIfActive()
+    clearMotionStage()
     invalidateLiveSession(markCancelled: true)
     signLanguage = value
     schedulePlan()
@@ -292,7 +404,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
     schedulePlan()
   }
   public func selectWrittenScript(_ value: WrittenScript) {
-    clearDiagnosticFixtureIfActive()
+    clearMotionStage()
     invalidateLiveSession(markCancelled: true)
     writtenScript = value
     schedulePlan()
@@ -335,12 +447,15 @@ public struct ReadyClauseClip: Equatable, Sendable {
       maxTextTokens: min(47, health.maxTextTokens))
   }
   private func render() {
-    if activeMotionV3Chunk != nil {
+    if isMotionV3Preview || activeMotionV3Chunk != nil {
       selectedTier = .neuralBiLM
       safetyReason = ""
       return
     }
     if unrestrictedLiveMode {
+      if !safetyReason.isEmpty && (selectedTier == .blockedHighStakes || selectedTier == .captionOnly) {
+        return
+      }
       let clips = exactPhrase?.clips ?? []
       let personal = clips.last { $0.source == "vision-camera" || $0.source == "personal" }
       let generated = neural?.clip(for: generation)
@@ -591,8 +706,10 @@ public struct ReadyClauseClip: Equatable, Sendable {
   // MARK: - Planning & Typed Execution
 
   private func schedulePlan() {
+    guard !isMotionV3Preview else { return }
     planTask?.cancel()
-    if activeMotionV3Chunk != nil { return }
+    clearActiveMotionV3()
+    isGeneratingNeural = false
     if unrestrictedLiveMode {
       let key = [
         inputText, editedCaption ?? "", signLanguage.rawValue, writtenScript.rawValue,
@@ -680,8 +797,14 @@ public struct ReadyClauseClip: Equatable, Sendable {
     }
 
     isGeneratingNeural = true
-    defer { if generation == ticket { isGeneratingNeural = false } }
+    defer { if generation == ticket && !Task.isCancelled { isGeneratingNeural = false } }
     do {
+      if try await tryMotionV3Synthesis(
+        clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage)
+      {
+        settled = .init(generation: ticket, offline: false)
+        return
+      }
       let steps = Self.adaptiveSignSteps(for: clauses[0])
       let r = try await bridge.generateNeuralSlg(
         serverURL: serverURL, text: clauses[0], signLanguage: signLanguage,
@@ -728,11 +851,13 @@ public struct ReadyClauseClip: Equatable, Sendable {
       settled = .init(generation: ticket, offline: false)
       isPlanPending = false
       render()
-      guard eligibility().eligible, selectedTier != .personalClip,
-        !health.reachable || health.neuralAvailable
-      else { return }
+      guard eligibility().eligible, selectedTier != .personalClip else { return }
       isGeneratingNeural = true
-      defer { if generation == ticket { isGeneratingNeural = false } }
+      defer { if generation == ticket && !Task.isCancelled { isGeneratingNeural = false } }
+      if try await tryMotionV3Synthesis(displayCaption, signLanguage: signLanguage, nmmTags: nmmTags) {
+        return
+      }
+      guard !health.reachable || health.neuralAvailable else { return }
       let r = try await bridge.generateNeuralSlg(
         serverURL: serverURL, text: displayCaption, signLanguage: signLanguage,
         writtenScript: writtenScript, nmmTags: nmmTags)
@@ -753,10 +878,30 @@ public struct ReadyClauseClip: Equatable, Sendable {
     }
   }
 
+  public func setPreferV3MotionStream(_ value: Bool) {
+    UserDefaults.standard.set(value, forKey: "OpenDeaf.preferV3MotionStream")
+    guard preferV3MotionStream != value else { return }
+    preferV3MotionStream = value
+    guard !isMotionV3Preview, !isRecordingMic, liveWorkerTask == nil else { return }
+    invalidateLiveSession(markCancelled: true)
+    schedulePlan()
+  }
+
+  private func updateMotionV3Status(_ result: MotionV3StatusResponse?) -> Bool {
+    let wasAvailable = canStreamV3
+    motionV3Status = result
+    if UserDefaults.standard.object(forKey: "OpenDeaf.preferV3MotionStream") == nil {
+      preferV3MotionStream = result?.v3ModelReady == true
+    }
+    return !wasAvailable && canStreamV3 && !isRecordingMic && liveWorkerTask == nil
+      && activeClauseSequence == nil && !isMotionV3Preview
+  }
+
   public func refreshHealth() {
     healthTask?.cancel()
     let url = serverURL
     healthTask = Task {
+      async let v3Status = try? bridge.fetchMotionV3Status(serverURL: url)
       let result = await bridge.fetchHealth(serverURL: url)
       guard !Task.isCancelled, serverURL == url else { return }
       if !result.reachable, url == BridgeClient.defaultServerURL {
@@ -767,6 +912,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
           if probe.reachable {
             serverURL = candidate
             health = probe
+            _ = updateMotionV3Status(nil)
             if neural == nil, unrestrictedLiveMode || eligibility().eligible,
               selectedTier != .personalClip
             {
@@ -774,6 +920,9 @@ public struct ReadyClauseClip: Equatable, Sendable {
             } else {
               render()
             }
+            let status = try? await bridge.fetchMotionV3Status(serverURL: candidate)
+            guard !Task.isCancelled, serverURL == candidate else { return }
+            if updateMotionV3Status(status) { schedulePlan() }
             return
           }
         }
@@ -787,6 +936,9 @@ public struct ReadyClauseClip: Equatable, Sendable {
       } else {
         render()
       }
+      let status = await v3Status
+      guard !Task.isCancelled, serverURL == url else { return }
+      if updateMotionV3Status(status) { schedulePlan() }
     }
   }
 
@@ -798,10 +950,12 @@ public struct ReadyClauseClip: Equatable, Sendable {
       statusBanner = "Enter an HTTP or HTTPS server address."
       return
     }
+    clearMotionStage()
     invalidateLiveSession(markCancelled: true)
     serverURL = url
     UserDefaults.standard.set(url, forKey: "OpenDeaf.bridge")
     health = .init()
+    _ = updateMotionV3Status(nil)
     schedulePlan()
     refreshHealth()
   }
@@ -817,6 +971,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
     liveFlushTask = nil
     liveWorkerTask?.cancel()
     liveWorkerTask = nil
+    resumeLivePlaybackWaiter()
     pendingClauses.removeAll()
     readyClips.removeAll()
     committedTranscript = ""
@@ -836,7 +991,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
       if unrestrictedLiveMode { flushRemainingLiveTailOnce() }
       return
     }
-    clearDiagnosticFixtureIfActive()
+    clearMotionStage()
     planTask?.cancel()
     invalidateLiveSession(markCancelled: false)
     let session = liveSessionID
@@ -847,7 +1002,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
         if self.unrestrictedLiveMode {
           self.receiveLiveTranscript(text, isFinal: isFinal)
         } else {
-          self.updateText(text)
+          self.updateText(text, cancelLiveSession: false)
         }
       }
       // NOTE: `startListening` returns after audio engine startup — NOT utterance completion.
@@ -999,9 +1154,25 @@ public struct ReadyClauseClip: Equatable, Sendable {
         }
         let clause = self.pendingClauses.removeFirst()
         guard clause.sessionID == self.liveSessionID else { continue }
+        if !self.replaceActiveOnNextLiveClip,
+          self.canStreamV3 || self.activeMotionV3Chunk != nil
+        {
+          await self.waitForLivePlayback()
+          guard !Task.isCancelled, self.liveSessionID == session else { return }
+        }
         self.isGeneratingNeural = true
         self.liveQueueState = .running
         do {
+          let handled = try await self.tryMotionV3Synthesis(
+            clause.text, signLanguage: lang == .family ? .hksl : lang
+          ) {
+            self.replaceActiveOnNextLiveClip = false
+            self.activeClauseSequence = clause.sequence
+          }
+          if handled {
+            self.isGeneratingNeural = false
+            continue
+          }
           let steps = Self.adaptiveSignSteps(for: clause.text)
           let r = try await self.bridge.generateNeuralSlg(
             serverURL: server, text: clause.text, signLanguage: lang,
@@ -1030,6 +1201,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
   /// at 92–99% progress or dropping older clips.
   private func deliverReadyClauseClip(_ item: ReadyClauseClip) {
     guard item.sessionID == liveSessionID else { return }
+    clearActiveMotionV3()
     selectedTier = .neuralBiLM
 
     if replaceActiveOnNextLiveClip {
@@ -1065,6 +1237,18 @@ public struct ReadyClauseClip: Equatable, Sendable {
   /// Waits until the currently active FIFO worker task finishes or pauses at capacity (for deterministic tests).
   public func waitForLiveWorkerTurn() async {
     await liveWorkerTask?.value
+  }
+
+  private func waitForLivePlayback() async {
+    guard activeClauseSequence != nil, activeMotionV3Chunk != nil || activeClip != nil,
+      isPlaying || playbackProgress < 0.999
+    else { return }
+    await withCheckedContinuation { livePlaybackWaiter = $0 }
+  }
+
+  private func resumeLivePlaybackWaiter() {
+    livePlaybackWaiter?.resume()
+    livePlaybackWaiter = nil
   }
 
   private func advanceLiveQueueIfNeeded() {

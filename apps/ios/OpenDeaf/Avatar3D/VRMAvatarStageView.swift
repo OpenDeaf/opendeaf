@@ -25,6 +25,16 @@ public struct VRMAvatarStageView: View {
   @StateObject private var controller = VRMStageController()
   @Environment(\.odTheme) private var theme
 
+  private struct MotionUpdate: Equatable {
+    let streamID: UUID
+    let frameCount: Int
+    let final: Bool
+  }
+
+  private var motionUpdate: MotionUpdate? {
+    motionChunk.map { MotionUpdate(streamID: $0.streamID, frameCount: $0.frames.count, final: $0.final) }
+  }
+
   public init(
     clip: CanonicalClip?,
     motionChunk: MotionWireV3.Chunk? = nil,
@@ -57,14 +67,7 @@ public struct VRMAvatarStageView: View {
         RealityView { content in
           controller.installScene(into: &content)
         } update: { _ in
-          controller.syncInput(
-            clip: clip,
-            motionChunk: motionChunk,
-            speed: speed,
-            cameraYawDegrees: cameraYawDegrees,
-            loopMotionV3: loopMotionV3,
-            isPlaying: $isPlaying,
-            progress: $progress)
+          syncControllerInput()
         }
         .task(id: customVrmURL?.path ?? "bundled-default") {
           await controller.loadAvatar(customURL: customVrmURL)
@@ -84,36 +87,18 @@ public struct VRMAvatarStageView: View {
         .background(.ultraThinMaterial, in: Capsule())
       }
     }
-    .onChange(of: clip?.id) { _, _ in
-      controller.syncInput(
-        clip: clip, motionChunk: motionChunk, speed: speed,
-        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
-        isPlaying: $isPlaying, progress: $progress)
-    }
-    .onChange(of: motionChunk?.streamID) { _, _ in
-      controller.syncInput(
-        clip: clip, motionChunk: motionChunk, speed: speed,
-        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
-        isPlaying: $isPlaying, progress: $progress)
-    }
-    .onChange(of: cameraYawDegrees) { _, _ in
-      controller.syncInput(
-        clip: clip, motionChunk: motionChunk, speed: speed,
-        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
-        isPlaying: $isPlaying, progress: $progress)
-    }
-    .onChange(of: isPlaying) { _, _ in
-      controller.syncInput(
-        clip: clip, motionChunk: motionChunk, speed: speed,
-        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
-        isPlaying: $isPlaying, progress: $progress)
-    }
-    .onChange(of: progress) { _, _ in
-      controller.syncInput(
-        clip: clip, motionChunk: motionChunk, speed: speed,
-        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
-        isPlaying: $isPlaying, progress: $progress)
-    }
+    .onChange(of: clip?.id) { _, _ in syncControllerInput() }
+    .onChange(of: motionUpdate) { _, _ in syncControllerInput() }
+    .onChange(of: cameraYawDegrees) { _, _ in syncControllerInput() }
+    .onChange(of: isPlaying) { _, _ in syncControllerInput() }
+    .onChange(of: progress) { _, _ in syncControllerInput() }
+  }
+
+  private func syncControllerInput() {
+    controller.syncInput(
+      clip: clip, motionChunk: motionChunk, speed: speed,
+      cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
+      isPlaying: $isPlaying, progress: $progress)
   }
 }
 
@@ -142,7 +127,7 @@ private final class VRMStageController: ObservableObject {
 
   private var elapsed: TimeInterval = 0
   private var activeDriver: DriverMode = .v1
-  private var v3LocalProgress: Double = 0
+  private var v3PlaybackTime: TimeInterval = 0
   private var v3LastSyncedProgress: Double = -1
   private var v3LastProgressSyncTime: TimeInterval = 0
   private var v3StreamID: UUID?
@@ -298,21 +283,19 @@ private final class VRMStageController: ObservableObject {
     self.progressBinding = progress
     updateCameraTransform()
 
-    if motionChunk?.streamID != v3StreamID || motionChunk?.frames.count != self.motionChunk?.frames.count {
-      self.motionChunk = motionChunk
+    let boundProgress = min(1, max(0, progress.wrappedValue))
+    let duration = Double(motionChunk?.frames.count ?? 0) / Double(MotionWireV3.fps)
+    if motionChunk?.streamID != v3StreamID {
       self.v3StreamID = motionChunk?.streamID
       self.v3RootRef = nil
-      self.v3LocalProgress = progress.wrappedValue
-      self.v3LastSyncedProgress = progress.wrappedValue
-    } else {
-      self.motionChunk = motionChunk
-      // Detect external timeline scrubbing vs our own throttled progress write-back.
-      let boundProgress = progress.wrappedValue
-      if abs(boundProgress - v3LastSyncedProgress) > 0.025 {
-        v3LocalProgress = min(1, max(0, boundProgress))
-        v3LastSyncedProgress = v3LocalProgress
-      }
+      self.v3PlaybackTime = boundProgress * duration
+      self.v3LastSyncedProgress = boundProgress
+    } else if motionChunk != nil, boundProgress != v3LastSyncedProgress {
+      // A chunk append extends duration while preserving the absolute frame position.
+      v3PlaybackTime = boundProgress * duration
+      v3LastSyncedProgress = boundProgress
     }
+    self.motionChunk = motionChunk
   }
 
   func loadAvatar(customURL: URL?) async {
@@ -610,27 +593,30 @@ private final class VRMStageController: ObservableObject {
   private func stepFrame(dt: TimeInterval) {
     elapsed += max(0, dt)
     if let motionChunk, !motionChunk.frames.isEmpty {
-      let duration = Double(motionChunk.frames.count) / Double(MotionWireV3.fps)
-      if duration > 0, isPlayingBinding?.wrappedValue == true {
-        let next = v3LocalProgress + dt * speed.rawValue / duration
-        if next >= 1.0 {
-          if loopMotionV3 {
-            v3LocalProgress = next.truncatingRemainder(dividingBy: 1.0)
-          } else {
-            v3LocalProgress = 1.0
-            isPlayingBinding?.wrappedValue = false
-          }
+      guard vrmEntity != nil else { return }
+      let fps = Double(MotionWireV3.fps)
+      let duration = Double(motionChunk.frames.count) / fps
+      var finished = false
+      if isPlayingBinding?.wrappedValue == true {
+        let next = v3PlaybackTime + max(0, dt) * speed.rawValue
+        if !motionChunk.final {
+          // Hold the last buffered pose until the next frame can be interpolated.
+          v3PlaybackTime = min(next, duration - 1 / fps)
+        } else if loopMotionV3 {
+          v3PlaybackTime = next.truncatingRemainder(dividingBy: duration)
         } else {
-          v3LocalProgress = next
+          v3PlaybackTime = min(next, duration)
+          finished = next >= duration
         }
         // Decouple 60 Hz RealityKit stepping from SwiftUI @Binding redraws (sync UI scrubber at ~20 Hz).
-        if elapsed - v3LastProgressSyncTime >= 0.05 || !loopMotionV3 && v3LocalProgress >= 1.0 {
+        if elapsed - v3LastProgressSyncTime >= 0.05 || finished {
           v3LastProgressSyncTime = elapsed
-          v3LastSyncedProgress = v3LocalProgress
-          progressBinding?.wrappedValue = v3LocalProgress
+          v3LastSyncedProgress = v3PlaybackTime / duration
+          progressBinding?.wrappedValue = v3LastSyncedProgress
         }
       }
-      applyMotionV3Pose(chunk: motionChunk, progress: v3LocalProgress, dt: dt)
+      applyMotionV3Pose(chunk: motionChunk, framePosition: v3PlaybackTime * fps, dt: dt)
+      if finished { isPlayingBinding?.wrappedValue = false }
       return
     }
 
@@ -645,15 +631,14 @@ private final class VRMStageController: ObservableObject {
     applyCurrentPose(dt: dt)
   }
 
-  private func applyMotionV3Pose(chunk: MotionWireV3.Chunk, progress: Double, dt: TimeInterval) {
+  private func applyMotionV3Pose(chunk: MotionWireV3.Chunk, framePosition: Double, dt: TimeInterval) {
     guard let entity = vrmEntity, let v3Rig, let rig, !chunk.frames.isEmpty else { return }
     if activeDriver != .v3 {
       activeDriver = .v3
       resetV3BonesToBind()
     }
 
-    let clamped = min(1.0, max(0.0, progress))
-    let exactPos = clamped * Double(max(0, chunk.frames.count - 1))
+    let exactPos = min(Double(chunk.frames.count - 1), max(0, framePosition))
     let i0 = Int(floor(exactPos))
     let i1 = min(i0 + 1, chunk.frames.count - 1)
     let frac = exactPos - Double(i0)
