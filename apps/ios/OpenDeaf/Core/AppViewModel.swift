@@ -271,6 +271,25 @@ import SwiftUI
     healthTask = Task {
       let result = await bridge.fetchHealth(serverURL: url)
       guard !Task.isCancelled, serverURL == url else { return }
+      if !result.reachable, url == BridgeClient.defaultServerURL {
+        for candidate in BridgeClient.fallbackServerURLs {
+          guard !Task.isCancelled, serverURL == url else { return }
+          let probe = await bridge.fetchHealth(serverURL: candidate, timeout: 2.5)
+          guard !Task.isCancelled, serverURL == url else { return }
+          if probe.reachable {
+            serverURL = candidate
+            health = probe
+            if !isGeneratingNeural, neural == nil, eligibility().eligible,
+              selectedTier != .personalClip
+            {
+              schedulePlan()
+            } else {
+              render()
+            }
+            return
+          }
+        }
+      }
       let recovered = !health.neuralAvailable && result.neuralAvailable
       health = result
       if recovered, settled?.matches(generation) == true, !isGeneratingNeural,

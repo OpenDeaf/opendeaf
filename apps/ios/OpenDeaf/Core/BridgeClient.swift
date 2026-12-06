@@ -20,8 +20,14 @@ public struct SignPlanRequest {
 public struct BridgeClient: Sendable {
   #if targetEnvironment(simulator)
   public static let defaultServerURL = "http://127.0.0.1:8731"
+  public static let fallbackServerURLs: [String] = []
   #else
   public static let defaultServerURL = "http://127.0.0.1:8731"
+  public static let fallbackServerURLs = [
+    "http://127.0.0.1:8731",
+    "http://opendeaf-bridge.local:8731",
+    "http://127.0.0.1:8731",
+  ]
   #endif
   private let session: URLSession
   public init(session: URLSession = .shared) { self.session = session }
@@ -54,10 +60,10 @@ public struct BridgeClient: Sendable {
     let neuralSupportedSignLanguages: [String]
     let neuralMaxTextTokens, neuralMaxSltFrames: Int
   }
-  public func fetchHealth(serverURL: String) async -> BridgeHealthStatus {
+  public func fetchHealth(serverURL: String, timeout: TimeInterval = 5) async -> BridgeHealthStatus {
     let start = ContinuousClock.now
     do {
-      let h: Health = try await request(serverURL, "health", timeout: 5)
+      let h: Health = try await request(serverURL, "health", timeout: timeout)
       let elapsed = start.duration(to: .now).components
       return .init(
         reachable: h.status == "ok",

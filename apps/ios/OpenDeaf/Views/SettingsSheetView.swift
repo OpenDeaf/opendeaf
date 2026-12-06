@@ -212,6 +212,7 @@ private struct ServerCard: View {
             host: "127.0.0.1:8731",
             systemImage: "point.3.connected.trianglepath.dotted"
         ),
+        ServerPreset(name: "Mac Relay", host: "127.0.0.1:8731", systemImage: "desktopcomputer"),
         ServerPreset(name: "Home Wi-Fi", host: "127.0.0.1:8731", systemImage: "wifi"),
         ServerPreset(name: "Localhost", host: "127.0.0.1:8731", systemImage: "laptopcomputer"),
     ]

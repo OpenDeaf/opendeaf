@@ -29,6 +29,8 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>OpenDeaf connects to your Spark GB10 or Mac relay server on the local Wi-Fi network for private low-latency neural sign generation.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>OpenDeaf uses the camera to track your hands and facial expressions for live sign recognition and private on-device recording.</string>
 	<key>NSMicrophoneUsageDescription</key>
