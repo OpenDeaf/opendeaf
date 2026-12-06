@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Connect & Preferences: live Spark GB10 diagnostics, server presets, language and display settings.
 struct SettingsSheetView: View {
@@ -323,9 +324,54 @@ private struct ServerCard: View {
 private struct PreferencesCard: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
+    @State private var showVrmImporter = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel("Digital signer", systemImage: "figure.stand")
+                PillSegmentedControl(
+                    items: AvatarRenderStyle.allCases,
+                    selection: vm.avatarStyle,
+                    tint: theme.neural,
+                    title: { $0.title },
+                    onSelect: { vm.avatarStyle = $0 }
+                )
+
+                HStack(spacing: 8) {
+                    Button {
+                        OpenDeafHaptics.impact(.light)
+                        showVrmImporter = true
+                    } label: {
+                        Label(vm.customVrmName ?? "Import Custom .vrm", systemImage: "square.and.arrow.down")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.cardRaised))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.stroke, lineWidth: 1))
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
+
+                    if vm.customVrmURL != nil {
+                        Button {
+                            OpenDeafHaptics.selection()
+                            vm.resetDefaultVrm()
+                        } label: {
+                            Text("Reset")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(theme.amberInk)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.amber.opacity(0.12)))
+                        }
+                        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel("Spoken input", systemImage: "waveform")
                 PillSegmentedControl(
@@ -371,6 +417,14 @@ private struct PreferencesCard: View {
             .tint(theme.isLight ? theme.textPrimary : theme.neural)
         }
         .glassCard(cornerRadius: 24, padding: 16)
+        .fileImporter(
+            isPresented: $showVrmImporter,
+            allowedContentTypes: [UTType(filenameExtension: "vrm") ?? .data]
+        ) { result in
+            if case .success(let url) = result {
+                vm.importCustomVrm(from: url)
+            }
+        }
     }
 
     private var daylightBinding: Binding<Bool> {

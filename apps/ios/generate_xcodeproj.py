@@ -97,10 +97,11 @@ def generate_xcodeproj() -> None:
 
     swift_app = sorted(p.relative_to(IOS_ROOT) for p in APP_DIR.rglob("*.swift"))
     swift_tests = sorted(p.relative_to(IOS_ROOT) for p in TEST_DIR.rglob("*.swift")) if TEST_DIR.is_dir() else []
-    resources = [
+    resources = sorted(
         p.relative_to(IOS_ROOT)
-        for p in sorted((APP_DIR / "Resources").glob("*.json"))
-    ]
+        for p in (APP_DIR / "Resources").iterdir()
+        if p.is_file() and p.suffix.lower() in {".json", ".vrm"}
+    )
     assets_rel = Path("OpenDeaf/Assets.xcassets")
 
     file_refs: list[str] = []
@@ -108,6 +109,7 @@ def generate_xcodeproj() -> None:
     app_sources_ids: list[str] = []
     test_sources_ids: list[str] = []
     app_resources_ids: list[str] = []
+    app_frameworks_ids: list[tuple[str, str]] = []
 
     def add_file_ref(rel: Path, ftype: str) -> str:
         fid = _uid(f"ref:{rel.as_posix()}")
@@ -143,10 +145,23 @@ def generate_xcodeproj() -> None:
         register_in_group(rel, fid)
 
     for rel in resources:
-        fid = add_file_ref(rel, "text.json")
+        ftype = "text.json" if rel.suffix.lower() == ".json" else "file"
+        fid = add_file_ref(rel, ftype)
         bid = add_build_file(rel, fid, "Resources")
         app_resources_ids.append((bid, rel.name))
         register_in_group(rel, fid)
+
+    vrmkit_pkg_id = _uid("pkg:https://github.com/tattn/VRMKit.git")
+    vrmkit_products = ["VRMKit", "VRMRealityKit"]
+    pkg_dep_ids: list[tuple[str, str]] = []
+    for prod in vrmkit_products:
+        dep_id = _uid(f"pkgdep:{prod}")
+        bf_id = _uid(f"bf:Frameworks:{prod}")
+        pkg_dep_ids.append((dep_id, prod))
+        app_frameworks_ids.append((bf_id, prod))
+        build_files.append(
+            f'\t\t{bf_id} /* {prod} in Frameworks */ = {{isa = PBXBuildFile; productRef = {dep_id} /* {prod} */; }};'
+        )
 
     assets_fid = add_file_ref(assets_rel, "folder.assetcatalog")
     assets_bid = add_build_file(assets_rel, assets_fid, "Resources")
@@ -238,6 +253,18 @@ def generate_xcodeproj() -> None:
     def fmt_phase_files(items: list[tuple[str, str]]) -> str:
         return "\n".join(f"\t\t\t\t{bid} /* {name} */," for bid, name in items)
 
+    pkg_deps_list = "\n".join(
+        f"\t\t\t\t{did} /* {pname} */," for did, pname in pkg_dep_ids
+    )
+    pkg_deps_section = "\n".join(
+        f"\t\t{did} /* {pname} */ = {{\n"
+        f"\t\t\tisa = XCSwiftPackageProductDependency;\n"
+        f'\t\t\tpackage = {vrmkit_pkg_id} /* XCRemoteSwiftPackageReference "VRMKit" */;\n'
+        f"\t\t\tproductName = {pname};\n"
+        f"\t\t}};"
+        for did, pname in pkg_dep_ids
+    )
+
     pbxproj = f"""// !$*UTF8*$!
 {{
 \tarchiveVersion = 1;
@@ -271,6 +298,7 @@ def generate_xcodeproj() -> None:
 \t\t\tisa = PBXFrameworksBuildPhase;
 \t\t\tbuildActionMask = 2147483647;
 \t\t\tfiles = (
+{fmt_phase_files(app_frameworks_ids)}
 \t\t\t);
 \t\t\trunOnlyForDeploymentPostprocessing = 0;
 \t\t}};
@@ -301,6 +329,9 @@ def generate_xcodeproj() -> None:
 \t\t\tdependencies = (
 \t\t\t);
 \t\t\tname = OpenDeaf;
+\t\t\tpackageProductDependencies = (
+{pkg_deps_list}
+\t\t\t);
 \t\t\tproductName = OpenDeaf;
 \t\t\tproductReference = {app_product_id} /* OpenDeaf.app */;
 \t\t\tproductType = "com.apple.product-type.application";
@@ -351,6 +382,9 @@ def generate_xcodeproj() -> None:
 \t\t\t\tBase,
 \t\t\t);
 \t\t\tmainGroup = {main_group_id};
+\t\t\tpackageReferences = (
+\t\t\t\t{vrmkit_pkg_id} /* XCRemoteSwiftPackageReference "VRMKit" */,
+\t\t\t);
 \t\t\tproductRefGroup = {products_group_id} /* Products */;
 \t\t\tprojectDirPath = "";
 \t\t\tprojectRoot = "";
@@ -417,6 +451,7 @@ def generate_xcodeproj() -> None:
 \t\t\t\tDEBUG_INFORMATION_FORMAT = dwarf;
 \t\t\t\tENABLE_TESTABILITY = YES;
 \t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = 18.0;
+\t\t\t\tONLY_ACTIVE_ARCH = YES;
 \t\t\t\tSDKROOT = iphoneos;
 \t\t\t\tSWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 \t\t\t\tSWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -549,6 +584,19 @@ def generate_xcodeproj() -> None:
 \t\t\tdefaultConfigurationName = Debug;
 \t\t}};
 /* End XCConfigurationList section */
+/* Begin XCRemoteSwiftPackageReference section */
+\t\t{vrmkit_pkg_id} /* XCRemoteSwiftPackageReference "VRMKit" */ = {{
+\t\t\tisa = XCRemoteSwiftPackageReference;
+\t\t\trepositoryURL = "https://github.com/tattn/VRMKit.git";
+\t\t\trequirement = {{
+\t\t\t\tkind = upToNextMajorVersion;
+\t\t\t\tminimumVersion = 0.11.0;
+\t\t\t}};
+\t\t}};
+/* End XCRemoteSwiftPackageReference section */
+/* Begin XCSwiftPackageProductDependency section */
+{pkg_deps_section}
+/* End XCSwiftPackageProductDependency section */
 \t}};
 \trootObject = {project_id} /* Project object */;
 }}

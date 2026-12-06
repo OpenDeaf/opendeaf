@@ -119,6 +119,35 @@ public enum PlaybackSpeed: Double, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum AvatarRenderStyle: String, CaseIterable, Identifiable, Sendable {
+    case realisticVRM
+    case studio3D
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .realisticVRM: return "Human VRM"
+        case .studio3D: return "Studio 3D"
+        }
+    }
+}
+
+public let arkitBlendshapeNames: [String] = [
+    "browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight",
+    "cheekPuff", "cheekSquintLeft", "cheekSquintRight", "eyeBlinkLeft", "eyeBlinkRight",
+    "eyeLookDownLeft", "eyeLookDownRight", "eyeLookInLeft", "eyeLookInRight",
+    "eyeLookOutLeft", "eyeLookOutRight", "eyeLookUpLeft", "eyeLookUpRight",
+    "eyeSquintLeft", "eyeSquintRight", "eyeWideLeft", "eyeWideRight",
+    "jawForward", "jawLeft", "jawOpen", "jawRight",
+    "mouthClose", "mouthDimpleLeft", "mouthDimpleRight", "mouthFrownLeft", "mouthFrownRight",
+    "mouthFunnel", "mouthLeft", "mouthLowerDownLeft", "mouthLowerDownRight",
+    "mouthPressLeft", "mouthPressRight", "mouthPucker", "mouthRight",
+    "mouthRollLower", "mouthRollUpper", "mouthShrugLower", "mouthShrugUpper",
+    "mouthSmileLeft", "mouthSmileRight", "mouthStretchLeft", "mouthStretchRight",
+    "mouthUpperUpLeft", "mouthUpperUpRight", "noseSneerLeft", "noseSneerRight", "tongueOut",
+]
+
 public struct PoseFrame: Codable, Equatable, Sendable {
     public var features: [Float]
     public var hasLeftHand: Bool

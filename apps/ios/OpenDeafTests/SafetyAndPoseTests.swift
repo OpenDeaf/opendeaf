@@ -206,4 +206,58 @@ extension SafetyAndPoseTests {
       spokenLanguage: .en, writtenScript: .en)
     XCTAssertEqual(reply.suggestedPlan?.llmSuggestion, "hi")
   }
+
+  func testCoArticulationAndBiomechanicalRefinement() throws {
+    let composed = MotionRefiner.composeWithCoArticulation(
+      [StarterClips.hello, StarterClips.drinkWater],
+      bridgeFrames: 7,
+      id: "coart-test",
+      signLanguage: "hksl",
+      writtenScript: "zh-Hant-HK")
+    XCTAssertEqual(
+      composed.frames.count,
+      StarterClips.hello.frames.count + StarterClips.drinkWater.frames.count + 7)
+    XCTAssertEqual(composed.id, "coart-test")
+    XCTAssertEqual(composed.signLanguage, "hksl")
+    XCTAssertTrue(composed.frames.allSatisfy { $0.features.count == 356 && $0.features.allSatisfy(\.isFinite) })
+
+    // Verify minimum-jerk easing endpoints & monotonic shoulder-to-elbow distances.
+    XCTAssertEqual(MotionRefiner.minimumJerk(0), 0, accuracy: 1e-6)
+    XCTAssertEqual(MotionRefiner.minimumJerk(1), 1, accuracy: 1e-6)
+    XCTAssertLessThan(MotionRefiner.minimumJerk(0.25), MotionRefiner.minimumJerk(0.75))
+
+    // Construct an extreme noisy pose where the wrist clips inside the chest and arm stretches too far.
+    var body = [PosePoint](repeating: .zero, count: 13)
+    body[6] = PosePoint(0.5, 0, 0)
+    body[7] = PosePoint(-0.5, 0, 0)
+    body[8] = PosePoint(1.9, 1.5, -1.2)
+    body[9] = PosePoint(-0.9, -0.4, 0)
+    body[10] = PosePoint(0.05, -0.25, -0.05)  // deep inside chest box
+    body[11] = PosePoint(-1.8, -0.2, 0.2)     // hyper-extended reach
+    body[12] = PosePoint(0, -1.06, -0.04)
+
+    let tinyLeftHand = [body[10]] + (1...20).map { i in
+      body[10] + PosePoint(0, 0.002 * Float(i), 0.001)
+    }
+    let noisy = RigPoseSwift(
+      body: body, left: tinyLeftHand, right: nil,
+      head: simd_quatf(angle: 0, axis: PosePoint(0, 1, 0)),
+      face: FaceExpressionSwift(brow: .zero, eye: .init(1, 1), mouthWidth: 1, mouthOpen: 0, mouthTilt: 0))
+
+    let refined = MotionRefiner.enforceBiomechanics(noisy)
+    XCTAssertEqual(refined.body.count, 13)
+    XCTAssertTrue(refined.body.allSatisfy { simd_length_squared($0).isFinite })
+    // Chest collision clearance pushes wrist forward out of chest cavity.
+    XCTAssertGreaterThanOrEqual(refined.body[10].z, 0.15)
+    // Right arm projection enforces anatomical reach limit (<= 1.70 * shoulderWidth).
+    XCTAssertLessThanOrEqual(simd_length(refined.body[11] - refined.body[7]), 1.71)
+    // Clamped bone lengths stay within biomechanical envelope.
+    XCTAssertGreaterThanOrEqual(simd_length(refined.body[8] - refined.body[6]), 0.41)
+    XCTAssertLessThanOrEqual(simd_length(refined.body[8] - refined.body[6]), 0.89)
+    XCTAssertLessThanOrEqual(simd_length(refined.body[10] - refined.body[8]), 0.83)
+    // Tiny neural hand span was normalized to readable human scale without NaNs.
+    let refinedHand = try XCTUnwrap(refined.left)
+    let span = refinedHand.dropFirst().map { simd_length($0 - refinedHand[0]) }.max() ?? 0
+    XCTAssertGreaterThan(span, 0.25)
+  }
 }

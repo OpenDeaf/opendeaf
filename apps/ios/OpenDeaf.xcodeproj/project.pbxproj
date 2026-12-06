@@ -8,9 +8,11 @@
 
 /* Begin PBXBuildFile section */
 		7C9AF17054C14FEF8E6AE6C0 /* AvatarStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EADDA9477BBDB28B0F3FF56 /* AvatarStageView.swift */; };
+		290949612EC72E93D4BB310F /* VRMAvatarStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EC993A5BD0370AF9D0AE02B /* VRMAvatarStageView.swift */; };
 		17003E04AB4356041E7EFD7F /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9B13999A0623D29A75408DE /* AppViewModel.swift */; };
 		9304CFA4DAD7D0A32065DBA9 /* BridgeClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB89C469EF10C663EF48B86D /* BridgeClient.swift */; };
 		A636CDEF9E9EF5E65A9D9BFB /* CanonicalPoseMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */; };
+		9EC50C5DEAAAF1EFB6EF6D91 /* MotionRefiner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E41B200C24389DE4414CE93E /* MotionRefiner.swift */; };
 		AE16D6162092B096D84596D3 /* PersonalPhraseStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */; };
 		7E8838DF0170AE172CF832F8 /* SafetyGuardrail.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */; };
 		868415BB7F8C7B343FDFB596 /* SpeechEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AF1150278A54BF685A59849 /* SpeechEngine.swift */; };
@@ -25,8 +27,11 @@
 		C2092C3060B51F80AEAC8966 /* SettingsSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D7C7D5098F7EA475C9C41CA /* SettingsSheetView.swift */; };
 		4E68A6DB50E04C8F4756A87D /* SignStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06C90DF2149764FE0A988097 /* SignStageView.swift */; };
 		BCD4E16EF91E6CB5CCC702A2 /* SafetyAndPoseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7CC87B361BFF9F3678ED1A4 /* SafetyAndPoseTests.swift */; };
+		438AE38E6E79CBC27DA06C80 /* OpenDeafHuman.vrm in Resources */ = {isa = PBXBuildFile; fileRef = 2FEDE2EA81D1CFCD46D65522 /* OpenDeafHuman.vrm */; };
 		644EC03CD39FE2A0CF06FC87 /* everyday-safe-vocab.json in Resources */ = {isa = PBXBuildFile; fileRef = B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */; };
 		B02C8111C06EAC165734C450 /* safety-lexicon.json in Resources */ = {isa = PBXBuildFile; fileRef = 5366E224998420275B065545 /* safety-lexicon.json */; };
+		307EF3568E2200409D0701DA /* VRMKit in Frameworks */ = {isa = PBXBuildFile; productRef = 422869058A5FA4465307757C /* VRMKit */; };
+		0FFBAA909C838A378363E3D9 /* VRMRealityKit in Frameworks */ = {isa = PBXBuildFile; productRef = 20BA19769DFF77CA773992D2 /* VRMRealityKit */; };
 		E2DDF29BACCB5AA45FA81F3A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3C9BA4D19A3E0A79CF49B24B /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -44,9 +49,11 @@
 		1E513B660586FD10DA4204D7 /* OpenDeaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenDeaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		840F37AC068B6CD112C4F697 /* OpenDeafTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenDeafTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7EADDA9477BBDB28B0F3FF56 /* AvatarStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Avatar3D/AvatarStageView.swift"; sourceTree = "<group>"; };
+		8EC993A5BD0370AF9D0AE02B /* VRMAvatarStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Avatar3D/VRMAvatarStageView.swift"; sourceTree = "<group>"; };
 		F9B13999A0623D29A75408DE /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/AppViewModel.swift"; sourceTree = "<group>"; };
 		FB89C469EF10C663EF48B86D /* BridgeClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/BridgeClient.swift"; sourceTree = "<group>"; };
 		5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/CanonicalPoseMath.swift"; sourceTree = "<group>"; };
+		E41B200C24389DE4414CE93E /* MotionRefiner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/MotionRefiner.swift"; sourceTree = "<group>"; };
 		E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/PersonalPhraseStore.swift"; sourceTree = "<group>"; };
 		A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/SafetyGuardrail.swift"; sourceTree = "<group>"; };
 		9AF1150278A54BF685A59849 /* SpeechEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/SpeechEngine.swift"; sourceTree = "<group>"; };
@@ -61,6 +68,7 @@
 		2D7C7D5098F7EA475C9C41CA /* SettingsSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Views/SettingsSheetView.swift"; sourceTree = "<group>"; };
 		06C90DF2149764FE0A988097 /* SignStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Views/SignStageView.swift"; sourceTree = "<group>"; };
 		F7CC87B361BFF9F3678ED1A4 /* SafetyAndPoseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeafTests/SafetyAndPoseTests.swift"; sourceTree = "<group>"; };
+		2FEDE2EA81D1CFCD46D65522 /* OpenDeafHuman.vrm */ = {isa = PBXFileReference; lastKnownFileType = file; path = "OpenDeaf/Resources/OpenDeafHuman.vrm"; sourceTree = "<group>"; };
 		B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "OpenDeaf/Resources/everyday-safe-vocab.json"; sourceTree = "<group>"; };
 		5366E224998420275B065545 /* safety-lexicon.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "OpenDeaf/Resources/safety-lexicon.json"; sourceTree = "<group>"; };
 		3C9BA4D19A3E0A79CF49B24B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "OpenDeaf/Assets.xcassets"; sourceTree = "<group>"; };
@@ -72,6 +80,8 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				307EF3568E2200409D0701DA /* VRMKit */,
+				0FFBAA909C838A378363E3D9 /* VRMRealityKit */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -113,6 +123,7 @@
 			isa = PBXGroup;
 			children = (
 				7EADDA9477BBDB28B0F3FF56 /* AvatarStageView.swift */,
+				8EC993A5BD0370AF9D0AE02B /* VRMAvatarStageView.swift */,
 			);
 			sourceTree = "<group>";
 		};
@@ -122,6 +133,7 @@
 				F9B13999A0623D29A75408DE /* AppViewModel.swift */,
 				FB89C469EF10C663EF48B86D /* BridgeClient.swift */,
 				5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */,
+				E41B200C24389DE4414CE93E /* MotionRefiner.swift */,
 				E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */,
 				A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */,
 				9AF1150278A54BF685A59849 /* SpeechEngine.swift */,
@@ -140,6 +152,7 @@
 		D9E79880AD421C152107A873 /* OpenDeaf/Resources */ = {
 			isa = PBXGroup;
 			children = (
+				2FEDE2EA81D1CFCD46D65522 /* OpenDeafHuman.vrm */,
 				B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */,
 				5366E224998420275B065545 /* safety-lexicon.json */,
 			);
@@ -195,6 +208,10 @@
 			dependencies = (
 			);
 			name = OpenDeaf;
+			packageProductDependencies = (
+				422869058A5FA4465307757C /* VRMKit */,
+				20BA19769DFF77CA773992D2 /* VRMRealityKit */,
+			);
 			productName = OpenDeaf;
 			productReference = 1E513B660586FD10DA4204D7 /* OpenDeaf.app */;
 			productType = "com.apple.product-type.application";
@@ -245,6 +262,9 @@
 				Base,
 			);
 			mainGroup = E3585FAD1AA41C8DE0C73551;
+			packageReferences = (
+				87D566BB9E9FCE7F929B1F00 /* XCRemoteSwiftPackageReference "VRMKit" */,
+			);
 			productRefGroup = FE09FC8ADF379301B19F0D84 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -260,6 +280,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				438AE38E6E79CBC27DA06C80 /* OpenDeafHuman.vrm */,
 				644EC03CD39FE2A0CF06FC87 /* everyday-safe-vocab.json */,
 				B02C8111C06EAC165734C450 /* safety-lexicon.json */,
 				E2DDF29BACCB5AA45FA81F3A /* Assets.xcassets */,
@@ -281,9 +302,11 @@
 			buildActionMask = 2147483647;
 			files = (
 				7C9AF17054C14FEF8E6AE6C0 /* AvatarStageView.swift */,
+				290949612EC72E93D4BB310F /* VRMAvatarStageView.swift */,
 				17003E04AB4356041E7EFD7F /* AppViewModel.swift */,
 				9304CFA4DAD7D0A32065DBA9 /* BridgeClient.swift */,
 				A636CDEF9E9EF5E65A9D9BFB /* CanonicalPoseMath.swift */,
+				9EC50C5DEAAAF1EFB6EF6D91 /* MotionRefiner.swift */,
 				AE16D6162092B096D84596D3 /* PersonalPhraseStore.swift */,
 				7E8838DF0170AE172CF832F8 /* SafetyGuardrail.swift */,
 				868415BB7F8C7B343FDFB596 /* SpeechEngine.swift */,
@@ -329,6 +352,7 @@
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_TESTABILITY = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -461,6 +485,28 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+/* Begin XCRemoteSwiftPackageReference section */
+		87D566BB9E9FCE7F929B1F00 /* XCRemoteSwiftPackageReference "VRMKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/tattn/VRMKit.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.11.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+/* Begin XCSwiftPackageProductDependency section */
+		422869058A5FA4465307757C /* VRMKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 87D566BB9E9FCE7F929B1F00 /* XCRemoteSwiftPackageReference "VRMKit" */;
+			productName = VRMKit;
+		};
+		20BA19769DFF77CA773992D2 /* VRMRealityKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 87D566BB9E9FCE7F929B1F00 /* XCRemoteSwiftPackageReference "VRMKit" */;
+			productName = VRMRealityKit;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = DE4116545217944B4C439E2A /* Project object */;
 }

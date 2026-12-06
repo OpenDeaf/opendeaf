@@ -252,13 +252,24 @@ private struct HeroStageCard: View {
 
     private var playerLayer: some View {
         ZStack(alignment: .bottom) {
-            AvatarStageView(
-                clip: vm.activeClip,
-                isPlaying: $vm.isPlaying,
-                speed: vm.playbackSpeed,
-                progress: $vm.playbackProgress,
-                isLightSurface: theme.isLight
-            )
+            if vm.avatarStyle == .realisticVRM {
+                VRMAvatarStageView(
+                    clip: vm.activeClip,
+                    isPlaying: $vm.isPlaying,
+                    speed: vm.playbackSpeed,
+                    progress: $vm.playbackProgress,
+                    isLightSurface: theme.isLight,
+                    customVrmURL: vm.customVrmURL
+                )
+            } else {
+                AvatarStageView(
+                    clip: vm.activeClip,
+                    isPlaying: $vm.isPlaying,
+                    speed: vm.playbackSpeed,
+                    progress: $vm.playbackProgress,
+                    isLightSurface: theme.isLight
+                )
+            }
 
             let caption = vm.editedCaption ?? vm.displayCaption
             if !caption.isEmpty {

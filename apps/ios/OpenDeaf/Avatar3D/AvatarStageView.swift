@@ -175,8 +175,9 @@ public struct AvatarStageView: UIViewRepresentable {
       guard
         let frame = CanonicalPoseMath.interpolatePose(
           clip: clip, timeMs: progress * clip.durationSeconds * 1000),
-        let p = CanonicalPoseMath.rigPose(frame: frame, clip: clip)
+        let rawPose = CanonicalPoseMath.rigPose(frame: frame, clip: clip)
       else { return }
+      let p = MotionRefiner.enforceBiomechanics(rawPose)
       let b = p.body
       let shoulder = (b[6] + b[7]) * 0.5
       let shoulderVec = b[6] - b[7]

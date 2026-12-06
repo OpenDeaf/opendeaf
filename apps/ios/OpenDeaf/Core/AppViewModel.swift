@@ -35,6 +35,14 @@ import SwiftUI
   {
     didSet { UserDefaults.standard.set(highContrastLightMode, forKey: "OpenDeaf.light") }
   }
+  @Published public var avatarStyle: AvatarRenderStyle =
+    AvatarRenderStyle(rawValue: UserDefaults.standard.string(forKey: "OpenDeaf.avatarStyle") ?? "")
+    ?? .realisticVRM
+  {
+    didSet { UserDefaults.standard.set(avatarStyle.rawValue, forKey: "OpenDeaf.avatarStyle") }
+  }
+  @Published public private(set) var customVrmURL: URL?
+  @Published public private(set) var customVrmName: String?
   @Published public var selectedTab: AppTab = .signStage
   public var previewSession: AVCaptureSession? { recorder.captureSession }
   public static let quickFamilyPhrases:
@@ -66,6 +74,7 @@ import SwiftUI
     speech.$isListening.assign(to: &$isRecordingMic)
     speech.$audioLevel.assign(to: &$micAudioLevel)
     statusBanner = store.errorMessage
+    loadSavedCustomVrm()
     schedulePlan()
     refreshHealth()
   }
@@ -172,10 +181,13 @@ import SwiftUI
       return (range.lowerBound, clip)
     }.sorted { $0.0 < $1.0 }
     guard !matches.isEmpty else { return nil }
-    return .init(
-      id: "illustration-\(generation.gen)", signLanguage: signLanguage.rawValue,
+    return MotionRefiner.composeWithCoArticulation(
+      matches.map(\.1),
+      bridgeFrames: 7,
+      id: "illustration-\(generation.gen)",
+      signLanguage: signLanguage.rawValue,
       writtenScript: writtenScript.rawValue,
-      frames: matches.flatMap { $0.1.frames }, source: "illustrative-starter")
+      source: "illustrative-starter")
   }
 
   private func schedulePlan() {
@@ -239,7 +251,7 @@ import SwiftUI
         writtenScript: writtenScript, nmmTags: nmmTags)
       guard generation == ticket, !Task.isCancelled else { return }
       if r.isHighStakes || r.status == "blocked_high_stakes" { blockedSources.insert(sourceKey) }
-      if let clip = r.clip { neural = .init(generation: ticket, clip: clip) }
+      if let clip = r.clip { neural = .init(generation: ticket, clip: MotionRefiner.smoothClip(clip)) }
       render()
     } catch {
       guard generation == ticket, !Task.isCancelled else { return }
@@ -434,5 +446,47 @@ import SwiftUI
     selectedTab = .signStage
     applyQuickPhrase(
       phrase.label(for: writtenScript), language: phrase.signLanguage, script: writtenScript)
+  }
+
+  private var customVrmDestination: URL {
+    let base =
+      FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? FileManager.default.temporaryDirectory
+    return base.appendingPathComponent("OpenDeaf", isDirectory: true)
+      .appendingPathComponent("custom-avatar.vrm")
+  }
+
+  private func loadSavedCustomVrm() {
+    let url = customVrmDestination
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    customVrmURL = url
+    customVrmName = UserDefaults.standard.string(forKey: "OpenDeaf.customVrmName") ?? "Custom Avatar.vrm"
+  }
+
+  public func importCustomVrm(from url: URL) {
+    let accessed = url.startAccessingSecurityScopedResource()
+    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+    do {
+      let dst = customVrmDestination
+      try FileManager.default.createDirectory(
+        at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+      if FileManager.default.fileExists(atPath: dst.path) {
+        try FileManager.default.removeItem(at: dst)
+      }
+      try FileManager.default.copyItem(at: url, to: dst)
+      customVrmURL = dst
+      customVrmName = url.lastPathComponent
+      UserDefaults.standard.set(url.lastPathComponent, forKey: "OpenDeaf.customVrmName")
+      avatarStyle = .realisticVRM
+    } catch {
+      statusBanner = "Could not import VRM file: \(error.localizedDescription)"
+    }
+  }
+
+  public func resetDefaultVrm() {
+    try? FileManager.default.removeItem(at: customVrmDestination)
+    customVrmURL = nil
+    customVrmName = nil
+    UserDefaults.standard.removeObject(forKey: "OpenDeaf.customVrmName")
   }
 }

@@ -1,0 +1,15 @@
+{
+  "originHash" : "3ca2c6fb8039c1b46ce060b1aca981d2322b44a3874ca06c9f6d0952b4ecee13",
+  "pins" : [
+    {
+      "identity" : "vrmkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/tattn/VRMKit.git",
+      "state" : {
+        "revision" : "67f2398bacfb1b7111c5ed2a8f82837baaa00282",
+        "version" : "0.11.0"
+      }
+    }
+  ],
+  "version" : 3
+}
