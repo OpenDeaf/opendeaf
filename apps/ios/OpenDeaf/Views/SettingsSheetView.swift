@@ -17,6 +17,7 @@ struct SettingsSheetView: View {
                 }
 
                 DiagnosticsHeroCard()
+                FingerLabSettingsCard()
                 ServerCard()
                 PreferencesCard()
                 GuardrailsCard()
@@ -174,6 +175,67 @@ private struct MetricTile: View {
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(theme.isLight ? theme.canvas : theme.canvasDeep.opacity(0.7)))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(theme.stroke, lineWidth: 1))
         .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - 3D Finger Lab Card
+
+private struct FingerLabSettingsCard: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                SectionLabel("3D Finger Lab · Motion v3", systemImage: "cube.transparent")
+                Spacer()
+                Text("55-Bone Direct")
+                    .font(OpenDeafType.monoSmall)
+                    .foregroundStyle(theme.neuralInk)
+            }
+            Text("Inspect the four bundled 30 Hz `.od3m` handshape & forearm-twist proofs directly on the VRM rig (front 0° and oblique 45°).")
+                .font(.system(size: 13))
+                .foregroundStyle(theme.textSecondary)
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 8)], spacing: 8) {
+                ForEach(DiagnosticFixture3D.allCases) { fixture in
+                    let isActive = vm.activeDiagnosticFixture == fixture
+                    Button {
+                        OpenDeafHaptics.impact(.light)
+                        vm.selectDiagnosticFixture(fixture)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: fixture.systemImage)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(isActive ? theme.neuralInk : theme.textSecondary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(fixture.shortTitle)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(theme.textPrimary)
+                                Text(fixture.subtitle)
+                                    .font(OpenDeafType.monoSmall)
+                                    .foregroundStyle(theme.textTertiary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(isActive ? theme.neural.opacity(0.14) : theme.cardRaised)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(isActive ? theme.neural.opacity(0.65) : theme.stroke, lineWidth: isActive ? 1.5 : 1)
+                        )
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: nil))
+                }
+            }
+        }
+        .glassCard(cornerRadius: 24, padding: 16)
     }
 }
 

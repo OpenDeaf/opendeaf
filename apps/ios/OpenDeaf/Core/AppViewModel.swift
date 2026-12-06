@@ -2,7 +2,99 @@ import AVFoundation
 import Combine
 import SwiftUI
 
+/// Bundled 30 Hz `opendeaf.motion.v3` 55-bone diagnostic proof fixtures for the 3D Finger Lab.
+public enum DiagnosticFixture3D: String, CaseIterable, Identifiable, Sendable {
+  case openHands
+  case indexPip100
+  case thumbIndexPinch
+  case palmTurnover
+
+  public var id: String { rawValue }
+
+  public var resourceName: String {
+    switch self {
+    case .openHands: return "diag_open_hands"
+    case .indexPip100: return "diag_index_pip_100deg"
+    case .thumbIndexPinch: return "diag_thumb_index_pinch"
+    case .palmTurnover: return "diag_palm_turnover_fixed_elbow"
+    }
+  }
+
+  public var shortTitle: String {
+    switch self {
+    case .openHands: return "Open"
+    case .indexPip100: return "100° Index"
+    case .thumbIndexPinch: return "Pinch"
+    case .palmTurnover: return "Turnover"
+    }
+  }
+
+  public var title: String {
+    switch self {
+    case .openHands: return "Open Hands"
+    case .indexPip100: return "100° Index PIP"
+    case .thumbIndexPinch: return "Thumb–Index Pinch"
+    case .palmTurnover: return "Palm Turnover"
+    }
+  }
+
+  public var subtitle: String {
+    switch self {
+    case .openHands: return "Rest spread & axes"
+    case .indexPip100: return "Isolated 100° hinge"
+    case .thumbIndexPinch: return "CMC opp + O-pinch"
+    case .palmTurnover: return "50/50 forearm twist"
+    }
+  }
+
+  public var systemImage: String {
+    switch self {
+    case .openHands: return "hand.raised.fingers.spread"
+    case .indexPip100: return "hand.point.up"
+    case .thumbIndexPinch: return "circle.circle"
+    case .palmTurnover: return "arrow.triangle.2.circlepath"
+    }
+  }
+
+  public func loadChunk(bundle: Bundle = .main) throws -> MotionWireV3.Chunk {
+    let bundles = [bundle] + Bundle.allBundles.filter { $0 != bundle }
+    for b in bundles {
+      for dir in [nil, "Resources"] as [String?] {
+        if let url = b.url(forResource: resourceName, withExtension: "od3m", subdirectory: dir) {
+          let data = try Data(contentsOf: url)
+          return try MotionWireV3.decodeChunk(data)
+        }
+      }
+    }
+    throw CocoaError(.fileNoSuchFile)
+  }
+}
+
+public enum LiveQueueState: Equatable, Sendable {
+  case idle
+  case running
+  case pausedAtCapacity
+  case failed(sequence: Int, message: String)
+  case cancelled
+}
+
+public struct PendingClause: Equatable, Sendable {
+  public let sessionID: UInt64
+  public let sequence: Int
+  public let text: String
+}
+
+public struct ReadyClauseClip: Equatable, Sendable {
+  public let sessionID: UInt64
+  public let sequence: Int
+  public let text: String
+  public let clip: CanonicalClip
+}
+
 @MainActor public final class AppViewModel: ObservableObject {
+  public static let maxReadyQueueCapacity = 8
+  public static let maxBiLMTicks = 120
+
   @Published public private(set) var inputText = "屋企食飯"
   @Published public private(set) var editedCaption: String?
   @Published public private(set) var signLanguage: SignLanguage = .hksl
@@ -14,9 +106,12 @@ import SwiftUI
   @Published public private(set) var nmmTags = [String]()
   @Published public private(set) var fingerspellingSpans = [String]()
   @Published public private(set) var activeClip: CanonicalClip?
+  @Published public private(set) var activeDiagnosticFixture: DiagnosticFixture3D?
+  @Published public private(set) var activeMotionV3Chunk: MotionWireV3.Chunk?
+  @Published public var stageCameraYawDegrees: Float = 0
   @Published public var isPlaying = false {
     didSet {
-      if oldValue && !isPlaying && playbackProgress >= 0.99 {
+      if oldValue && !isPlaying && playbackProgress >= 0.999 && activeMotionV3Chunk == nil {
         advanceLiveQueueIfNeeded()
       }
     }
@@ -36,6 +131,8 @@ import SwiftUI
   @Published public private(set) var isRecordingSign = false
   @Published public private(set) var isRequestingSlt = false
   @Published public private(set) var liveOverlay = LivePoseOverlay()
+  @Published public private(set) var liveQueueState: LiveQueueState = .idle
+  @Published public private(set) var activeClauseSequence: Int?
   @Published public var statusBanner: String?
   @Published public var highContrastLightMode = UserDefaults.standard.bool(forKey: "OpenDeaf.light")
   {
@@ -46,9 +143,7 @@ import SwiftUI
   {
     didSet {
       UserDefaults.standard.set(unrestrictedLiveMode, forKey: "OpenDeaf.unrestrictedLive")
-      liveFlushTask?.cancel()
-      liveStreamTask?.cancel()
-      queuedClips.removeAll()
+      invalidateLiveSession(markCancelled: true)
       schedulePlan()
     }
   }
@@ -68,21 +163,37 @@ import SwiftUI
       ("落樓接你", "落樓接你", .hksl, .zhHantHK),
       ("你食咗飯未", "你食咗飯未", .hksl, .zhHantHK), ("Dinner at home", "we eat dinner at home", .asl, .en),
     ]
-  private let bridge = BridgeClient(), recorder = VisionPoseRecorder(), speech = SpeechEngine()
+
+  /// Observable queue diagnostics for unit testing and UI inspection.
+  public var readyQueueCount: Int { readyClips.count }
+  public var pendingClauseCount: Int { pendingClauses.count }
+  public var currentLiveSessionID: UInt64 { liveSessionID }
+  public var committedLiveText: String { committedTranscript }
+  public var revisableLiveText: String { revisableTranscript }
+
+  private let bridge: BridgeClient
+  private let recorder = VisionPoseRecorder(), speech = SpeechEngine()
   private let store: PersonalPhraseStore
   private var subscriptions = Set<AnyCancellable>()
   private var planTask: Task<Void, Never>?, healthTask: Task<Void, Never>?,
     micTask: Task<Void, Never>?, sltTask: Task<Void, Never>?,
-    liveFlushTask: Task<Void, Never>?, liveStreamTask: Task<Void, Never>?
-  private var queuedClips = [CanonicalClip]()
-  private var liveDispatchedPrefixCount = 0
+    liveFlushTask: Task<Void, Never>?, liveWorkerTask: Task<Void, Never>?
+  private var pendingClauses = [PendingClause]()
+  private var readyClips = [ReadyClauseClip]()
+  private var liveSessionID: UInt64 = 0
+  private var nextClauseSequence = 0
+  private var committedTranscript = ""
+  private var revisableTranscript = ""
+  private var flushedCurrentUtterance = false
   private var generation = PlanGeneration(key: "", gen: 0)
   private var settled: SettledPlanState?, neural: NeuralClipState?, plan: SignPlanResult?
   private var blockedSources = Set<String>()
   private var reviewVersion = 0
   private var confirmedForChat: PendingSltReview?
   private var chatTask: Task<Void, Never>?
-  public init() {
+
+  public init(bridge: BridgeClient = BridgeClient(), autoScheduleInitialPlan: Bool = true) {
+    self.bridge = bridge
     store = PersonalPhraseStore()
     phrases = store.phrases
     serverURL =
@@ -95,22 +206,75 @@ import SwiftUI
     speech.$audioLevel.assign(to: &$micAudioLevel)
     statusBanner = store.errorMessage
     loadSavedCustomVrm()
-    schedulePlan()
-    refreshHealth()
+    if autoScheduleInitialPlan {
+      schedulePlan()
+      refreshHealth()
+    }
   }
+
+  // MARK: - 3D Finger Lab Diagnostic Proofs
+
+  public func selectDiagnosticFixture(_ fixture: DiagnosticFixture3D?) {
+    guard let fixture else {
+      activeDiagnosticFixture = nil
+      activeMotionV3Chunk = nil
+      stageCameraYawDegrees = 0
+      playbackProgress = 0
+      isPlaying = false
+      schedulePlan()
+      return
+    }
+    invalidateLiveSession(markCancelled: true)
+    planTask?.cancel()
+    do {
+      let chunk = try fixture.loadChunk()
+      avatarStyle = .realisticVRM
+      activeDiagnosticFixture = fixture
+      activeMotionV3Chunk = chunk
+      selectedTier = .neuralBiLM
+      displayCaption = "3D Proof · \(fixture.title)"
+      safetyReason = ""
+      playbackProgress = 0
+      isPlaying = true
+      selectedTab = .signStage
+    } catch {
+      statusBanner = "Could not load \(fixture.resourceName).od3m: \(error.localizedDescription)"
+    }
+  }
+
+  public func toggleStageCameraAngle() {
+    stageCameraYawDegrees = abs(stageCameraYawDegrees) < 1 ? 45 : 0
+  }
+
+  private func clearDiagnosticFixtureIfActive() {
+    if activeDiagnosticFixture != nil || activeMotionV3Chunk != nil {
+      activeDiagnosticFixture = nil
+      activeMotionV3Chunk = nil
+      stageCameraYawDegrees = 0
+    }
+  }
+
+  // MARK: - Text & Language Controls
+
   public func updateText(_ text: String) {
-    guard text != inputText else { return }
+    guard text != inputText || activeDiagnosticFixture != nil else { return }
+    clearDiagnosticFixtureIfActive()
+    invalidateLiveSession(markCancelled: true)
     inputText = text
     editedCaption = nil
     schedulePlan()
   }
   public func updateEditedCaption(_ text: String) {
-    guard text != editedCaption else { return }
+    guard text != editedCaption || activeDiagnosticFixture != nil else { return }
+    clearDiagnosticFixtureIfActive()
+    invalidateLiveSession(markCancelled: true)
     editedCaption = text
     schedulePlan()
   }
   public func applyLlmSuggestion() { if let s = llmSuggestion { updateEditedCaption(s) } }
   public func applyQuickPhrase(_ text: String, language: SignLanguage, script: WrittenScript) {
+    clearDiagnosticFixtureIfActive()
+    invalidateLiveSession(markCancelled: true)
     signLanguage = language
     writtenScript = script
     inputText = text
@@ -118,6 +282,8 @@ import SwiftUI
     schedulePlan()
   }
   public func selectSignLanguage(_ value: SignLanguage) {
+    clearDiagnosticFixtureIfActive()
+    invalidateLiveSession(markCancelled: true)
     signLanguage = value
     schedulePlan()
   }
@@ -126,18 +292,27 @@ import SwiftUI
     schedulePlan()
   }
   public func selectWrittenScript(_ value: WrittenScript) {
+    clearDiagnosticFixtureIfActive()
+    invalidateLiveSession(markCancelled: true)
     writtenScript = value
     schedulePlan()
   }
   public func replayCurrentClip() {
-    guard activeClip != nil else { return }
+    guard activeClip != nil || activeMotionV3Chunk != nil else { return }
     playbackProgress = 0
     isPlaying = true
   }
   public func togglePlayback() {
-    guard activeClip != nil else { return }
+    guard activeClip != nil || activeMotionV3Chunk != nil else { return }
     if playbackProgress >= 1 { replayCurrentClip() } else { isPlaying.toggle() }
   }
+
+  /// Explicitly completes the current clip (mirrors natural playback completion at `progress == 1.0`).
+  public func completeCurrentClipPlayback() {
+    playbackProgress = 1.0
+    isPlaying = false
+  }
+
   private var sourceKey: String { SafetyGuardrail.normalize(inputText).lowercased() }
   private var exactPhrase: PersonalPhrase? {
     let found = phrases.filter {
@@ -160,6 +335,11 @@ import SwiftUI
       maxTextTokens: min(47, health.maxTextTokens))
   }
   private func render() {
+    if activeMotionV3Chunk != nil {
+      selectedTier = .neuralBiLM
+      safetyReason = ""
+      return
+    }
     if unrestrictedLiveMode {
       let clips = exactPhrase?.clips ?? []
       let personal = clips.last { $0.source == "vision-camera" || $0.source == "personal" }
@@ -249,18 +429,170 @@ import SwiftUI
     return composedClipUnrestricted()
   }
 
-  private func adaptiveSignSteps(for text: String) -> Int {
+  // MARK: - Patch #12: Long-Sentence Budget, Token-Safe Clause Splitting & Transition Bridging
+
+  /// Retains crisp short-phrase budgets while lifting the long-clause ceiling up to 120 ticks (20 s @ 6 Hz)
+  /// so complete long sentences rely on the model's learned stop head instead of cutting off at 4.67 s.
+  public static func adaptiveSignSteps(for text: String) -> Int {
     let nonSpaceCount = text.unicodeScalars.filter {
       !CharacterSet.whitespacesAndNewlines.contains($0)
     }.count
     if nonSpaceCount <= 5 { return 12 }
     if nonSpaceCount <= 12 { return 16 }
     if nonSpaceCount <= 24 { return 22 }
-    return 28
+    if nonSpaceCount <= 40 { return 36 }
+    if nonSpaceCount <= 64 { return 56 }
+    if nonSpaceCount <= 96 { return 84 }
+    return maxBiLMTicks
   }
+
+  /// Conservative token estimate (including EOS and language-prompt overhead) keeping unrestricted BiLM
+  /// requests safely below the 256-token truncation window so final negations and qualifiers survive.
+  public static func estimatedBiLMTokens(for text: String) -> Int {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return 0 }
+    var hanCount = 0
+    var latinRun = 0
+    var latinTokens = 0
+    var otherTokens = 0
+    for scalar in trimmed.unicodeScalars {
+      if (0x3400...0x9FFF).contains(scalar.value) || (0xF900...0xFAFF).contains(scalar.value) {
+        if latinRun > 0 { latinTokens += (latinRun + 3) / 4; latinRun = 0 }
+        hanCount += 1
+      } else if CharacterSet.alphanumerics.contains(scalar) {
+        latinRun += 1
+      } else {
+        if latinRun > 0 { latinTokens += (latinRun + 3) / 4; latinRun = 0 }
+        if !CharacterSet.whitespacesAndNewlines.contains(scalar) { otherTokens += 1 }
+      }
+    }
+    if latinRun > 0 { latinTokens += (latinRun + 3) / 4 }
+    // +4 accounts for language prompt prefix + EOS token.
+    return (3 * hanCount + 1) / 2 + latinTokens + otherTokens + 4
+  }
+
+  /// Splits oversized text along clause boundaries (`。！？!?；;\n`, then `，,、`, then spaces)
+  /// so every clause stays below `maxEstimatedTokens` and the final qualifier/negation is never dropped.
+  public static func splitOversizedText(_ text: String, maxEstimatedTokens: Int = 180) -> [String] {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    let limit = max(12, maxEstimatedTokens)
+    if estimatedBiLMTokens(for: trimmed) <= limit {
+      return [trimmed]
+    }
+
+    func splitByDelimiters(_ s: String, delimiters: Set<Character>) -> [String] {
+      var parts = [String]()
+      var current = ""
+      for ch in s {
+        current.append(ch)
+        if delimiters.contains(ch) {
+          let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !piece.isEmpty { parts.append(piece) }
+          current = ""
+        }
+      }
+      let rem = current.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !rem.isEmpty { parts.append(rem) }
+      return parts
+    }
+
+    func splitLongPiece(_ piece: String) -> [String] {
+      if estimatedBiLMTokens(for: piece) <= limit { return [piece] }
+      let sub = splitByDelimiters(piece, delimiters: ["，", ",", "、"])
+      if sub.count > 1 {
+        return packUnits(sub, joiner: "")
+      }
+      let words = piece.split(whereSeparator: \.isWhitespace).map(String.init)
+      if words.count > 1 {
+        return packUnits(words, joiner: " ")
+      }
+      // Single unbroken CJK/character run: chunk greedily under limit.
+      var chunks = [String]()
+      var buf = ""
+      for ch in piece {
+        let candidate = buf + String(ch)
+        if !buf.isEmpty && estimatedBiLMTokens(for: candidate) > limit {
+          chunks.append(buf)
+          buf = String(ch)
+        } else {
+          buf = candidate
+        }
+      }
+      if !buf.isEmpty { chunks.append(buf) }
+      return chunks
+    }
+
+    func packUnits(_ units: [String], joiner: String) -> [String] {
+      var out = [String]()
+      var current = ""
+      for unit in units {
+        if estimatedBiLMTokens(for: unit) > limit {
+          if !current.isEmpty { out.append(current); current = "" }
+          out.append(contentsOf: splitLongPiece(unit))
+          continue
+        }
+        let candidate = current.isEmpty ? unit : current + joiner + unit
+        if estimatedBiLMTokens(for: candidate) <= limit {
+          current = candidate
+        } else {
+          if !current.isEmpty { out.append(current) }
+          current = unit
+        }
+      }
+      if !current.isEmpty { out.append(current) }
+      return out
+    }
+
+    let majorClauses = splitByDelimiters(trimmed, delimiters: ["。", "！", "？", "!", "?", "；", ";", "\n"])
+    return packUnits(majorClauses, joiner: " ")
+  }
+
+  /// Builds a co-articulated transition into `incoming`.
+  /// - On natural completion (`naturalCompletion == true`): anchors from `current.frames.last`.
+  /// - On intentional mid-clip replacement (`naturalCompletion == false`): samples
+  ///   `CanonicalPoseMath.interpolatePose` at `progress * durationSeconds * 1000` so the avatar
+  ///   glides smoothly from its visible pose without tail-teleporting.
+  /// Always preserves `incoming.fps`, `incoming.leftPalmScale`, and `incoming.rightPalmScale`.
+  public static func bridgeClip(
+    from current: CanonicalClip?,
+    atProgress progress: Double,
+    naturalCompletion: Bool,
+    to incoming: CanonicalClip,
+    bridgeFrames: Int = 6
+  ) -> CanonicalClip {
+    guard let cur = current, !cur.frames.isEmpty else { return incoming }
+    let anchor: PoseFrame
+    if naturalCompletion {
+      anchor = cur.frames.last!
+    } else {
+      let clamped = min(1, max(0, progress))
+      let timeMs = clamped * cur.durationSeconds * 1000
+      anchor = CanonicalPoseMath.interpolatePose(clip: cur, timeMs: timeMs) ?? cur.frames.last!
+    }
+    let lead = CanonicalClip(
+      id: "bridge-lead-\(cur.id)",
+      fps: incoming.fps,
+      signLanguage: incoming.signLanguage,
+      writtenScript: incoming.writtenScript,
+      leftPalmScale: incoming.leftPalmScale,
+      rightPalmScale: incoming.rightPalmScale,
+      frames: [anchor],
+      source: incoming.source)
+    return MotionRefiner.composeWithCoArticulation(
+      [lead, incoming],
+      bridgeFrames: bridgeFrames,
+      id: incoming.id,
+      signLanguage: incoming.signLanguage,
+      writtenScript: incoming.writtenScript,
+      source: incoming.source)
+  }
+
+  // MARK: - Planning & Typed Execution
 
   private func schedulePlan() {
     planTask?.cancel()
+    if activeMotionV3Chunk != nil { return }
     if unrestrictedLiveMode {
       let key = [
         inputText, editedCaption ?? "", signLanguage.rawValue, writtenScript.rawValue,
@@ -276,9 +608,7 @@ import SwiftUI
       fingerspellingSpans = []
       isPlanPending = false
       if targetText.isEmpty {
-        liveFlushTask?.cancel()
-        liveStreamTask?.cancel()
-        queuedClips.removeAll()
+        invalidateLiveSession(markCancelled: false)
         isGeneratingNeural = false
         activeClip = nil
         selectedTier = .neuralBiLM
@@ -335,13 +665,26 @@ import SwiftUI
       await self.resolve(ticket)
     }
   }
+
   private func resolveUnrestricted(_ ticket: PlanGeneration, text: String) async {
+    let clauses = Self.splitOversizedText(text)
+    guard !clauses.isEmpty else { return }
+    if clauses.count > 1 {
+      // Multi-clause oversized typed input flows through the lossless FIFO queue (preserves final clause/negation!).
+      invalidateLiveSession(markCancelled: false)
+      let session = liveSessionID
+      for clause in clauses {
+        enqueueCommittedClause(clause, sessionID: session, replaceActiveOnFirst: true)
+      }
+      return
+    }
+
     isGeneratingNeural = true
     defer { if generation == ticket { isGeneratingNeural = false } }
     do {
-      let steps = adaptiveSignSteps(for: text)
+      let steps = Self.adaptiveSignSteps(for: clauses[0])
       let r = try await bridge.generateNeuralSlg(
-        serverURL: serverURL, text: text, signLanguage: signLanguage,
+        serverURL: serverURL, text: clauses[0], signLanguage: signLanguage,
         writtenScript: writtenScript, nmmTags: [], unrestricted: true, maxSignSteps: steps)
       guard generation == ticket, !Task.isCancelled else { return }
       if let clip = r.clip {
@@ -349,7 +692,11 @@ import SwiftUI
         neural = .init(generation: ticket, clip: smoothed)
         settled = .init(generation: ticket, offline: false)
         selectedTier = .neuralBiLM
-        activeClip = bridgedFromCurrentTail(smoothed)
+        activeClip = Self.bridgeClip(
+          from: activeClip,
+          atProgress: playbackProgress,
+          naturalCompletion: false,
+          to: smoothed)
         playbackProgress = 0
         isPlaying = true
       }
@@ -359,6 +706,7 @@ import SwiftUI
       render()
     }
   }
+
   private func resolve(_ ticket: PlanGeneration) async {
     let req = SignPlanRequest(
       text: inputText, signLanguage: signLanguage, spokenLanguage: spokenLanguage,
@@ -404,6 +752,7 @@ import SwiftUI
       render()
     }
   }
+
   public func refreshHealth() {
     healthTask?.cancel()
     let url = serverURL
@@ -440,6 +789,7 @@ import SwiftUI
       }
     }
   }
+
   public func updateServerURL(_ value: String) {
     let url = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let parsed = URL(string: url), ["http", "https"].contains(parsed.scheme?.lowercased()),
@@ -448,135 +798,300 @@ import SwiftUI
       statusBanner = "Enter an HTTP or HTTPS server address."
       return
     }
+    invalidateLiveSession(markCancelled: true)
     serverURL = url
     UserDefaults.standard.set(url, forKey: "OpenDeaf.bridge")
     health = .init()
     schedulePlan()
     refreshHealth()
   }
+
+  // MARK: - Patch #12: Lossless Live ASR Streaming & Single FIFO Clause Consumer
+
+  private var replaceActiveOnNextLiveClip = false
+
+  private func invalidateLiveSession(markCancelled: Bool) {
+    liveSessionID &+= 1
+    nextClauseSequence = 0
+    liveFlushTask?.cancel()
+    liveFlushTask = nil
+    liveWorkerTask?.cancel()
+    liveWorkerTask = nil
+    pendingClauses.removeAll()
+    readyClips.removeAll()
+    committedTranscript = ""
+    revisableTranscript = ""
+    flushedCurrentUtterance = false
+    replaceActiveOnNextLiveClip = false
+    activeClauseSequence = nil
+    isGeneratingNeural = false
+    liveQueueState = markCancelled ? .cancelled : .idle
+  }
+
   public func toggleMic() {
     if isRecordingMic || micTask != nil {
       micTask?.cancel()
       micTask = nil
       speech.stopListening()
-      if unrestrictedLiveMode { flushRemainingLiveChunk() }
+      if unrestrictedLiveMode { flushRemainingLiveTailOnce() }
       return
     }
-    liveFlushTask?.cancel()
-    liveStreamTask?.cancel()
-    liveDispatchedPrefixCount = 0
-    queuedClips.removeAll()
-    micTask = Task {
-      guard !Task.isCancelled else { return }
-      await speech.startListening(spoken: spokenLanguage) { [weak self] text in
-        guard let self else { return }
+    clearDiagnosticFixtureIfActive()
+    planTask?.cancel()
+    invalidateLiveSession(markCancelled: false)
+    let session = liveSessionID
+    micTask = Task { [weak self] in
+      guard let self, !Task.isCancelled else { return }
+      await self.speech.startListening(spoken: self.spokenLanguage) { [weak self] text, isFinal in
+        guard let self, self.liveSessionID == session else { return }
         if self.unrestrictedLiveMode {
-          self.handleLiveTranscript(text)
+          self.receiveLiveTranscript(text, isFinal: isFinal)
         } else {
           self.updateText(text)
         }
       }
+      // NOTE: `startListening` returns after audio engine startup — NOT utterance completion.
+      // Never flush remaining transcript here; wait for `isFinal == true` or explicit stop.
       if !Task.isCancelled {
-        micTask = nil
-        if unrestrictedLiveMode { flushRemainingLiveChunk() }
+        self.micTask = nil
       }
     }
   }
 
-  private func handleLiveTranscript(_ fullText: String) {
+  /// Processes a live ASR update with explicit finality, tracking committed vs revisable text
+  /// separately so same-length partial revisions are never lost and finality flushes exactly once.
+  public func receiveLiveTranscript(_ fullText: String, isFinal: Bool) {
+    let trimmedFull = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
     inputText = fullText
     editedCaption = nil
     displayCaption = fullText
     selectedTier = .neuralBiLM
     safetyReason = ""
-    if fullText.count < liveDispatchedPrefixCount {
-      liveDispatchedPrefixCount = 0
-    }
-    let startIdx = fullText.index(
-      fullText.startIndex, offsetBy: min(liveDispatchedPrefixCount, fullText.count))
-    let trimmed = String(fullText[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
 
-    let punctuation: Set<Character> = ["，", "。", "？", "！", ",", ".", "?", "!"]
-    let endsClause = trimmed.last.map { punctuation.contains($0) } == true
-    if endsClause || (trimmed.count >= 4 && !isGeneratingNeural) {
-      liveFlushTask?.cancel()
-      liveDispatchedPrefixCount = fullText.count
-      enqueueLiveChunk(trimmed)
+    let uncommitted: String
+    if committedTranscript.isEmpty {
+      uncommitted = trimmedFull
+    } else if trimmedFull.hasPrefix(committedTranscript) {
+      uncommitted = String(trimmedFull.dropFirst(committedTranscript.count))
     } else {
+      // Partial ASR revision changed earlier characters (possibly keeping the same string length).
+      // Find longest common prefix and treat the revised suffix as fresh revisable text.
+      let commonLen = zip(committedTranscript, trimmedFull).prefix(while: { $0 == $1 }).count
+      let commonIdx = trimmedFull.index(trimmedFull.startIndex, offsetBy: commonLen)
+      uncommitted = String(trimmedFull[commonIdx...])
+      committedTranscript = String(trimmedFull[..<commonIdx])
+    }
+    revisableTranscript = uncommitted.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    // Commit complete punctuation-delimited clauses immediately.
+    let clausePunctuation: Set<Character> = ["，", "。", "？", "！", "；", ",", ".", "?", "!", ";"]
+    if let lastPunctIdx = revisableTranscript.lastIndex(where: { clausePunctuation.contains($0) }) {
+      liveFlushTask?.cancel()
+      let endCommit = revisableTranscript.index(after: lastPunctIdx)
+      let readyText = String(revisableTranscript[..<endCommit]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let remainder = String(revisableTranscript[endCommit...]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !readyText.isEmpty {
+        commitTextToLiveQueue(readyText)
+      }
+      if let range = trimmedFull.range(of: readyText, options: .backwards) {
+        committedTranscript = String(trimmedFull[..<range.upperBound])
+      } else {
+        committedTranscript += readyText
+      }
+      revisableTranscript = remainder
+    }
+
+    if isFinal {
+      flushRemainingLiveTailOnce()
+    } else if !revisableTranscript.isEmpty {
+      let session = liveSessionID
       liveFlushTask?.cancel()
       liveFlushTask = Task { [weak self] in
-        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-        self?.flushRemainingLiveChunk()
+        do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+        guard let self, self.liveSessionID == session, !Task.isCancelled else { return }
+        self.flushRevisablePauseSegment()
       }
     }
   }
 
-  private func flushRemainingLiveChunk() {
-    let text = inputText
-    if text.count < liveDispatchedPrefixCount {
-      liveDispatchedPrefixCount = 0
-    }
-    let startIdx = text.index(text.startIndex, offsetBy: min(liveDispatchedPrefixCount, text.count))
-    let tail = String(text[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+  /// Flushes the final revisable tail once on recognition finality or explicit stop button tap.
+  public func flushRemainingLiveTailOnce() {
+    liveFlushTask?.cancel()
+    guard !flushedCurrentUtterance else { return }
+    flushedCurrentUtterance = true
+    let tail = revisableTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+    revisableTranscript = ""
     guard !tail.isEmpty else { return }
-    liveDispatchedPrefixCount = text.count
-    enqueueLiveChunk(tail)
+    committedTranscript = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+    commitTextToLiveQueue(tail)
   }
 
-  private func enqueueLiveChunk(_ chunk: String) {
-    let previousTask = liveStreamTask
+  private func flushRevisablePauseSegment() {
+    let tail = revisableTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !tail.isEmpty else { return }
+    committedTranscript = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+    revisableTranscript = ""
+    commitTextToLiveQueue(tail)
+  }
+
+  private func commitTextToLiveQueue(_ text: String) {
+    let session = liveSessionID
+    for piece in Self.splitOversizedText(text) {
+      enqueueCommittedClause(piece, sessionID: session, replaceActiveOnFirst: false)
+    }
+  }
+
+  /// Enqueues one committed clause into the single FIFO consumer with monotonic sequence numbering.
+  public func enqueueCommittedClause(
+    _ clauseText: String, sessionID: UInt64? = nil, replaceActiveOnFirst: Bool = false
+  ) {
+    let targetSession = sessionID ?? liveSessionID
+    guard targetSession == liveSessionID else { return }
+    let trimmed = clauseText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    if replaceActiveOnFirst && pendingClauses.isEmpty && readyClips.isEmpty {
+      replaceActiveOnNextLiveClip = true
+    }
+    nextClauseSequence += 1
+    pendingClauses.append(PendingClause(sessionID: targetSession, sequence: nextClauseSequence, text: trimmed))
+    ensureLiveConsumerRunning()
+  }
+
+  private func ensureLiveConsumerRunning() {
+    if liveWorkerTask != nil { return }
+    guard !pendingClauses.isEmpty else {
+      if readyClips.isEmpty && !isGeneratingNeural {
+        if case .failed = liveQueueState { return }
+        if liveQueueState != .cancelled { liveQueueState = .idle }
+      }
+      return
+    }
+    if readyClips.count >= Self.maxReadyQueueCapacity {
+      // Lossless backpressure: pause inference and retain pending text until playback frees a slot.
+      liveQueueState = .pausedAtCapacity
+      isGeneratingNeural = false
+      return
+    }
+
+    let session = liveSessionID
     let server = serverURL
     let lang = signLanguage
     let script = writtenScript
-    let steps = adaptiveSignSteps(for: chunk)
-    liveStreamTask = Task { [weak self] in
-      _ = await previousTask?.value
-      guard let self, !Task.isCancelled else { return }
-      self.isGeneratingNeural = true
-      defer { self.isGeneratingNeural = false }
-      do {
-        let r = try await self.bridge.generateNeuralSlg(
-          serverURL: server, text: chunk, signLanguage: lang,
-          writtenScript: script, nmmTags: [], unrestricted: true, maxSignSteps: steps)
-        guard !Task.isCancelled, let rawClip = r.clip else { return }
-        let smoothed = MotionRefiner.smoothClip(rawClip)
-        self.selectedTier = .neuralBiLM
-        if !self.isPlaying || self.activeClip == nil || self.playbackProgress >= 0.92 {
-          self.activeClip = self.bridgedFromCurrentTail(smoothed)
-          self.playbackProgress = 0
-          self.isPlaying = true
-        } else {
-          if self.queuedClips.count >= 8 { self.queuedClips.removeFirst() }
-          self.queuedClips.append(smoothed)
+    liveQueueState = .running
+
+    liveWorkerTask = Task { [weak self] in
+      guard let self else { return }
+      defer {
+        if self.liveSessionID == session {
+          self.isGeneratingNeural = false
+          self.liveWorkerTask = nil
         }
-      } catch {
-        // Keep streaming subsequent live chunks gracefully even if one network chunk fails.
+      }
+      while !Task.isCancelled && self.liveSessionID == session {
+        if self.readyClips.count >= Self.maxReadyQueueCapacity {
+          self.liveQueueState = .pausedAtCapacity
+          self.isGeneratingNeural = false
+          return
+        }
+        guard !self.pendingClauses.isEmpty else {
+          if case .failed = self.liveQueueState {} else { self.liveQueueState = .idle }
+          return
+        }
+        let clause = self.pendingClauses.removeFirst()
+        guard clause.sessionID == self.liveSessionID else { continue }
+        self.isGeneratingNeural = true
+        self.liveQueueState = .running
+        do {
+          let steps = Self.adaptiveSignSteps(for: clause.text)
+          let r = try await self.bridge.generateNeuralSlg(
+            serverURL: server, text: clause.text, signLanguage: lang,
+            writtenScript: script, nmmTags: [], unrestricted: true, maxSignSteps: steps)
+          guard !Task.isCancelled, clause.sessionID == self.liveSessionID else { return }
+          guard let rawClip = r.clip else {
+            let msg = r.message ?? "Empty neural clip"
+            self.liveQueueState = .failed(sequence: clause.sequence, message: msg)
+            self.statusBanner = "Clause #\(clause.sequence) failed: \(msg)"
+            continue
+          }
+          let smoothed = MotionRefiner.smoothClip(rawClip)
+          let item = ReadyClauseClip(
+            sessionID: clause.sessionID, sequence: clause.sequence, text: clause.text, clip: smoothed)
+          self.deliverReadyClauseClip(item)
+        } catch {
+          guard !Task.isCancelled, clause.sessionID == self.liveSessionID else { return }
+          self.liveQueueState = .failed(sequence: clause.sequence, message: error.localizedDescription)
+          self.statusBanner = "Clause #\(clause.sequence) failed: \(error.localizedDescription)"
+        }
       }
     }
   }
 
-  private func advanceLiveQueueIfNeeded() {
-    guard !queuedClips.isEmpty else { return }
-    let next = queuedClips.removeFirst()
-    activeClip = bridgedFromCurrentTail(next)
-    playbackProgress = 0
-    isPlaying = true
+  /// Delivers a completed clause clip from a live/multi-clause worker without ever skipping the queue
+  /// at 92–99% progress or dropping older clips.
+  private func deliverReadyClauseClip(_ item: ReadyClauseClip) {
+    guard item.sessionID == liveSessionID else { return }
+    selectedTier = .neuralBiLM
+
+    if replaceActiveOnNextLiveClip {
+      replaceActiveOnNextLiveClip = false
+      activeClip = Self.bridgeClip(
+        from: activeClip,
+        atProgress: playbackProgress,
+        naturalCompletion: false,
+        to: item.clip)
+      activeClauseSequence = item.sequence
+      playbackProgress = 0
+      isPlaying = true
+      return
+    }
+
+    let isPlaceholderStarter = activeClip?.source == "illustrative-starter"
+    let isIdleOrNaturallyFinished =
+      activeClip == nil || isPlaceholderStarter || (!isPlaying && playbackProgress >= 0.999)
+    if isIdleOrNaturallyFinished && readyClips.isEmpty {
+      activeClip = Self.bridgeClip(
+        from: activeClip,
+        atProgress: playbackProgress,
+        naturalCompletion: !isPlaceholderStarter,
+        to: item.clip)
+      activeClauseSequence = item.sequence
+      playbackProgress = 0
+      isPlaying = true
+    } else {
+      readyClips.append(item)
+    }
   }
 
-  private func bridgedFromCurrentTail(_ smoothed: CanonicalClip) -> CanonicalClip {
-    guard let cur = activeClip, let tail = cur.frames.last else { return smoothed }
-    let lead = CanonicalClip(
-      id: "tail-\(cur.id)", fps: cur.fps, signLanguage: cur.signLanguage,
-      writtenScript: cur.writtenScript, frames: [tail], source: cur.source)
-    return MotionRefiner.composeWithCoArticulation(
-      [lead, smoothed],
-      bridgeFrames: 6,
-      id: smoothed.id,
-      signLanguage: smoothed.signLanguage,
-      writtenScript: smoothed.writtenScript,
-      source: smoothed.source) ?? smoothed
+  /// Waits until the currently active FIFO worker task finishes or pauses at capacity (for deterministic tests).
+  public func waitForLiveWorkerTurn() async {
+    await liveWorkerTask?.value
   }
+
+  private func advanceLiveQueueIfNeeded() {
+    guard !readyClips.isEmpty else {
+      ensureLiveConsumerRunning()
+      return
+    }
+    let next = readyClips.removeFirst()
+    guard next.sessionID == liveSessionID else {
+      advanceLiveQueueIfNeeded()
+      return
+    }
+    activeClip = Self.bridgeClip(
+      from: activeClip,
+      atProgress: 1.0,
+      naturalCompletion: true,
+      to: next.clip)
+    activeClauseSequence = next.sequence
+    playbackProgress = 0
+    isPlaying = true
+    if liveQueueState == .pausedAtCapacity && readyClips.count < Self.maxReadyQueueCapacity {
+      ensureLiveConsumerRunning()
+    }
+  }
+
+  // MARK: - Sign Capture & SLT Review
+
   public func startSignCapture() {
     dismissPendingSlt()
     recorder.startRecording()

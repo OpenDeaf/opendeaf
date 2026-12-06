@@ -117,6 +117,7 @@ public struct BridgeClient: Sendable {
     let fps: Double
     let generatedTicks: Int
     let frames: [[Float]]
+    let hasArkitFace: Bool?
     let message: String?
   }
   public func generateNeuralSlg(
@@ -142,10 +143,11 @@ public struct BridgeClient: Sendable {
         r.writtenScript == writtenScript.rawValue,
         !r.frames.isEmpty, r.frames.allSatisfy({ $0.count == 356 && $0.allSatisfy(\.isFinite) })
       else { throw URLError(.cannotParseResponse) }
+      let hasArkitFace = r.hasArkitFace ?? false
       clip = .init(
         id: UUID().uuidString, fps: r.fps, signLanguage: r.signLanguage,
         writtenScript: r.writtenScript,
-        frames: r.frames.map { PoseFrame(features: $0) })
+        frames: r.frames.map { PoseFrame(features: $0, hasArkitFace: hasArkitFace) })
     }
     return (r.status, unrestricted ? false : r.isHighStakes, clip, r.message)
   }

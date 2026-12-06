@@ -13,6 +13,7 @@
 		9304CFA4DAD7D0A32065DBA9 /* BridgeClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB89C469EF10C663EF48B86D /* BridgeClient.swift */; };
 		A636CDEF9E9EF5E65A9D9BFB /* CanonicalPoseMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */; };
 		9EC50C5DEAAAF1EFB6EF6D91 /* MotionRefiner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E41B200C24389DE4414CE93E /* MotionRefiner.swift */; };
+		4DC086D350E9749E8B743152 /* MotionWireV3.swift in Sources */ = {isa = PBXBuildFile; fileRef = 194F72D6D7140B854D8C2EE1 /* MotionWireV3.swift */; };
 		AE16D6162092B096D84596D3 /* PersonalPhraseStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */; };
 		7E8838DF0170AE172CF832F8 /* SafetyGuardrail.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */; };
 		868415BB7F8C7B343FDFB596 /* SpeechEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AF1150278A54BF685A59849 /* SpeechEngine.swift */; };
@@ -28,6 +29,10 @@
 		4E68A6DB50E04C8F4756A87D /* SignStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06C90DF2149764FE0A988097 /* SignStageView.swift */; };
 		BCD4E16EF91E6CB5CCC702A2 /* SafetyAndPoseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7CC87B361BFF9F3678ED1A4 /* SafetyAndPoseTests.swift */; };
 		438AE38E6E79CBC27DA06C80 /* OpenDeafHuman.vrm in Resources */ = {isa = PBXBuildFile; fileRef = 2FEDE2EA81D1CFCD46D65522 /* OpenDeafHuman.vrm */; };
+		18F64E11BB9FE31CA62C4646 /* diag_index_pip_100deg.od3m in Resources */ = {isa = PBXBuildFile; fileRef = CA9CA54506DADC293EA2463E /* diag_index_pip_100deg.od3m */; };
+		9FD665ED55D92DE8079AE54F /* diag_open_hands.od3m in Resources */ = {isa = PBXBuildFile; fileRef = E898C2D2863F615B65CE7056 /* diag_open_hands.od3m */; };
+		C27D7DC93888363B5618ACB4 /* diag_palm_turnover_fixed_elbow.od3m in Resources */ = {isa = PBXBuildFile; fileRef = BFC181F67A99A3B3BC5118F3 /* diag_palm_turnover_fixed_elbow.od3m */; };
+		65CCCA24FED0FFB98DF9AE44 /* diag_thumb_index_pinch.od3m in Resources */ = {isa = PBXBuildFile; fileRef = 7801CC2F9DA6508FF8715452 /* diag_thumb_index_pinch.od3m */; };
 		644EC03CD39FE2A0CF06FC87 /* everyday-safe-vocab.json in Resources */ = {isa = PBXBuildFile; fileRef = B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */; };
 		B02C8111C06EAC165734C450 /* safety-lexicon.json in Resources */ = {isa = PBXBuildFile; fileRef = 5366E224998420275B065545 /* safety-lexicon.json */; };
 		307EF3568E2200409D0701DA /* VRMKit in Frameworks */ = {isa = PBXBuildFile; productRef = 422869058A5FA4465307757C /* VRMKit */; };
@@ -54,6 +59,7 @@
 		FB89C469EF10C663EF48B86D /* BridgeClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/BridgeClient.swift"; sourceTree = "<group>"; };
 		5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/CanonicalPoseMath.swift"; sourceTree = "<group>"; };
 		E41B200C24389DE4414CE93E /* MotionRefiner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/MotionRefiner.swift"; sourceTree = "<group>"; };
+		194F72D6D7140B854D8C2EE1 /* MotionWireV3.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/MotionWireV3.swift"; sourceTree = "<group>"; };
 		E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/PersonalPhraseStore.swift"; sourceTree = "<group>"; };
 		A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/SafetyGuardrail.swift"; sourceTree = "<group>"; };
 		9AF1150278A54BF685A59849 /* SpeechEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/SpeechEngine.swift"; sourceTree = "<group>"; };
@@ -69,6 +75,10 @@
 		06C90DF2149764FE0A988097 /* SignStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Views/SignStageView.swift"; sourceTree = "<group>"; };
 		F7CC87B361BFF9F3678ED1A4 /* SafetyAndPoseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeafTests/SafetyAndPoseTests.swift"; sourceTree = "<group>"; };
 		2FEDE2EA81D1CFCD46D65522 /* OpenDeafHuman.vrm */ = {isa = PBXFileReference; lastKnownFileType = file; path = "OpenDeaf/Resources/OpenDeafHuman.vrm"; sourceTree = "<group>"; };
+		CA9CA54506DADC293EA2463E /* diag_index_pip_100deg.od3m */ = {isa = PBXFileReference; lastKnownFileType = file; path = "OpenDeaf/Resources/diag_index_pip_100deg.od3m"; sourceTree = "<group>"; };
+		E898C2D2863F615B65CE7056 /* diag_open_hands.od3m */ = {isa = PBXFileReference; lastKnownFileType = file; path = "OpenDeaf/Resources/diag_open_hands.od3m"; sourceTree = "<group>"; };
+		BFC181F67A99A3B3BC5118F3 /* diag_palm_turnover_fixed_elbow.od3m */ = {isa = PBXFileReference; lastKnownFileType = file; path = "OpenDeaf/Resources/diag_palm_turnover_fixed_elbow.od3m"; sourceTree = "<group>"; };
+		7801CC2F9DA6508FF8715452 /* diag_thumb_index_pinch.od3m */ = {isa = PBXFileReference; lastKnownFileType = file; path = "OpenDeaf/Resources/diag_thumb_index_pinch.od3m"; sourceTree = "<group>"; };
 		B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "OpenDeaf/Resources/everyday-safe-vocab.json"; sourceTree = "<group>"; };
 		5366E224998420275B065545 /* safety-lexicon.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "OpenDeaf/Resources/safety-lexicon.json"; sourceTree = "<group>"; };
 		3C9BA4D19A3E0A79CF49B24B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "OpenDeaf/Assets.xcassets"; sourceTree = "<group>"; };
@@ -134,6 +144,7 @@
 				FB89C469EF10C663EF48B86D /* BridgeClient.swift */,
 				5C619337E66125D0EF79BE4F /* CanonicalPoseMath.swift */,
 				E41B200C24389DE4414CE93E /* MotionRefiner.swift */,
+				194F72D6D7140B854D8C2EE1 /* MotionWireV3.swift */,
 				E380A26EFDFA9E7EA522C6F3 /* PersonalPhraseStore.swift */,
 				A2798F52497D2FB7ED58B1B6 /* SafetyGuardrail.swift */,
 				9AF1150278A54BF685A59849 /* SpeechEngine.swift */,
@@ -153,6 +164,10 @@
 			isa = PBXGroup;
 			children = (
 				2FEDE2EA81D1CFCD46D65522 /* OpenDeafHuman.vrm */,
+				CA9CA54506DADC293EA2463E /* diag_index_pip_100deg.od3m */,
+				E898C2D2863F615B65CE7056 /* diag_open_hands.od3m */,
+				BFC181F67A99A3B3BC5118F3 /* diag_palm_turnover_fixed_elbow.od3m */,
+				7801CC2F9DA6508FF8715452 /* diag_thumb_index_pinch.od3m */,
 				B7A908926E8E46526E81CE89 /* everyday-safe-vocab.json */,
 				5366E224998420275B065545 /* safety-lexicon.json */,
 			);
@@ -281,6 +296,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				438AE38E6E79CBC27DA06C80 /* OpenDeafHuman.vrm */,
+				18F64E11BB9FE31CA62C4646 /* diag_index_pip_100deg.od3m */,
+				9FD665ED55D92DE8079AE54F /* diag_open_hands.od3m */,
+				C27D7DC93888363B5618ACB4 /* diag_palm_turnover_fixed_elbow.od3m */,
+				65CCCA24FED0FFB98DF9AE44 /* diag_thumb_index_pinch.od3m */,
 				644EC03CD39FE2A0CF06FC87 /* everyday-safe-vocab.json */,
 				B02C8111C06EAC165734C450 /* safety-lexicon.json */,
 				E2DDF29BACCB5AA45FA81F3A /* Assets.xcassets */,
@@ -307,6 +326,7 @@
 				9304CFA4DAD7D0A32065DBA9 /* BridgeClient.swift */,
 				A636CDEF9E9EF5E65A9D9BFB /* CanonicalPoseMath.swift */,
 				9EC50C5DEAAAF1EFB6EF6D91 /* MotionRefiner.swift */,
+				4DC086D350E9749E8B743152 /* MotionWireV3.swift */,
 				AE16D6162092B096D84596D3 /* PersonalPhraseStore.swift */,
 				7E8838DF0170AE172CF832F8 /* SafetyGuardrail.swift */,
 				868415BB7F8C7B343FDFB596 /* SpeechEngine.swift */,

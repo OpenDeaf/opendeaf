@@ -6,16 +6,23 @@ import SwiftUI
   @Published public private(set) var isListening = false
   @Published public private(set) var audioLevel: CGFloat = 0
   @Published public private(set) var lastTranscript = ""
+  @Published public private(set) var isLastTranscriptFinal = false
   private let engine = AVAudioEngine(), synthesizer = AVSpeechSynthesizer()
   private var request: SFSpeechAudioBufferRecognitionRequest?, recognition: SFSpeechRecognitionTask?
   private var recognizer: SFSpeechRecognizer?
-  private var transcriptCallback: (@MainActor (String) -> Void)?
+  private var transcriptCallback: (@MainActor (String, Bool) -> Void)?
   private var generation = 0, installedTap = false
+  private var deliveredFinalForGeneration = false
+
+  /// Starts live speech recognition. Returns once the audio engine has started (NOT when the utterance ends);
+  /// callers receive `(formattedText, isFinal)` callbacks and must wait for `isFinal == true` or explicit stop.
   public func startListening(
-    spoken: SpokenLanguage, onTranscript: @escaping @MainActor (String) -> Void
+    spoken: SpokenLanguage, onTranscript: @escaping @MainActor (String, Bool) -> Void
   ) async {
     stopListening()
     transcriptCallback = onTranscript
+    deliveredFinalForGeneration = false
+    isLastTranscriptFinal = false
     let gen = generation
     let auth = await withCheckedContinuation { continuation in
       SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
@@ -47,14 +54,30 @@ import SwiftUI
       installedTap = true
       recognition = recognizer.recognitionTask(
         with: req,
-        resultHandler: Self.handler { [weak self] text, finished in
+        resultHandler: Self.handler { [weak self] text, isFinal, hasError in
           Task { @MainActor in
             guard let self, self.generation == gen else { return }
+            let finished = isFinal || hasError
             if let text, !text.isEmpty {
               self.lastTranscript = text
-              self.transcriptCallback?(text)
+              if finished {
+                guard !self.deliveredFinalForGeneration else { return }
+                self.deliveredFinalForGeneration = true
+                self.isLastTranscriptFinal = true
+                self.transcriptCallback?(text, true)
+                self.stopListening()
+              } else {
+                self.isLastTranscriptFinal = false
+                self.transcriptCallback?(text, false)
+              }
+            } else if finished {
+              if !self.deliveredFinalForGeneration {
+                self.deliveredFinalForGeneration = true
+                self.isLastTranscriptFinal = true
+                self.transcriptCallback?(self.lastTranscript, true)
+              }
+              self.stopListening()
             }
-            if finished { self.stopListening() }
           }
         })
       engine.prepare()
@@ -63,11 +86,21 @@ import SwiftUI
       isListening = true
     } catch { stopListening() }
   }
-  nonisolated private static func handler(_ receive: @escaping @Sendable (String?, Bool) -> Void)
-    -> @Sendable (SFSpeechRecognitionResult?, Error?) -> Void
-  {
+
+  public func startListening(
+    spoken: SpokenLanguage, onTranscript: @escaping @MainActor (String) -> Void
+  ) async {
+    await startListening(spoken: spoken) { text, _ in onTranscript(text) }
+  }
+
+  nonisolated private static func handler(
+    _ receive: @escaping @Sendable (String?, Bool, Bool) -> Void
+  ) -> @Sendable (SFSpeechRecognitionResult?, Error?) -> Void {
     { result, error in
-      receive(result?.bestTranscription.formattedString, error != nil || result?.isFinal == true)
+      receive(
+        result?.bestTranscription.formattedString,
+        result?.isFinal == true,
+        error != nil)
     }
   }
   nonisolated private static func tap(

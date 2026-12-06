@@ -18,6 +18,8 @@ struct SignStageView: View {
 
                 StageControlStrip()
 
+                FingerLabRibbon()
+
                 QuickPhraseRibbon()
 
                 ComposerDock()
@@ -161,6 +163,7 @@ private struct HeroStageCard: View {
     private enum StageMode: Equatable { case player, captionCard, guardrail }
 
     private var mode: StageMode {
+        if vm.activeMotionV3Chunk != nil { return .player }
         if vm.unrestrictedLiveMode { return .player }
         switch vm.selectedTier {
         case .blockedHighStakes: return .guardrail
@@ -205,12 +208,34 @@ private struct HeroStageCard: View {
         }
         .overlay(alignment: .topLeading) { topLeadingBadges.padding(14) }
         .overlay(alignment: .topTrailing) {
-            GlassIconButton(
-                systemName: "arrow.up.left.and.arrow.down.right",
-                size: 40,
-                accessibilityLabel: "Show giant caption for across the table"
-            ) {
-                showGiantCaption = true
+            HStack(spacing: 8) {
+                if vm.activeMotionV3Chunk != nil {
+                    Button {
+                        OpenDeafHaptics.selection()
+                        vm.toggleStageCameraAngle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rotate.3d")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(abs(vm.stageCameraYawDegrees) < 1 ? "0°" : "45°")
+                                .font(OpenDeafType.monoSmall)
+                        }
+                        .foregroundStyle(theme.neuralInk)
+                        .padding(.horizontal, 10)
+                        .frame(height: 40)
+                        .background(Capsule().fill(.ultraThinMaterial))
+                        .overlay(Capsule().strokeBorder(theme.neural.opacity(0.45), lineWidth: 1))
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.92, haptic: nil))
+                    .accessibilityLabel("Toggle 3D camera angle between 0 and 45 degrees")
+                }
+                GlassIconButton(
+                    systemName: "arrow.up.left.and.arrow.down.right",
+                    size: 40,
+                    accessibilityLabel: "Show giant caption for across the table"
+                ) {
+                    showGiantCaption = true
+                }
             }
             .padding(14)
         }
@@ -228,8 +253,33 @@ private struct HeroStageCard: View {
             EmptyView()
         } else {
             HStack(spacing: 8) {
-                TierBadgePill(tier: vm.selectedTier, compact: true)
-                    .animation(.spring(response: 0.4, dampingFraction: 0.8), value: vm.selectedTier)
+                if let diag = vm.activeDiagnosticFixture {
+                    HStack(spacing: 6) {
+                        Image(systemName: "cube.transparent.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(theme.neuralInk)
+                        Text("3D v3 · \(diag.shortTitle)")
+                            .font(OpenDeafType.monoSmall)
+                            .foregroundStyle(theme.neuralInk)
+                        Button {
+                            OpenDeafHaptics.selection()
+                            vm.selectDiagnosticFixture(nil)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Exit 3D Finger Lab")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(.ultraThinMaterial))
+                    .overlay(Capsule().strokeBorder(theme.neural.opacity(0.5), lineWidth: 1))
+                } else {
+                    TierBadgePill(tier: vm.selectedTier, compact: true)
+                        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: vm.selectedTier)
+                }
                 if vm.isGeneratingNeural {
                     HStack(spacing: 6) {
                         ProgressView()
@@ -253,14 +303,16 @@ private struct HeroStageCard: View {
 
     private var playerLayer: some View {
         ZStack(alignment: .bottom) {
-            if vm.avatarStyle == .realisticVRM {
+            if vm.avatarStyle == .realisticVRM || vm.activeMotionV3Chunk != nil {
                 VRMAvatarStageView(
                     clip: vm.activeClip,
+                    motionChunk: vm.activeMotionV3Chunk,
                     isPlaying: $vm.isPlaying,
                     speed: vm.playbackSpeed,
                     progress: $vm.playbackProgress,
                     isLightSurface: theme.isLight,
-                    customVrmURL: vm.customVrmURL
+                    customVrmURL: vm.customVrmURL,
+                    cameraYawDegrees: vm.stageCameraYawDegrees
                 )
             } else {
                 AvatarStageView(
@@ -427,7 +479,7 @@ private struct StageControlStrip: View {
     @Environment(\.odTheme) private var theme
 
     var body: some View {
-        let playable = vm.selectedTier.isPlayable
+        let playable = vm.selectedTier.isPlayable || vm.activeMotionV3Chunk != nil
         let tint = playable ? theme.tierColor(vm.selectedTier) : theme.slate
         VStack(spacing: 12) {
             HStack(spacing: 10) {
@@ -473,9 +525,92 @@ private struct StageControlStrip: View {
     }
 
     private var timeText: String {
-        let duration = vm.activeClip?.durationSeconds ?? 0
+        let duration: Double
+        if let chunk = vm.activeMotionV3Chunk {
+            duration = Double(chunk.frames.count) / Double(MotionWireV3.fps)
+        } else {
+            duration = vm.activeClip?.durationSeconds ?? 0
+        }
         let elapsed = duration * min(1, max(0, vm.playbackProgress))
         return String(format: "%.1fs / %.1fs", elapsed, duration)
+    }
+}
+
+// MARK: - 3D Finger Lab Ribbon (Bundled 55-Bone .od3m Proofs)
+
+private struct FingerLabRibbon: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                SectionLabel("3D Finger Lab · 55-Bone v3", systemImage: "cube.transparent")
+                Spacer()
+                if vm.activeDiagnosticFixture != nil {
+                    Button {
+                        OpenDeafHaptics.selection()
+                        vm.selectDiagnosticFixture(nil)
+                    } label: {
+                        Text("Exit Lab")
+                            .font(OpenDeafType.monoSmall)
+                            .foregroundStyle(theme.amberInk)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("Bundled .od3m")
+                        .font(OpenDeafType.monoSmall)
+                        .foregroundStyle(theme.textTertiary)
+                }
+            }
+            .padding(.horizontal, 4)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(DiagnosticFixture3D.allCases) { fixture in
+                        let isSelected = vm.activeDiagnosticFixture == fixture
+                        Button {
+                            withAnimation(.spring(response: 0.36, dampingFraction: 0.8)) {
+                                vm.selectDiagnosticFixture(isSelected ? nil : fixture)
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: fixture.systemImage)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(isSelected ? theme.neuralInk : theme.textSecondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(fixture.shortTitle)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(theme.textPrimary)
+                                        .lineLimit(1)
+                                    Text(fixture.subtitle)
+                                        .font(OpenDeafType.monoSmall)
+                                        .foregroundStyle(isSelected ? theme.neuralInk : theme.textTertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background {
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .fill(isSelected ? theme.neural.opacity(0.14) : theme.card)
+                            }
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? theme.neural.opacity(0.75) : theme.stroke,
+                                        lineWidth: isSelected ? 1.5 : 1)
+                            }
+                        }
+                        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.93, haptic: .light))
+                        .accessibilityLabel("3D proof \(fixture.title)")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .scrollClipDisabled()
+        }
     }
 }
 

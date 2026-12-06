@@ -122,6 +122,12 @@ final class SafetyAndPoseTests: XCTestCase {
 }
 
 private final class BridgeFixture: URLProtocol {
+  static var slgHasArkitFaceMode: String = "absent"  // "absent" | "true" | "false"
+  static var slgNonZeroFace: Bool = false
+  static var recordedSlgTexts: [String] = []
+  static var recordedSlgMaxSteps: [Int] = []
+  static var slgDelayNs: UInt64 = 0
+
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -133,20 +139,49 @@ private final class BridgeFixture: URLProtocol {
       "fingerspelling_spans": [["text": "Sam", "start": 6, "end": 9]], "backend": "device",
       "is_high_stakes": false,
     ]
-    let response: [String: Any]
+    var response: [String: Any]
     switch url.path {
     case "/api/health":
       response = [
         "status": "ok", "neural_backend": "opendeaf-bilm",
-        "neural_supported_sign_languages": ["asl"],
+        "neural_supported_sign_languages": ["asl", "hksl"],
         "neural_max_text_tokens": 47, "neural_max_slt_frames": 600,
       ]
     case "/api/plan-sign": response = plan
     case "/api/neural-slg":
+      var reqLang = "asl"
+      var reqScript = "en"
+      let bodyData: Data? = request.httpBody ?? {
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+          let n = stream.read(&buf, maxLength: buf.count)
+          if n > 0 { data.append(buf, count: n) } else { break }
+        }
+        return data.isEmpty ? nil : data
+      }()
+      if let body = bodyData,
+        let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+      {
+        if let t = obj["text"] as? String { Self.recordedSlgTexts.append(t) }
+        if let s = obj["max_sign_steps"] as? Int { Self.recordedSlgMaxSteps.append(s) }
+        if let l = obj["sign_language"] as? String { reqLang = l }
+        if let sc = obj["written_script"] as? String { reqScript = sc }
+      }
+      var row = Array(repeating: Float(0), count: 356)
+      if Self.slgNonZeroFace { row[294 + 24] = 0.75 }
       response = [
         "status": "ok", "is_high_stakes": false, "fps": 24, "generated_ticks": 1,
-        "sign_language": "asl", "written_script": "en", "frames": [Array(repeating: 0, count: 356)],
+        "sign_language": reqLang, "written_script": reqScript, "frames": [row],
       ]
+      if Self.slgHasArkitFaceMode == "true" {
+        response["has_arkit_face"] = true
+      } else if Self.slgHasArkitFaceMode == "false" {
+        response["has_arkit_face"] = false
+      }
     case "/api/neural-slt":
       response = [
         "status": "ok", "text": "hello", "confidence": 0.9, "is_high_stakes": false,
@@ -259,5 +294,321 @@ extension SafetyAndPoseTests {
     let refinedHand = try XCTUnwrap(refined.left)
     let span = refinedHand.dropFirst().map { simd_length($0 - refinedHand[0]) }.max() ?? 0
     XCTAssertGreaterThan(span, 0.25)
+  }
+
+  func testBodyVolumeClearanceHeadClampAndVrmArmLengthMatching() throws {
+    var body = [PosePoint](repeating: .zero, count: 13)
+    body[6] = PosePoint(0.5, 0, 0)
+    body[7] = PosePoint(-0.5, 0, 0)
+    // Left wrist deep behind back (previously bypassed relZ > -0.65 guard!), right wrist inside head.
+    body[8] = PosePoint(0.25, -0.35, -0.30)
+    body[9] = PosePoint(-0.20, 0.20, -0.15)
+    body[10] = PosePoint(0.05, -0.25, -1.20)  // extreme negative Z behind chest
+    body[11] = PosePoint(-0.04, 0.52, -0.05)  // inside head volume
+
+    // Left hand pointing backward into chest to test fingertip push-out.
+    let backPointingLeft = [body[10]] + (1...20).map { i in
+      body[10] + PosePoint(0, 0.01 * Float(i), -0.015 * Float(i))
+    }
+    // Extreme owl-neck head rotation (150° yaw + 110° pitch + 75° roll).
+    let wildHead =
+      simd_quatf(angle: 150 * .pi / 180, axis: PosePoint(0, 1, 0))
+      * simd_quatf(angle: 110 * .pi / 180, axis: PosePoint(1, 0, 0))
+      * simd_quatf(angle: 75 * .pi / 180, axis: PosePoint(0, 0, 1))
+
+    let vrmLengths = MotionRefiner.ArmLengths(
+      leftUpper: 0.78, leftLower: 0.72, rightUpper: 0.78, rightLower: 0.72)
+
+    let noisy = RigPoseSwift(
+      body: body, left: backPointingLeft, right: nil,
+      head: wildHead,
+      face: FaceExpressionSwift(brow: .zero, eye: .init(1, 1), mouthWidth: 1, mouthOpen: 0, mouthTilt: 0))
+
+    let refined = MotionRefiner.enforceBiomechanics(noisy, armLengths: vrmLengths)
+    // Deep negative-Z wrist is projected cleanly in front of chest.
+    XCTAssertGreaterThanOrEqual(refined.body[10].z, 0.35)
+    // Wrist inside head is pushed cleanly in front of face.
+    XCTAssertGreaterThanOrEqual(refined.body[11].z, 0.35)
+    // Exact VRM bone-length matching prevents VRM forearm overshoot into torso.
+    XCTAssertEqual(simd_length(refined.body[8] - refined.body[6]), 0.78, accuracy: 0.02)
+    XCTAssertEqual(simd_length(refined.body[10] - refined.body[8]), 0.72, accuracy: 0.02)
+    // Fingertips are pushed out of chest cavity too.
+    let refinedLeft = try XCTUnwrap(refined.left)
+    for tip in refinedLeft {
+      XCTAssertGreaterThan(tip.z, 0.15)
+    }
+    // Head rotation is clamped within human neck bounds (pitch <= 26°, yaw <= 42°, roll <= 18°).
+    let m = simd_float3x3(refined.head)
+    let pitch = asin(min(1, max(-1, -m.columns.2.y)))
+    let yaw = atan2(m.columns.2.x, m.columns.2.z)
+    let roll = atan2(m.columns.0.y, m.columns.1.y)
+    XCTAssertLessThanOrEqual(abs(pitch), 26.5 * .pi / 180)
+    XCTAssertLessThanOrEqual(abs(yaw), 42.5 * .pi / 180)
+    XCTAssertLessThanOrEqual(abs(roll), 18.5 * .pi / 180)
+  }
+
+  func testHasArkitFacePropagationInBridgeClient() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [BridgeFixture.self]
+    let session = URLSession(configuration: config)
+    defer {
+      BridgeFixture.slgHasArkitFaceMode = "absent"
+      BridgeFixture.slgNonZeroFace = false
+      session.invalidateAndCancel()
+    }
+    let bridge = BridgeClient(session: session)
+    let server = "http://bridge.invalid"
+
+    // 1. Explicit true + all-zero neutral frame => hasArkitFace MUST be true
+    BridgeFixture.slgHasArkitFaceMode = "true"
+    BridgeFixture.slgNonZeroFace = false
+    let resTrue = try await bridge.generateNeuralSlg(
+      serverURL: server, text: "hello", signLanguage: .asl, writtenScript: .en, nmmTags: [])
+    XCTAssertEqual(resTrue.clip?.frames.first?.hasArkitFace, true)
+
+    // 2. Explicit false + non-zero ARKit values => explicit false ALWAYS wins
+    BridgeFixture.slgHasArkitFaceMode = "false"
+    BridgeFixture.slgNonZeroFace = true
+    let resFalse = try await bridge.generateNeuralSlg(
+      serverURL: server, text: "hello", signLanguage: .asl, writtenScript: .en, nmmTags: [])
+    XCTAssertEqual(resFalse.clip?.frames.first?.hasArkitFace, false)
+
+    // 3. Absent field (older server) => defaults to false
+    BridgeFixture.slgHasArkitFaceMode = "absent"
+    BridgeFixture.slgNonZeroFace = true
+    let resAbsent = try await bridge.generateNeuralSlg(
+      serverURL: server, text: "hello", signLanguage: .asl, writtenScript: .en, nmmTags: [])
+    XCTAssertEqual(resAbsent.clip?.frames.first?.hasArkitFace, false)
+  }
+
+  func testMotionWireV3ControlsBindFrameAndForearmTwistMath() throws {
+    let id = UUID(uuidString: "00112233-4455-4677-8899-aabbccddeeff")!
+    let start = MotionWireV3.StartMessage(streamID: id, metadataRevision: 0, t0Us: 1_700_000_000_012_345)
+    let startData = try MotionWireV3.encodeControlMessage(.start(start))
+    let startJSON = try XCTUnwrap(String(data: startData, encoding: .utf8))
+    XCTAssertTrue(startJSON.contains("00112233-4455-4677-8899-aabbccddeeff"))
+    XCTAssertFalse(startJSON.contains("AABBCC"))
+    XCTAssertEqual(try MotionWireV3.decodeControlMessage(startData), .start(start))
+
+    // 2-key and 4-key LociMessage round-trips
+    let loci2 = MotionWireV3.LociMessage(
+      streamID: id, metadataRevision: 2,
+      anchors: .init(locL: .init(0.28, 1.24, 0.42), locR: nil),
+      sourceSpanIDs: ["pdf:wfa:p1:c1"])
+    let loci2Data = try MotionWireV3.encodeControlMessage(.loci(loci2))
+    let loci2Str = try XCTUnwrap(String(data: loci2Data, encoding: .utf8))
+    XCTAssertFalse(loci2Str.contains("LOC_CENTER"))
+    XCTAssertEqual(try MotionWireV3.decodeControlMessage(loci2Data), .loci(loci2))
+
+    let loci4 = MotionWireV3.LociMessage(
+      streamID: id, metadataRevision: 3,
+      anchors: .init(
+        locL: .init(0.28, 1.24, 0.42), locR: .init(-0.28, 1.24, 0.42),
+        locCenter: .init(0, 1.24, 0.45), locTop: .init(0, 1.38, 0.42)),
+      sourceSpanIDs: ["pdf:wfa:p1:c2"])
+    let loci4Data = try MotionWireV3.encodeControlMessage(.loci(loci4))
+    XCTAssertEqual(try MotionWireV3.decodeControlMessage(loci4Data), .loci(loci4))
+
+    // Reject uppercase UUID, bool-as-int, and unexpected keys
+    let upperUUID = #"{"type":"start","schema_id":"opendeaf.motion.v3","stream_id":"00112233-4455-4677-8899-AABBCCDDEEFF","metadata_revision":0,"rig_id":"opensign.vrm55.v1","rig_hash":"b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de","fps":30,"t0_us":0}"#
+    XCTAssertThrowsError(try MotionWireV3.decodeControlMessage(Data(upperUUID.utf8)))
+
+    // 50/50 forearm twist split exact invariance: lower' * hand' == lower * hand
+    let qLower = simd_quatf(angle: 1.1, axis: simd_normalize(SIMD3<Float>(0.2, -0.9, 0.3)))
+    let qHand = simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(1, 0, 0))
+    let split = MotionWireV3.splitForearmTwist(lower: qLower, hand: qHand, alpha: 0.5)
+    let orig = simd_normalize(qLower * qHand)
+    let composed = simd_normalize(split.lower * split.hand)
+    XCTAssertEqual(abs(simd_dot(orig.vector, composed.vector)), 1.0, accuracy: 1e-5)
+    // Hand carries half the 90 deg twist (45 deg)
+    let handAngleDeg = 2 * acos(min(1, abs(split.hand.real))) * 180 / .pi
+    XCTAssertEqual(handAngleDeg, 45.0, accuracy: 0.05)
+
+    // Dynamic 45° -> 36.87° thumb calibration (+8.1301°)
+    let thumbCal = MotionWireV3.thumbCalibrationQuaternion(
+      avatarThumbDir: SIMD3<Float>(sqrt(0.5), 0, sqrt(0.5)), isLeft: true)
+    let calDeg = 2 * acos(min(1, abs(thumbCal.real))) * 180 / .pi
+    XCTAssertEqual(calDeg, 8.1301, accuracy: 0.02)
+
+    // Missing jaw fallback + tri-state contact decoding
+    let jawQ = simd_quatf(angle: 0.24435, axis: SIMD3<Float>(1, 0, 0))
+    let jawW = MotionWireV3.jawFallbackWeights(from: jawQ)
+    XCTAssertEqual(jawW.jawOpen, 0.5, accuracy: 0.01)
+    XCTAssertEqual(MotionWireV3.contactState(word: 0x2501, channel: 0), true)
+    XCTAssertNil(MotionWireV3.contactState(word: 0x2501, channel: 1))
+    XCTAssertEqual(MotionWireV3.contactState(word: 0x2501, channel: 2), false)
+    XCTAssertEqual(MotionWireV3.contactState(word: 0x2501, channel: 5), false)
+  }
+
+  func testArmSpanScalingContinuousElbowPoleAndSmoothHandSpan() throws {
+    let lens = MotionRefiner.ArmLengths(
+      leftUpper: 0.78, leftLower: 0.72, rightUpper: 0.78, rightLower: 0.72)
+    // Shoulder span invariance across 0.6, 1.0, 1.4
+    for sw: Float in [0.6, 1.0, 1.4] {
+      var body = [PosePoint](repeating: .zero, count: 13)
+      body[6] = PosePoint(0.5 * sw, 0, 0)
+      body[7] = PosePoint(-0.5 * sw, 0, 0)
+      body[8] = PosePoint(0.55 * sw, -0.35 * sw, 0.08 * sw)
+      body[9] = PosePoint(-0.55 * sw, -0.35 * sw, 0.08 * sw)
+      body[10] = PosePoint(0.22 * sw, -0.22 * sw, 0.55 * sw)
+      body[11] = PosePoint(-0.22 * sw, -0.22 * sw, 0.55 * sw)
+      let pose = RigPoseSwift(
+        body: body, left: nil, right: nil,
+        head: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+        face: FaceExpressionSwift(brow: .zero, eye: .init(1, 1), mouthWidth: 1, mouthOpen: 0, mouthTilt: 0))
+      let solved = MotionRefiner.enforceBiomechanics(pose, armLengths: lens)
+      XCTAssertEqual(simd_length(solved.body[8] - solved.body[6]) / sw, 0.78, accuracy: 0.02)
+      XCTAssertEqual(simd_length(solved.body[10] - solved.body[8]) / sw, 0.72, accuracy: 0.02)
+      XCTAssertEqual(simd_length(solved.body[9] - solved.body[7]) / sw, 0.78, accuracy: 0.02)
+      XCTAssertEqual(simd_length(solved.body[11] - solved.body[9]) / sw, 0.72, accuracy: 0.02)
+    }
+
+    // Continuous elbow-pole sweep across collision boundary (no sudden jump)
+    var prevElbow: PosePoint?
+    var maxElbowStep: Float = 0
+    for step in 0...40 {
+      let x: Float = 0.75 - Float(step) * 0.025
+      var body = [PosePoint](repeating: .zero, count: 13)
+      body[6] = PosePoint(0.5, 0, 0)
+      body[7] = PosePoint(-0.5, 0, 0)
+      body[8] = PosePoint(x, -0.35, 0.15)
+      body[10] = PosePoint(x - 0.15, -0.25, 0.42)
+      let pose = RigPoseSwift(
+        body: body, left: nil, right: nil,
+        head: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+        face: FaceExpressionSwift(brow: .zero, eye: .init(1, 1), mouthWidth: 1, mouthOpen: 0, mouthTilt: 0))
+      let solved = MotionRefiner.enforceBiomechanics(pose, armLengths: lens)
+      XCTAssertEqual(simd_length(solved.body[8] - solved.body[6]), 0.78, accuracy: 0.02)
+      if let prev = prevElbow {
+        maxElbowStep = max(maxElbowStep, simd_length(solved.body[8] - prev))
+      }
+      prevElbow = solved.body[8]
+    }
+    XCTAssertLessThan(maxElbowStep, 0.18)
+
+    // Smooth hand-span sweep across 0.14*sw (no discontinuous jump)
+    var prevSpan: Float?
+    var maxSpanJump: Float = 0
+    for i in 6...30 {
+      let rawSpan = Float(i) * 0.01
+      var body = [PosePoint](repeating: .zero, count: 13)
+      body[6] = PosePoint(0.5, 0, 0)
+      body[7] = PosePoint(-0.5, 0, 0)
+      body[10] = PosePoint(0.35, -0.1, 0.55)
+      var hand = [PosePoint](repeating: body[10], count: 21)
+      hand[12] = body[10] + PosePoint(0, rawSpan, 0)
+      let pose = RigPoseSwift(
+        body: body, left: hand, right: nil,
+        head: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+        face: FaceExpressionSwift(brow: .zero, eye: .init(1, 1), mouthWidth: 1, mouthOpen: 0, mouthTilt: 0))
+      let solved = MotionRefiner.enforceBiomechanics(pose)
+      let sHand = try XCTUnwrap(solved.left)
+      let outSpan = sHand.dropFirst().map { simd_length($0 - sHand[0]) }.max() ?? 0
+      if let prev = prevSpan { maxSpanJump = max(maxSpanJump, abs(outSpan - prev)) }
+      prevSpan = outSpan
+    }
+    XCTAssertLessThan(maxSpanJump, 0.025)
+  }
+
+  @MainActor
+  func testLongSentenceBudgetLosslessQueueAndMidClipBridging() async throws {
+    // 1. Long-sentence tick budget exceeds 28 and scales to 120; oversized split preserves final negation
+    XCTAssertEqual(AppViewModel.adaptiveSignSteps(for: "屋企食飯"), 12)
+    XCTAssertGreaterThan(AppViewModel.adaptiveSignSteps(for: String(repeating: "我今日同屋企人去飲茶", count: 4)), 28)
+    XCTAssertEqual(AppViewModel.adaptiveSignSteps(for: String(repeating: "今日天晴氣朗我哋一齊去公園行吓", count: 8)), 120)
+
+    let huge = String(repeating: "我今日去社區中心幫屋企人交表格同拎資料，", count: 12) + "千祈唔好漏帶身份證。"
+    let parts = AppViewModel.splitOversizedText(huge, maxEstimatedTokens: 90)
+    XCTAssertGreaterThan(parts.count, 1)
+    XCTAssertTrue(parts.last?.contains("千祈唔好漏帶身份證") == true)
+
+    // 2. Mid-clip bridging at 40% samples interpolated pose & preserves incoming FPS/palm scales;
+    //    natural completion anchors from the tail frame!
+    let cur = StarterClips.hello
+    var incoming = StarterClips.drinkWater
+    incoming.fps = 30
+    incoming.leftPalmScale = 0.29
+    incoming.rightPalmScale = 0.31
+    let expectedMid = try XCTUnwrap(
+      CanonicalPoseMath.interpolatePose(clip: cur, timeMs: 0.4 * cur.durationSeconds * 1000))
+    let bridgedMid = AppViewModel.bridgeClip(
+      from: cur, atProgress: 0.4, naturalCompletion: false, to: incoming, bridgeFrames: 6)
+    XCTAssertEqual(bridgedMid.frames.first?.features, expectedMid.features)
+    XCTAssertEqual(bridgedMid.fps, 30)
+    XCTAssertEqual(bridgedMid.leftPalmScale, 0.29, accuracy: 1e-6)
+    XCTAssertEqual(bridgedMid.rightPalmScale, 0.31, accuracy: 1e-6)
+
+    let bridgedTail = AppViewModel.bridgeClip(
+      from: cur, atProgress: 1.0, naturalCompletion: true, to: incoming, bridgeFrames: 6)
+    XCTAssertEqual(bridgedTail.frames.first?.features, cur.frames.last?.features)
+
+    // 3. Lossless FIFO queue with fake bridge: 10 clauses play in order 1..10, backpressure pauses at 8,
+    //    never skips at 92-99% progress, pause != completion, same-length ASR revision & double-stop safe!
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [BridgeFixture.self]
+    let session = URLSession(configuration: config)
+    defer {
+      BridgeFixture.recordedSlgTexts.removeAll()
+      BridgeFixture.recordedSlgMaxSteps.removeAll()
+      session.invalidateAndCancel()
+    }
+    BridgeFixture.recordedSlgTexts.removeAll()
+    BridgeFixture.recordedSlgMaxSteps.removeAll()
+
+    let vm = AppViewModel(bridge: BridgeClient(session: session), autoScheduleInitialPlan: false)
+    vm.updateServerURL("http://bridge.invalid")
+    vm.unrestrictedLiveMode = true
+    vm.updateText("")
+
+    for idx in 1...10 {
+      vm.enqueueCommittedClause("第\(idx)句")
+    }
+    await vm.waitForLiveWorkerTurn()
+    // Clause #1 is playing, clauses #2..#9 are buffered (capacity 8), clause #10 waits in pendingClauses!
+    XCTAssertEqual(vm.activeClauseSequence, 1)
+    XCTAssertEqual(vm.readyQueueCount, 8)
+    XCTAssertEqual(vm.pendingClauseCount, 1)
+    XCTAssertEqual(vm.liveQueueState, .pausedAtCapacity)
+
+    // Pause mid-clip at 0.95 progress: MUST NOT skip or pop clause #2!
+    vm.playbackProgress = 0.95
+    vm.isPlaying = false
+    XCTAssertEqual(vm.activeClauseSequence, 1)
+    XCTAssertEqual(vm.readyQueueCount, 8)
+
+    // Resume and naturally complete all 10 clauses in strict FIFO order 1..10
+    var playedOrder = [vm.activeClauseSequence ?? -1]
+    vm.isPlaying = true
+    for _ in 2...10 {
+      vm.completeCurrentClipPlayback()
+      await vm.waitForLiveWorkerTurn()
+      playedOrder.append(vm.activeClauseSequence ?? -1)
+    }
+    XCTAssertEqual(playedOrder, Array(1...10))
+    XCTAssertEqual(vm.readyQueueCount, 0)
+    XCTAssertEqual(vm.pendingClauseCount, 0)
+
+    // Same-length partial revision + double-stop flushes exactly once (revisable text never prematurely dispatched!)
+    BridgeFixture.recordedSlgTexts.removeAll()
+    vm.updateText("")
+    vm.receiveLiveTranscript("去街市買菜", isFinal: false)
+    vm.receiveLiveTranscript("去街市買魚", isFinal: false)  // same length, revised word before commit!
+    XCTAssertEqual(vm.revisableLiveText, "去街市買魚")
+    XCTAssertTrue(BridgeFixture.recordedSlgTexts.isEmpty)
+    vm.receiveLiveTranscript("去街市買魚，番屋企", isFinal: true)
+    vm.flushRemainingLiveTailOnce()  // explicit second stop must be a no-op
+    await vm.waitForLiveWorkerTurn()
+    XCTAssertFalse(BridgeFixture.recordedSlgTexts.contains("去街市買菜"))
+    XCTAssertTrue(BridgeFixture.recordedSlgTexts.contains("去街市買魚，"))
+    XCTAssertEqual(BridgeFixture.recordedSlgTexts.filter { $0 == "番屋企" }.count, 1)
+
+    // Stale prior-session clause enqueue is rejected after language change
+    let oldSession = vm.currentLiveSessionID
+    vm.selectSignLanguage(.asl)
+    XCTAssertNotEqual(vm.currentLiveSessionID, oldSession)
+    BridgeFixture.recordedSlgTexts.removeAll()
+    vm.enqueueCommittedClause("stale clause", sessionID: oldSession)
+    await vm.waitForLiveWorkerTurn()
+    XCTAssertTrue(BridgeFixture.recordedSlgTexts.isEmpty)
   }
 }

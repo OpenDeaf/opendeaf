@@ -104,7 +104,10 @@ public enum MotionRefiner {
         guard active else { continue }
         let qa = simd_quatf(CanonicalPoseMath.basis(features: prev.features, offset: start))
         let qb = simd_quatf(CanonicalPoseMath.basis(features: cur.features, offset: start))
-        let m = simd_float3x3(simd_slerp(qa, qb, 0.55))
+        // Guard against sudden >110° single-frame palm/head flip noise by damping large jumps.
+        let dotVal = abs(simd_dot(qa.vector, qb.vector))
+        let slerpAlpha: Float = dotVal < 0.57 ? 0.22 : 0.55
+        let m = simd_float3x3(simd_slerp(qa, qb, slerpAlpha))
         CanonicalPoseMath.put(m.columns.0, &next, start)
         CanonicalPoseMath.put(m.columns.1, &next, start + 3)
       }
@@ -119,9 +122,218 @@ public enum MotionRefiner {
     return updated
   }
 
-  /// Projects arms onto stable anatomical proportions, prevents hand-chest interpenetration,
-  /// and guarantees readable hand/finger proportions across starter, captured, and neural clips.
-  public static func enforceBiomechanics(_ pose: RigPoseSwift) -> RigPoseSwift {
+  /// Optional physical arm lengths (in shoulder-width units) measured directly from the VRM rig.
+  public struct ArmLengths: Sendable {
+    public let leftUpper: Float
+    public let leftLower: Float
+    public let rightUpper: Float
+    public let rightLower: Float
+
+    public init(leftUpper: Float, leftLower: Float, rightUpper: Float, rightLower: Float) {
+      self.leftUpper = leftUpper
+      self.leftLower = leftLower
+      self.rightUpper = rightUpper
+      self.rightLower = rightLower
+    }
+  }
+
+  /// Clamps head rotation to physiologically natural human neck bounds (pitch ±26°, yaw ±42°, roll ±18°),
+  /// preventing 2D planar noise or uncalibrated neural rotations from snapping the head unnaturally.
+  public static func clampHeadRotation(_ q: simd_quatf) -> simd_quatf {
+    let nq = simd_length_squared(q.vector) > 1e-8 && q.vector.x.isFinite && q.vector.y.isFinite
+      && q.vector.z.isFinite && q.vector.w.isFinite
+      ? simd_normalize(q)
+      : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    let m = simd_float3x3(nq)
+    // Intrinsic YXZ decomposition (m = R_y(yaw) * R_x(pitch) * R_z(roll)):
+    // col2.y = -sin(pitch), col2.x = sin(yaw)*cos(pitch), col2.z = cos(yaw)*cos(pitch)
+    // col0.y = sin(roll)*cos(pitch), col1.y = cos(roll)*cos(pitch)
+    let sinPitch = min(1, max(-1, -m.columns.2.y))
+    let rawPitch = asin(sinPitch)
+    let cosPitch = cos(rawPitch)
+    let rawYaw: Float
+    let rawRoll: Float
+    if abs(cosPitch) > 1e-4 {
+      rawYaw = atan2(m.columns.2.x, m.columns.2.z)
+      rawRoll = atan2(m.columns.0.y, m.columns.1.y)
+    } else {
+      rawYaw = atan2(-m.columns.0.z, m.columns.0.x)
+      rawRoll = 0
+    }
+
+    let maxPitch: Float = 26.0 * .pi / 180.0
+    let maxYaw: Float = 42.0 * .pi / 180.0
+    let maxRoll: Float = 18.0 * .pi / 180.0
+    let pitch = min(maxPitch, max(-maxPitch, rawPitch))
+    let yaw = min(maxYaw, max(-maxYaw, rawYaw))
+    let roll = min(maxRoll, max(-maxRoll, rawRoll))
+
+    let qYaw = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+    let qPitch = simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
+    let qRoll = simd_quatf(angle: roll, axis: SIMD3<Float>(0, 0, 1))
+    return simd_normalize(qYaw * qPitch * qRoll)
+  }
+
+  /// Signed-distance clearance projecting any wrist/hand point cleanly outside the torso, chest,
+  /// neck, and head collision volumes — with no negative-Z escape hatch.
+  private static func projectOutsideBodyVolume(
+    _ point: PosePoint,
+    shoulderCenter: PosePoint,
+    shoulderWidth sw: Float
+  ) -> PosePoint {
+    var p = point
+    let relX = p.x - shoulderCenter.x
+    let relY = p.y - shoulderCenter.y
+    let relZ = p.z - shoulderCenter.z
+
+    if relY >= 0.28 * sw {
+      // Head & neck ellipsoid centered above shoulders.
+      let hx = 0.44 * sw
+      let hy = 0.48 * sw
+      let hz = 0.48 * sw
+      let dy = relY - 0.56 * sw
+      let nx = relX / hx
+      let ny = dy / hy
+      let radial2 = nx * nx + ny * ny
+      if radial2 < 1.0 {
+        let surfaceZ = 0.04 * sw + hz * sqrt(max(0, 1 - min(0.96, radial2)))
+        if relZ < max(0.36 * sw, surfaceZ) {
+          p.z = shoulderCenter.z + max(0.36 * sw, surfaceZ)
+        }
+      }
+      return p
+    }
+
+    // Calibrated upper-torso & hip elliptic cylinder aligned to OpenDeafHuman.vrm surface measurements:
+    // ~0.435*sw depth at upper chest (relY = -0.2*sw), smoothly tapering to ~0.58*sw near lower waist/hem (relY = -0.8*sw).
+    let rx = 0.64 * sw
+    let waistT = min(1, max(0, (-relY - 0.20 * sw) / (0.60 * sw)))
+    let waistSmooth = waistT * waistT * (3 - 2 * waistT)
+    let rz = (0.435 + 0.145 * waistSmooth) * sw
+    let nx = relX / rx
+    if abs(relX) < rx {
+      let inUpperSigningZone = relY > -0.58 * sw
+      let frontSurfaceZ = rz * sqrt(max(0, 1 - min(0.95, nx * nx)))
+      if inUpperSigningZone || abs(relX) < 0.48 * sw {
+        // Signing in front of chest/stomach: ALWAYS project to front signing surface clear of torso.
+        let minFrontZ = max(0.36 * sw, frontSurfaceZ)
+        if relZ < minFrontZ {
+          p.z = shoulderCenter.z + minFrontZ
+        }
+      } else if relZ < max(0.24 * sw, frontSurfaceZ) {
+        // Low resting hands near outer hips: smoothly clear outside polo hem laterally & slightly forward.
+        let signX: Float = relX >= 0 ? 1 : -1
+        p.x = shoulderCenter.x + signX * max(abs(relX), 0.68 * sw)
+        p.z = max(p.z, shoulderCenter.z + 0.16 * sw)
+      }
+    } else if relZ < -0.10 * sw {
+      // Keep arms in front of the coronal back plane so hands never swing behind the back.
+      p.z = shoulderCenter.z - 0.10 * sw
+    }
+    return p
+  }
+
+  /// Deterministic unit vector perpendicular to `axis` in the solution plane.
+  private static func projectPerpUnit(_ vec: PosePoint, axis: PosePoint, side: Int) -> PosePoint {
+    let ortho = vec - axis * simd_dot(vec, axis)
+    if simd_length_squared(ortho) > 1e-8 {
+      return simd_normalize(ortho)
+    }
+    let fb1 = simd_cross(axis, PosePoint(0, 0, 1))
+    if simd_length_squared(fb1) > 1e-8 {
+      return simd_normalize(fb1)
+    }
+    let fb2 = simd_cross(axis, PosePoint(0, 1, 0))
+    if simd_length_squared(fb2) > 1e-8 {
+      return simd_normalize(fb2)
+    }
+    return PosePoint(side == 0 ? 1 : -1, 0, 0)
+  }
+
+  /// Analytic 2-bone IK solver with continuous smoothstep elbow-pole stabilization and torso clearance.
+  private static func solveTwoBoneArm(
+    shoulder: PosePoint,
+    rawElbow: PosePoint,
+    targetWrist: PosePoint,
+    upperLen: Float,
+    lowerLen: Float,
+    shoulderCenter: PosePoint,
+    shoulderWidth sw: Float,
+    side: Int
+  ) -> (elbow: PosePoint, wrist: PosePoint) {
+    let toWrist = targetWrist - shoulder
+    let rawDist = simd_length(toWrist)
+    let minDist = max(abs(upperLen - lowerLen) * 1.03, 0.14 * sw)
+    let maxDist = (upperLen + lowerLen) * 0.992
+    let reachDist = min(max(rawDist, minDist), maxDist)
+    let reachDir =
+      rawDist > 1e-4 ? toWrist / rawDist : simd_normalize(PosePoint(side == 0 ? 0.12 : -0.12, -0.94, 0.32))
+    let clampedWrist = shoulder + reachDir * reachDist
+
+    let cosShoulder = min(
+      1,
+      max(
+        -1,
+        (upperLen * upperLen + reachDist * reachDist - lowerLen * lowerLen)
+          / max(1e-5, 2 * upperLen * reachDist)))
+    let sinShoulder = sqrt(max(0, 1 - cosShoulder * cosShoulder))
+
+    let observedArm = rawElbow - shoulder
+    let obsLen = simd_length(observedArm)
+    let obsDir = obsLen > 1e-4 ? observedArm / obsLen : PosePoint(0, -1, 0)
+    // Outward-downward anatomical elbow pole keeps elbows naturally clear of the ribcage.
+    let anatomicalPole = simd_normalize(
+      PosePoint(side == 0 ? 0.42 : -0.42, -0.86, -0.14))
+    let hintRaw = obsDir * 0.62 + anatomicalPole * 0.38
+    let hint = simd_length_squared(hintRaw) > 1e-8 ? simd_normalize(hintRaw) : anatomicalPole
+    let baseBendDir = projectPerpUnit(hint, axis: reachDir, side: side)
+
+    var elbow = shoulder + reachDir * (upperLen * cosShoulder) + baseBendDir * (upperLen * sinShoulder)
+
+    // Continuous smoothstep pole blend on signed clearance margins (replaces binary pole switch).
+    let outwardX: Float = side == 0 ? 1 : -1
+    let elbowRelX = elbow.x - shoulderCenter.x
+    let elbowRelZ = elbow.z - shoulderCenter.z
+    let midForearm = (elbow + clampedWrist) * 0.5
+    let midRelX = midForearm.x - shoulderCenter.x
+    let midRelZ = midForearm.z - shoulderCenter.z
+
+    let mElbow = min((0.44 * sw - elbowRelX * outwardX) / sw, (0.36 * sw - elbowRelZ) / sw)
+    let mForearm = min((0.48 * sw - abs(midRelX)) / sw, (0.32 * sw - midRelZ) / sw)
+    let signedMargin = max(mElbow, mForearm)
+
+    let bandLo: Float = -0.06
+    let bandHi: Float = 0.08
+    let u = min(1, max(0, (signedMargin - bandLo) / (bandHi - bandLo)))
+    let blend = u * u * (3 - 2 * u)
+
+    if blend > 1e-6 {
+      let safePole = simd_normalize(PosePoint(outwardX * 0.72, -0.58, 0.38))
+      let safeBendDir = projectPerpUnit(safePole, axis: reachDir, side: side)
+      // Geodesic angular blend on the unit circle perpendicular to reachDir (guarantees exact 2-bone lengths).
+      let basisU = baseBendDir
+      let basisV = simd_normalize(simd_cross(reachDir, basisU))
+      let cosA = min(1, max(-1, simd_dot(safeBendDir, basisU)))
+      let sinA = simd_dot(safeBendDir, basisV)
+      var deltaAngle = atan2(sinA, cosA)
+      if abs(cosA + 1) < 1e-5 && abs(sinA) < 1e-5 {
+        deltaAngle = outwardX > 0 ? .pi : -.pi
+      }
+      let stepAngle = deltaAngle * blend
+      let blendedBend = simd_normalize(basisU * cos(stepAngle) + basisV * sin(stepAngle))
+      elbow = shoulder + reachDir * (upperLen * cosShoulder) + blendedBend * (upperLen * sinShoulder)
+    }
+
+    return (elbow, clampedWrist)
+  }
+
+  /// Projects arms onto stable anatomical proportions, prevents hand/forearm/chest/head
+  /// interpenetration, clamps head rotation to physiological limits, and guarantees readable
+  /// hand/finger proportions across starter, captured, and neural clips.
+  public static func enforceBiomechanics(
+    _ pose: RigPoseSwift,
+    armLengths: ArmLengths? = nil
+  ) -> RigPoseSwift {
     guard pose.body.count == 13, pose.body.allSatisfy({ simd_length_squared($0).isFinite }) else {
       return pose
     }
@@ -138,97 +350,79 @@ public enum MotionRefiner {
       let rawElbow = body[8 + side]
       let rawWrist = body[10 + side]
 
-      let upperLen = min(max(simd_length(rawElbow - shoulder), 0.42 * shoulderWidth), 0.88 * shoulderWidth)
-      let lowerLen = min(max(simd_length(rawWrist - rawElbow), 0.34 * shoulderWidth), 0.82 * shoulderWidth)
-
-      // 1. Elliptical volumetric torso-chest clearance & front signing-plane projection.
-      // Neural BiLM wrist Z can drift negative (-0.35*sw), which would otherwise tuck arms behind the back.
-      var targetWrist = rawWrist
-      let rx = 0.62 * shoulderWidth
-      let rz = 0.52 * shoulderWidth
-      let relX = targetWrist.x - shoulderCenter.x
-      let relY = targetWrist.y - shoulderCenter.y
-      let relZ = targetWrist.z - shoulderCenter.z
-      if relY > -0.88 * shoulderWidth && relY < 0.25 * shoulderWidth {
-        let inUpperSigningZone = relY > -0.52 * shoulderWidth
-        let nx = relX / rx
-        let nz = max(Float(0), relZ) / rz
-        let ellip = nx * nx + nz * nz
-        if relZ > -0.65 * shoulderWidth && (ellip < 1.0 || inUpperSigningZone) {
-          if (inUpperSigningZone && abs(relX) < 0.60 * shoulderWidth) || relZ > 0.28 * shoulderWidth {
-            // Signing in front of chest/mouth: project into front signing space clear of shirt/sternum.
-            let minFrontZ = rz * sqrt(max(0, 1 - min(0.95, nx * nx)))
-            targetWrist.z = max(targetWrist.z, shoulderCenter.z + max(0.32 * shoulderWidth, minFrontZ))
-          } else {
-            // Low resting hands near hips: clear lateral shirt boundary smoothly without tucking behind back.
-            let signX: Float = relX >= 0 ? 1 : -1
-            let minSideX = rx * sqrt(max(0, 1 - min(0.95, nz * nz)))
-            targetWrist.x = shoulderCenter.x + signX * max(abs(relX), minSideX)
-            targetWrist.z = max(targetWrist.z, shoulderCenter.z + 0.08 * shoulderWidth)
-          }
-        }
-      } else if abs(relX) < 0.68 * shoulderWidth && relZ < 0.26 * shoulderWidth {
-        // Clamp waist-low resting arms cleanly outside polo shirt hem rather than tucking behind ribs/hips.
-        let signX: Float = relX >= 0 ? 1 : -1
-        targetWrist.x = shoulderCenter.x + signX * max(abs(relX), 0.70 * shoulderWidth)
-        targetWrist.z = max(targetWrist.z, shoulderCenter.z + 0.14 * shoulderWidth)
-      }
-
-      // 2. Clamp reach within anatomical 2-bone arm envelope.
-      let toWrist = targetWrist - shoulder
-      let rawDist = simd_length(toWrist)
-      let minDist = max(abs(upperLen - lowerLen) * 1.02, 0.12 * shoulderWidth)
-      let maxDist = (upperLen + lowerLen) * 0.992
-      let reachDist = min(max(rawDist, minDist), maxDist)
-      let reachDir =
-        rawDist > 1e-4 ? toWrist / rawDist : PosePoint(side == 0 ? 0.1 : -0.1, -0.95, 0.28)
-      let clampedWrist = shoulder + reachDir * reachDist
-
-      // 3. Analytic 2-bone IK (Law of Cosines) with downward/outward elbow pole hint.
-      let cosShoulder = min(
-        1,
-        max(
-          -1,
-          (upperLen * upperLen + reachDist * reachDist - lowerLen * lowerLen)
-            / max(1e-5, 2 * upperLen * reachDist)))
-      let sinShoulder = sqrt(max(0, 1 - cosShoulder * cosShoulder))
-
-      let observedArm = rawElbow - shoulder
-      let obsLen = simd_length(observedArm)
-      let obsDir = obsLen > 1e-4 ? observedArm / obsLen : PosePoint(0, -1, 0)
-      // Blend anatomical gravity/outward pole so neural Z-noise doesn't flip elbows upward.
-      let anatomicalPole = simd_normalize(
-        PosePoint(side == 0 ? 0.30 : -0.30, -0.90, -0.22))
-      let hint = simd_normalize(obsDir * 0.72 + anatomicalPole * 0.28)
-      let ortho = hint - reachDir * simd_dot(hint, reachDir)
-      let bendDir: PosePoint
-      if simd_length_squared(ortho) > 1e-6 {
-        bendDir = simd_normalize(ortho)
+      let upperLen: Float
+      let lowerLen: Float
+      if let lens = armLengths {
+        let uRatio = side == 0 ? lens.leftUpper : lens.rightUpper
+        let lRatio = side == 0 ? lens.leftLower : lens.rightLower
+        upperLen = shoulderWidth * min(max(uRatio, 0.42), 1.05)
+        lowerLen = shoulderWidth * min(max(lRatio, 0.34), 0.98)
       } else {
-        let fallback = cross(reachDir, PosePoint(0, 0, 1))
-        bendDir =
-          simd_length_squared(fallback) > 1e-6
-          ? simd_normalize(fallback) : PosePoint(side == 0 ? 1 : -1, 0, 0)
+        upperLen = min(max(simd_length(rawElbow - shoulder), 0.42 * shoulderWidth), 0.88 * shoulderWidth)
+        lowerLen = min(max(simd_length(rawWrist - rawElbow), 0.34 * shoulderWidth), 0.82 * shoulderWidth)
       }
 
-      body[8 + side] = shoulder + reachDir * (upperLen * cosShoulder) + bendDir * (upperLen * sinShoulder)
-      body[10 + side] = clampedWrist
+      // 1. Volumetric torso/chest/head SDF clearance for target wrist (no negative-Z escape hatch).
+      let targetWrist = projectOutsideBodyVolume(
+        rawWrist, shoulderCenter: shoulderCenter, shoulderWidth: shoulderWidth)
 
-      // 4. Lock hand root onto clamped wrist and ensure neural fingers remain clearly readable.
-      let wristDelta = clampedWrist - rawWrist
-      if side == 0, var lHand = left, lHand.count == 21 {
-        lHand = normalizeHandSpan(
-          lHand.map { $0 + wristDelta }, wrist: clampedWrist, shoulderWidth: shoulderWidth)
-        left = lHand
-      } else if side == 1, var rHand = right, rHand.count == 21 {
-        rHand = normalizeHandSpan(
-          rHand.map { $0 + wristDelta }, wrist: clampedWrist, shoulderWidth: shoulderWidth)
-        right = rHand
+      // 2. Analytic 2-bone IK with continuous smoothstep elbow & forearm torso-core clearance.
+      var solved = solveTwoBoneArm(
+        shoulder: shoulder,
+        rawElbow: rawElbow,
+        targetWrist: targetWrist,
+        upperLen: upperLen,
+        lowerLen: lowerLen,
+        shoulderCenter: shoulderCenter,
+        shoulderWidth: shoulderWidth,
+        side: side)
+
+      // 3. Attach hand to solved wrist, smoothly recover collapsed span, and apply full XYZ penetration retry.
+      let rawHand = side == 0 ? left : right
+      if let hand = rawHand, hand.count == 21 {
+        let wristDelta = solved.wrist - rawWrist
+        var placed = normalizeHandSpan(
+          hand.map { $0 + wristDelta }, wrist: solved.wrist, shoulderWidth: shoulderWidth)
+        var maxCorr = PosePoint.zero
+        for pt in placed.dropFirst() {
+          let cleared = projectOutsideBodyVolume(
+            pt, shoulderCenter: shoulderCenter, shoulderWidth: shoulderWidth)
+          let diff = cleared - pt
+          if abs(diff.x) > abs(maxCorr.x) { maxCorr.x = diff.x }
+          if abs(diff.y) > abs(maxCorr.y) { maxCorr.y = diff.y }
+          if diff.z > maxCorr.z { maxCorr.z = diff.z }
+        }
+        let corrMag = simd_length(maxCorr)
+        if corrMag > 0.01 * shoulderWidth {
+          let maxShift = 0.45 * shoulderWidth
+          let shift = corrMag > maxShift ? maxCorr * (maxShift / corrMag) : maxCorr
+          let retryWrist = projectOutsideBodyVolume(
+            solved.wrist + shift, shoulderCenter: shoulderCenter, shoulderWidth: shoulderWidth)
+          solved = solveTwoBoneArm(
+            shoulder: shoulder,
+            rawElbow: rawElbow,
+            targetWrist: retryWrist,
+            upperLen: upperLen,
+            lowerLen: lowerLen,
+            shoulderCenter: shoulderCenter,
+            shoulderWidth: shoulderWidth,
+            side: side)
+          let delta2 = solved.wrist - placed[0]
+          placed = placed.map { $0 + delta2 }
+        }
+        if side == 0 { left = placed } else { right = placed }
       }
+
+      body[8 + side] = solved.elbow
+      body[10 + side] = solved.wrist
     }
 
     return RigPoseSwift(
-      body: body, left: left, right: right, head: simd_normalize(pose.head), face: pose.face)
+      body: body,
+      left: left,
+      right: right,
+      head: clampHeadRotation(pose.head),
+      face: pose.face)
   }
 
   /// Extracts per-key ARKit blendshape weights in 0...1 when `frame.hasArkitFace` is true.
@@ -245,6 +439,7 @@ public enum MotionRefiner {
     return result
   }
 
+  /// Continuously blends collapsed tiny tracking spans without introducing a jump across 0.14*sw.
   private static func normalizeHandSpan(
     _ joints: [PosePoint], wrist: PosePoint, shoulderWidth: Float
   ) -> [PosePoint] {
@@ -254,14 +449,18 @@ public enum MotionRefiner {
       let d = simd_length(joints[idx] - wrist)
       if d.isFinite { maxSpan = max(maxSpan, d) }
     }
-    let minReadable = 0.14 * shoulderWidth
-    guard maxSpan > 1e-4, maxSpan < minReadable else {
+    let hiSpan = 0.24 * shoulderWidth
+    let loSpan = 0.08 * shoulderWidth
+    let targetCollapsedSpan = 0.28 * shoulderWidth
+    guard maxSpan > 1e-4, maxSpan < hiSpan else {
       var fixed = joints
       fixed[0] = wrist
       return fixed
     }
-    let targetSpan = 0.34 * shoulderWidth
-    let gain = targetSpan / maxSpan
+    let u = min(1, max(0, (hiSpan - maxSpan) / max(1e-5, hiSpan - loSpan)))
+    let s = u * u * (3 - 2 * u)
+    let desiredSpan = maxSpan * (1 - s) + targetCollapsedSpan * s
+    let gain = desiredSpan / maxSpan
     return [wrist] + (1..<21).map { wrist + (joints[$0] - wrist) * gain }
   }
 

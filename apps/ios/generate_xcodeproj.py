@@ -100,7 +100,7 @@ def generate_xcodeproj() -> None:
     resources = sorted(
         p.relative_to(IOS_ROOT)
         for p in (APP_DIR / "Resources").iterdir()
-        if p.is_file() and p.suffix.lower() in {".json", ".vrm"}
+        if p.is_file() and p.suffix.lower() in {".json", ".vrm", ".od3m"}
     )
     assets_rel = Path("OpenDeaf/Assets.xcassets")
 

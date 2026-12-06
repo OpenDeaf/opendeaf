@@ -6,14 +6,19 @@ import VRMRealityKit
 import simd
 
 /// Photorealistic / VRM 1.0 human signer rendered natively with RealityKit and VRMKit.
-/// Drives humanoid bones, 52 ARKit blendshapes, eye gaze, living breathing, clavicle
-/// follow-through, and SpringBones from canonical `opendeaf.pose.v1` clips.
+/// Supports BOTH legacy `opendeaf.pose.v1` (`CanonicalClip`) and direct 55-bone bind-frame
+/// `opendeaf.motion.v3` (`MotionWireV3.Chunk`) playback with 50/50 forearm twist split,
+/// dynamic thumb rest calibration, helper-node cancellation (`LeftFingerBase`/`RightFingerBase`),
+/// missing-jaw fallback, and single eye-gaze/blink ownership.
 @available(iOS 18.0, *)
 public struct VRMAvatarStageView: View {
   let clip: CanonicalClip?
+  let motionChunk: MotionWireV3.Chunk?
   let speed: PlaybackSpeed
   let isLightSurface: Bool
   let customVrmURL: URL?
+  let cameraYawDegrees: Float
+  let loopMotionV3: Bool
   @Binding var isPlaying: Bool
   @Binding var progress: Double
 
@@ -22,18 +27,24 @@ public struct VRMAvatarStageView: View {
 
   public init(
     clip: CanonicalClip?,
+    motionChunk: MotionWireV3.Chunk? = nil,
     isPlaying: Binding<Bool>,
     speed: PlaybackSpeed,
     progress: Binding<Double>,
     isLightSurface: Bool = false,
-    customVrmURL: URL? = nil
+    customVrmURL: URL? = nil,
+    cameraYawDegrees: Float = 0,
+    loopMotionV3: Bool = true
   ) {
     self.clip = clip
+    self.motionChunk = motionChunk
     self._isPlaying = isPlaying
     self.speed = speed
     self._progress = progress
     self.isLightSurface = isLightSurface
     self.customVrmURL = customVrmURL
+    self.cameraYawDegrees = cameraYawDegrees
+    self.loopMotionV3 = loopMotionV3
   }
 
   public var body: some View {
@@ -47,7 +58,13 @@ public struct VRMAvatarStageView: View {
           controller.installScene(into: &content)
         } update: { _ in
           controller.syncInput(
-            clip: clip, speed: speed, isPlaying: $isPlaying, progress: $progress)
+            clip: clip,
+            motionChunk: motionChunk,
+            speed: speed,
+            cameraYawDegrees: cameraYawDegrees,
+            loopMotionV3: loopMotionV3,
+            isPlaying: $isPlaying,
+            progress: $progress)
         }
         .task(id: customVrmURL?.path ?? "bundled-default") {
           await controller.loadAvatar(customURL: customVrmURL)
@@ -68,13 +85,34 @@ public struct VRMAvatarStageView: View {
       }
     }
     .onChange(of: clip?.id) { _, _ in
-      controller.syncInput(clip: clip, speed: speed, isPlaying: $isPlaying, progress: $progress)
+      controller.syncInput(
+        clip: clip, motionChunk: motionChunk, speed: speed,
+        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
+        isPlaying: $isPlaying, progress: $progress)
+    }
+    .onChange(of: motionChunk?.streamID) { _, _ in
+      controller.syncInput(
+        clip: clip, motionChunk: motionChunk, speed: speed,
+        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
+        isPlaying: $isPlaying, progress: $progress)
+    }
+    .onChange(of: cameraYawDegrees) { _, _ in
+      controller.syncInput(
+        clip: clip, motionChunk: motionChunk, speed: speed,
+        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
+        isPlaying: $isPlaying, progress: $progress)
     }
     .onChange(of: isPlaying) { _, _ in
-      controller.syncInput(clip: clip, speed: speed, isPlaying: $isPlaying, progress: $progress)
+      controller.syncInput(
+        clip: clip, motionChunk: motionChunk, speed: speed,
+        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
+        isPlaying: $isPlaying, progress: $progress)
     }
     .onChange(of: progress) { _, _ in
-      controller.syncInput(clip: clip, speed: speed, isPlaying: $isPlaying, progress: $progress)
+      controller.syncInput(
+        clip: clip, motionChunk: motionChunk, speed: speed,
+        cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
+        isPlaying: $isPlaying, progress: $progress)
     }
   }
 }
@@ -87,21 +125,55 @@ private final class VRMStageController: ObservableObject {
 
   private let stageAnchor = Entity()
   private let avatarRoot = Entity()
+  private var cameraEntity: PerspectiveCamera?
   private var vrmEntity: VRMEntity?
   private var updateSub: EventSubscription?
   private var rig: CapturedRig?
+  private var v3Rig: CapturedV3Rig?
 
   private var clip: CanonicalClip?
+  private var motionChunk: MotionWireV3.Chunk?
   private var speed: PlaybackSpeed = .normal
+  private var cameraYawDegrees: Float = 0
+  private var appliedCameraYawDegrees: Float = .nan
+  private var loopMotionV3 = true
   private var isPlayingBinding: Binding<Bool>?
   private var progressBinding: Binding<Double>?
 
   private var elapsed: TimeInterval = 0
+  private var activeDriver: DriverMode = .v1
+  private var v3LocalProgress: Double = 0
+  private var v3LastSyncedProgress: Double = -1
+  private var v3LastProgressSyncTime: TimeInterval = 0
+  private var v3StreamID: UUID?
+  private var v3RootRef: SIMD3<Float>?
   private var lastRenderedProgress: Double = -1
   private var lastRenderedClipID: String?
   private var loadedKey: String?
-  private let cameraPosition = SIMD3<Float>(0, -0.05, 4.45)
+  private let cameraRadius: Float = 4.45
   private let cameraTarget = SIMD3<Float>(0, -0.05, 0)
+  private var activeCameraPosition = SIMD3<Float>(0, -0.05, 4.45)
+
+  private enum DriverMode { case v1, v3 }
+
+  private static let vrm55HumanoidBone: [HumanoidBone] = [
+    .hips, .spine, .chest, .upperChest, .neck, .head,
+    .leftShoulder, .leftUpperArm, .leftLowerArm, .leftHand,
+    .rightShoulder, .rightUpperArm, .rightLowerArm, .rightHand,
+    .leftUpperLeg, .leftLowerLeg, .leftFoot, .leftToes,
+    .rightUpperLeg, .rightLowerLeg, .rightFoot, .rightToes,
+    .leftEye, .rightEye, .jaw,
+    .leftThumbMetacarpal, .leftThumbProximal, .leftThumbDistal,
+    .leftIndexProximal, .leftIndexIntermediate, .leftIndexDistal,
+    .leftMiddleProximal, .leftMiddleIntermediate, .leftMiddleDistal,
+    .leftRingProximal, .leftRingIntermediate, .leftRingDistal,
+    .leftLittleProximal, .leftLittleIntermediate, .leftLittleDistal,
+    .rightThumbMetacarpal, .rightThumbProximal, .rightThumbDistal,
+    .rightIndexProximal, .rightIndexIntermediate, .rightIndexDistal,
+    .rightMiddleProximal, .rightMiddleIntermediate, .rightMiddleDistal,
+    .rightRingProximal, .rightRingIntermediate, .rightRingDistal,
+    .rightLittleProximal, .rightLittleIntermediate, .rightLittleDistal,
+  ]
 
   private struct BoneRest {
     let entity: Entity
@@ -128,7 +200,27 @@ private final class VRMStageController: ObservableObject {
     let upperArms: [BoneRest?]
     let lowerArms: [BoneRest?]
     let palms: [PalmRest?]
+    let armLengths: MotionRefiner.ArmLengths?
     let allPosedEntities: [Entity]
+  }
+
+  private struct BoundV3Bone {
+    let wireIndex: Int
+    let entity: Entity
+    let restLocal: simd_quatf
+    let preQuat: simd_quatf   // P_j = L_j * W_j^-1 * C_a^-1
+    let postQuat: simd_quatf  // S_j = C_j * W_j
+    let missingAncestors: [Int]
+  }
+
+  private struct CapturedV3Rig {
+    let bound: [BoundV3Bone]
+    let allEntities: [Entity]
+    let hasJawBone: Bool
+    let hipsNode: Entity?
+    let hipsRestPos: SIMD3<Float>
+    let hipsParentStageInv: simd_quatf
+    let hipsRootScale: Float
   }
 
   func installScene(into content: inout RealityViewCameraContent) {
@@ -139,8 +231,9 @@ private final class VRMStageController: ObservableObject {
 
     let camera = PerspectiveCamera()
     camera.camera.fieldOfViewInDegrees = 36
-    camera.look(at: cameraTarget, from: cameraPosition, relativeTo: nil)
+    cameraEntity = camera
     stageAnchor.addChild(camera)
+    updateCameraTransform(force: true)
 
     // Balanced portrait 3-point lighting with controlled specular so skin and dark polo shirt read naturally.
     let lights: [(SIMD3<Float>, UIColor, Float)] = [
@@ -167,16 +260,52 @@ private final class VRMStageController: ObservableObject {
     }
   }
 
+  private func updateCameraTransform(force: Bool = false) {
+    guard let cameraEntity else { return }
+    guard force || abs(appliedCameraYawDegrees - cameraYawDegrees) > 1e-3 else { return }
+    appliedCameraYawDegrees = cameraYawDegrees
+    let rad = cameraYawDegrees * .pi / 180
+    let pos = SIMD3<Float>(
+      sin(rad) * cameraRadius,
+      cameraTarget.y,
+      cos(rad) * cameraRadius
+    )
+    activeCameraPosition = pos
+    cameraEntity.look(at: cameraTarget, from: pos, relativeTo: nil)
+  }
+
   func syncInput(
     clip: CanonicalClip?,
+    motionChunk: MotionWireV3.Chunk?,
     speed: PlaybackSpeed,
+    cameraYawDegrees: Float,
+    loopMotionV3: Bool,
     isPlaying: Binding<Bool>,
     progress: Binding<Double>
   ) {
     self.clip = clip
     self.speed = speed
+    self.cameraYawDegrees = cameraYawDegrees
+    self.loopMotionV3 = loopMotionV3
     self.isPlayingBinding = isPlaying
     self.progressBinding = progress
+    updateCameraTransform()
+
+    if motionChunk?.streamID != v3StreamID || motionChunk?.frames.count != self.motionChunk?.frames.count {
+      self.motionChunk = motionChunk
+      self.v3StreamID = motionChunk?.streamID
+      self.v3RootRef = nil
+      self.v3LocalProgress = progress.wrappedValue
+      self.v3LastSyncedProgress = progress.wrappedValue
+    } else {
+      self.motionChunk = motionChunk
+      // Detect external timeline scrubbing vs our own throttled progress write-back.
+      let boundProgress = progress.wrappedValue
+      if abs(boundProgress - v3LastSyncedProgress) > 0.025 {
+        v3LocalProgress = min(1, max(0, boundProgress))
+        v3LastSyncedProgress = v3LocalProgress
+      }
+    }
   }
 
   func loadAvatar(customURL: URL?) async {
@@ -228,11 +357,14 @@ private final class VRMStageController: ObservableObject {
         direction: simd_normalize(SIMD3<Float>(-1.8, 2.5, 3.2)),
         color: SIMD3<Float>(1.0, 0.95, 0.88),
         ambient: SIMD3<Float>(0.34, 0.36, 0.38))
-      entity.lookAtTarget = .position(cameraPosition)
+      entity.lookAtTarget = .position(activeCameraPosition)
       entity.resetSpringBones()
 
       vrmEntity = entity
+      // Capture both v3 bind-frame rig and legacy v1 rig cleanly in untouched bind T-pose.
+      v3Rig = captureV3Rig(from: entity)
       rig = captureRig(from: entity)
+      v3RootRef = nil
       lastRenderedClipID = nil
       lastRenderedProgress = -1
       isLoading = false
@@ -241,6 +373,104 @@ private final class VRMStageController: ObservableObject {
       isLoading = false
       loadFailed = true
     }
+  }
+
+  /// Captures exact bind-frame `P_j = L_j * W_j^-1 * C_a^-1` and `S_j = C_j * W_j` constants
+  /// across all present humanoid bones, cancelling unposed helper nodes (`LeftFingerBase`/`RightFingerBase`)
+  /// and dynamically calibrating the avatar's thumb bind axis (`45°` on `OpenDeafHuman.vrm`) to canonical `36.87°`.
+  private func captureV3Rig(from entity: VRMEntity) -> CapturedV3Rig {
+    let h = entity.humanoid
+    let ident = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+
+    var present = [Int: Entity]()
+    for i in 0..<55 {
+      if let node = h.node(for: Self.vrm55HumanoidBone[i]) {
+        present[i] = node
+      }
+    }
+
+    var thumbCal = [Int: simd_quatf]()
+    for (isLeft, indices) in [(true, [25, 26, 27]), (false, [40, 41, 42])] {
+      let n0 = present[indices[0]]
+      let n1 = present[indices[1]]
+      let n2 = present[indices[2]]
+      let vec: SIMD3<Float>?
+      if let n0, let n1 {
+        vec = n1.position(relativeTo: stageAnchor) - n0.position(relativeTo: stageAnchor)
+      } else if let n1, let n2 {
+        vec = n2.position(relativeTo: stageAnchor) - n1.position(relativeTo: stageAnchor)
+      } else {
+        vec = nil
+      }
+      if let vec, simd_length_squared(vec) > 1e-8 {
+        let cal = MotionWireV3.thumbCalibrationQuaternion(avatarThumbDir: vec, isLeft: isLeft)
+        for idx in indices { thumbCal[idx] = cal }
+      }
+    }
+
+    var bound = [BoundV3Bone]()
+    bound.reserveCapacity(present.count)
+    for i in 0..<55 {
+      guard let node = present[i] else { continue }
+      var missing = [Int]()
+      var p = MotionWireV3.parentIndices[i]
+      while p >= 0 && present[p] == nil {
+        missing.append(p)
+        p = MotionWireV3.parentIndices[p]
+      }
+      missing.reverse()
+      let L = simd_normalize(node.transform.rotation)
+      let W = simd_normalize(node.orientation(relativeTo: stageAnchor))
+      let Ca = (p >= 0 ? thumbCal[p] : nil) ?? ident
+      let Cj = thumbCal[i] ?? ident
+      let (preQuat, postQuat) = MotionWireV3.prePostBindQuaternions(
+        restLocal: L, restStage: W, parentCal: Ca, boneCal: Cj)
+      bound.append(
+        BoundV3Bone(
+          wireIndex: i,
+          entity: node,
+          restLocal: L,
+          preQuat: preQuat,
+          postQuat: postQuat,
+          missingAncestors: missing))
+    }
+
+    let hipsNode = present[0]
+    let hipsRestPos = hipsNode?.position ?? .zero
+    let hipsParentStageInv: simd_quatf
+    var hipsRootScale: Float = 1.0
+    if let hipsParent = hipsNode?.parent {
+      hipsParentStageInv = simd_normalize(hipsParent.orientation(relativeTo: stageAnchor)).inverse
+      if let lUp = present[7], let rUp = present[11] {
+        let avatarSw = simd_length(
+          lUp.position(relativeTo: hipsParent) - rUp.position(relativeTo: hipsParent))
+        if avatarSw > 1e-4 {
+          hipsRootScale = avatarSw / 0.36
+        }
+      }
+    } else {
+      hipsParentStageInv = ident
+    }
+
+    return CapturedV3Rig(
+      bound: bound,
+      allEntities: bound.map(\.entity),
+      hasJawBone: present[24] != nil,
+      hipsNode: hipsNode,
+      hipsRestPos: hipsRestPos,
+      hipsParentStageInv: hipsParentStageInv,
+      hipsRootScale: hipsRootScale)
+  }
+
+  private func resetV3BonesToBind() {
+    guard let v3Rig else { return }
+    for b in v3Rig.bound {
+      b.entity.transform.rotation = b.restLocal
+    }
+    if let hips = v3Rig.hipsNode {
+      hips.position = v3Rig.hipsRestPos
+    }
+    v3RootRef = nil
   }
 
   private func captureRig(from entity: VRMEntity) -> CapturedRig {
@@ -340,6 +570,20 @@ private final class VRMStageController: ObservableObject {
     let lLo = captureBone(.leftLowerArm, child: .leftHand, fallbackDir: SIMD3(1, 0, 0))
     let rLo = captureBone(.rightLowerArm, child: .rightHand, fallbackDir: SIMD3(-1, 0, 0))
 
+    let measuredArmLengths: MotionRefiner.ArmLengths?
+    if let lu = h.node(for: .leftUpperArm), let ll = h.node(for: .leftLowerArm), let lh = h.node(for: .leftHand),
+      let ru = h.node(for: .rightUpperArm), let rl = h.node(for: .rightLowerArm), let rh = h.node(for: .rightHand)
+    {
+      let lUpLen = simd_length(ll.position(relativeTo: stageAnchor) - lu.position(relativeTo: stageAnchor))
+      let lLoLen = simd_length(lh.position(relativeTo: stageAnchor) - ll.position(relativeTo: stageAnchor))
+      let rUpLen = simd_length(rl.position(relativeTo: stageAnchor) - ru.position(relativeTo: stageAnchor))
+      let rLoLen = simd_length(rh.position(relativeTo: stageAnchor) - rl.position(relativeTo: stageAnchor))
+      measuredArmLengths = MotionRefiner.ArmLengths(
+        leftUpper: lUpLen, leftLower: lLoLen, rightUpper: rUpLen, rightLower: rLoLen)
+    } else {
+      measuredArmLengths = nil
+    }
+
     return CapturedRig(
       availableExpressions: Set(entity.availableExpressions.map(\.key)),
       hips: hips,
@@ -351,11 +595,37 @@ private final class VRMStageController: ObservableObject {
       upperArms: [lUp, rUp],
       lowerArms: [lLo, rLo],
       palms: [capturePalm(left: true), capturePalm(left: false)],
+      armLengths: measuredArmLengths,
       allPosedEntities: posed)
   }
 
   private func stepFrame(dt: TimeInterval) {
     elapsed += max(0, dt)
+    if let motionChunk, !motionChunk.frames.isEmpty {
+      let duration = Double(motionChunk.frames.count) / Double(MotionWireV3.fps)
+      if duration > 0, isPlayingBinding?.wrappedValue == true {
+        let next = v3LocalProgress + dt * speed.rawValue / duration
+        if next >= 1.0 {
+          if loopMotionV3 {
+            v3LocalProgress = next.truncatingRemainder(dividingBy: 1.0)
+          } else {
+            v3LocalProgress = 1.0
+            isPlayingBinding?.wrappedValue = false
+          }
+        } else {
+          v3LocalProgress = next
+        }
+        // Decouple 60 Hz RealityKit stepping from SwiftUI @Binding redraws (sync UI scrubber at ~20 Hz).
+        if elapsed - v3LastProgressSyncTime >= 0.05 || !loopMotionV3 && v3LocalProgress >= 1.0 {
+          v3LastProgressSyncTime = elapsed
+          v3LastSyncedProgress = v3LocalProgress
+          progressBinding?.wrappedValue = v3LocalProgress
+        }
+      }
+      applyMotionV3Pose(chunk: motionChunk, progress: v3LocalProgress, dt: dt)
+      return
+    }
+
     if let clip, clip.durationSeconds > 0, isPlayingBinding?.wrappedValue == true {
       let current = progressBinding?.wrappedValue ?? 0
       let next = min(1, current + dt * speed.rawValue / clip.durationSeconds)
@@ -367,16 +637,171 @@ private final class VRMStageController: ObservableObject {
     applyCurrentPose(dt: dt)
   }
 
+  private func applyMotionV3Pose(chunk: MotionWireV3.Chunk, progress: Double, dt: TimeInterval) {
+    guard let entity = vrmEntity, let v3Rig, let rig, !chunk.frames.isEmpty else { return }
+    if activeDriver != .v3 {
+      activeDriver = .v3
+      resetV3BonesToBind()
+    }
+
+    let clamped = min(1.0, max(0.0, progress))
+    let exactPos = clamped * Double(max(0, chunk.frames.count - 1))
+    let i0 = Int(floor(exactPos))
+    let i1 = min(i0 + 1, chunk.frames.count - 1)
+    let frac = exactPos - Double(i0)
+    let frame =
+      frac > 1e-6
+      ? MotionWireV3.interpolateFrame(chunk.frames[i0], chunk.frames[i1], t: frac)
+      : chunk.frames[i0]
+
+    let ident = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    var D = [simd_quatf](repeating: ident, count: 55)
+    for i in 0..<55 where (frame.boneMask & (UInt64(1) << i)) != 0 {
+      if let mat = try? frame.rotations[i].matrix() {
+        let fmat = simd_float3x3(
+          SIMD3<Float>(mat.columns.0),
+          SIMD3<Float>(mat.columns.1),
+          SIMD3<Float>(mat.columns.2))
+        D[i] = simd_normalize(simd_quatf(fmat))
+      }
+    }
+
+    // 50/50 forearm pronation/supination twist distribution on (leftLowerArm=8, leftHand=9) & (12, 13).
+    for (loIdx, handIdx) in [(8, 9), (12, 13)] {
+      guard (frame.boneMask & (UInt64(1) << loIdx)) != 0,
+            (frame.boneMask & (UInt64(1) << handIdx)) != 0
+      else { continue }
+      let split = MotionWireV3.splitForearmTwist(lower: D[loIdx], hand: D[handIdx], alpha: 0.5)
+      D[loIdx] = split.lower
+      D[handIdx] = split.hand
+    }
+
+    // Single eye-gaze ownership: disable automatic lookAtTarget when eye bone bits 22..23 are valid.
+    let eyesObserved = ((frame.boneMask >> 22) & 0x3) != 0
+    entity.lookAtTarget = eyesObserved ? nil : .position(activeCameraPosition)
+    if eyesObserved {
+      if (frame.boneMask & (UInt64(1) << 22)) != 0 { D[22] = MotionWireV3.clampEyeDelta(D[22]) }
+      if (frame.boneMask & (UInt64(1) << 23)) != 0 { D[23] = MotionWireV3.clampEyeDelta(D[23]) }
+    }
+
+    // Hips root translation scaled by avatarShoulderWidth / 0.36 relative to first observed root.
+    if let hips = v3Rig.hipsNode, (frame.boneMask & 1) != 0 {
+      if v3RootRef == nil { v3RootRef = frame.root }
+      if let ref = v3RootRef {
+        let deltaWorld = (frame.root - ref) * v3Rig.hipsRootScale
+        hips.position = v3Rig.hipsRestPos + v3Rig.hipsParentStageInv.act(deltaWorld)
+      }
+    }
+
+    // Direct bind-frame retargeting: Q_local,j = normalize(P_j * D_j^eff * S_j).
+    for b in v3Rig.bound {
+      if !eyesObserved && (b.wireIndex == 22 || b.wireIndex == 23) {
+        b.entity.transform.rotation = b.restLocal
+        continue
+      }
+      var dEff = ident
+      for m in b.missingAncestors { dEff = dEff * D[m] }
+      dEff = dEff * D[b.wireIndex]
+      b.entity.transform.rotation = simd_normalize(b.preQuat * dEff * b.postQuat)
+    }
+
+    applyExpressionsV3(
+      on: entity,
+      frame: frame,
+      jawDelta: D[24],
+      hasJawBone: v3Rig.hasJawBone,
+      eyesObserved: eyesObserved,
+      available: rig.availableExpressions)
+    entity.invalidateSkinPose(for: v3Rig.allEntities)
+    entity.update(deltaTime: dt)
+  }
+
+  private func applyExpressionsV3(
+    on entity: VRMEntity,
+    frame: MotionWireV3.Frame,
+    jawDelta: simd_quatf,
+    hasJawBone: Bool,
+    eyesObserved: Bool,
+    available: Set<ExpressionKey>
+  ) {
+    var weights = [ExpressionKey: CGFloat]()
+    let blinkCycle = elapsed.truncatingRemainder(dividingBy: 3.8)
+    let autoBlink: Float = blinkCycle < 0.14 ? sin(Float(blinkCycle / 0.14) * .pi) : 0
+
+    var arkit = [String: Float](minimumCapacity: arkitBlendshapeNames.count)
+    for (i, name) in arkitBlendshapeNames.enumerated() {
+      let obs = (frame.faceMask & (UInt64(1) << i)) != 0
+      var w: Float = obs ? Float(min(1, max(0, frame.face[i]))) : 0
+      // Single blink ownership: synthesize autoBlink ONLY when the eyeBlink channel is unobserved.
+      if !obs && (i == 8 || i == 9) {
+        w = autoBlink
+      }
+      arkit[name] = w
+    }
+
+    // Missing jaw bone fallback: project observed jaw delta (bit 24) into jawOpen/jawLeft/jawRight.
+    let jawObserved = (frame.boneMask & (UInt64(1) << 24)) != 0
+    if !hasJawBone && jawObserved {
+      let fb = MotionWireV3.jawFallbackWeights(from: jawDelta)
+      arkit["jawOpen"] = max(arkit["jawOpen"] ?? 0, fb.jawOpen)
+      arkit["jawLeft"] = max(arkit["jawLeft"] ?? 0, fb.jawLeft)
+      arkit["jawRight"] = max(arkit["jawRight"] ?? 0, fb.jawRight)
+    }
+
+    for (name, w) in arkit {
+      let key = ExpressionKey.custom(name)
+      if available.contains(key) {
+        weights[key] = CGFloat(min(1, max(0, w)))
+      }
+    }
+
+    // Suppress VRM gaze presets when eye bones own gaze so eye rotation is never double-applied.
+    if eyesObserved {
+      for preset: ExpressionPreset in [.lookUp, .lookDown, .lookLeft, .lookRight] {
+        let key = ExpressionKey.preset(preset)
+        if available.contains(key) { weights[key] = 0 }
+      }
+    }
+
+    // Preset fallbacks only when the corresponding custom ARKit channel is absent on the VRM.
+    let presetFallbacks: [(ExpressionPreset, [String], Float)] = [
+      (.blinkLeft, ["eyeBlinkLeft"], arkit["eyeBlinkLeft"] ?? 0),
+      (.blinkRight, ["eyeBlinkRight"], arkit["eyeBlinkRight"] ?? 0),
+      (.aa, ["jawOpen"], (arkit["jawOpen"] ?? 0) * 0.75),
+      (.ou, ["mouthPucker"], (arkit["mouthPucker"] ?? 0) * 0.7),
+      (
+        .happy, ["mouthSmileLeft", "mouthSmileRight"],
+        ((arkit["mouthSmileLeft"] ?? 0) + (arkit["mouthSmileRight"] ?? 0)) * 0.5
+      ),
+      (.surprised, ["browInnerUp"], arkit["browInnerUp"] ?? 0),
+      (
+        .angry, ["browDownLeft", "browDownRight"],
+        ((arkit["browDownLeft"] ?? 0) + (arkit["browDownRight"] ?? 0)) * 0.5
+      ),
+    ]
+    for (preset, arkitNames, val) in presetFallbacks {
+      let key = ExpressionKey.preset(preset)
+      guard available.contains(key) else { continue }
+      let drivenByCustom = arkitNames.contains { available.contains(.custom($0)) }
+      if !drivenByCustom {
+        weights[key] = CGFloat(min(1, max(0, val)))
+      }
+    }
+
+    if !weights.isEmpty {
+      entity.setExpressions(weights)
+    }
+  }
+
   private func applyCurrentPose(dt: TimeInterval) {
     guard let entity = vrmEntity, let rig else { return }
+    if activeDriver != .v1 {
+      activeDriver = .v1
+      resetV3BonesToBind()
+    }
     let activeClip = clip ?? StarterClips.hello
     let pVal = clip == nil ? 0 : (progressBinding?.wrappedValue ?? 0)
-    // Skip expensive bone retargeting when static pose hasn't changed, keeping breathing/blink light.
     let timeMs = pVal * activeClip.durationSeconds * 1000
-    let needsRetarget =
-      lastRenderedClipID != activeClip.id || abs(lastRenderedProgress - pVal) > 1e-5
-      || (isPlayingBinding?.wrappedValue == true)
-    _ = needsRetarget
     lastRenderedClipID = activeClip.id
     lastRenderedProgress = pVal
 
@@ -384,7 +809,7 @@ private final class VRMStageController: ObservableObject {
       let frame = CanonicalPoseMath.interpolatePose(clip: activeClip, timeMs: timeMs),
       let rawPose = CanonicalPoseMath.rigPose(frame: frame, clip: activeClip)
     else { return }
-    let pose = MotionRefiner.enforceBiomechanics(rawPose)
+    let pose = MotionRefiner.enforceBiomechanics(rawPose, armLengths: rig.armLengths)
     let b = pose.body
 
     // 1. Living breathing & subtle upper-body lean/twist toward active signing hand.
@@ -456,7 +881,7 @@ private final class VRMStageController: ObservableObject {
 
     // 4. ARKit 52 + VRM expressions + natural spontaneous blink.
     applyExpressions(on: entity, frame: frame, face: pose.face, available: rig.availableExpressions)
-    entity.lookAtTarget = .position(cameraPosition)
+    entity.lookAtTarget = .position(activeCameraPosition)
     entity.invalidateSkinPose(for: rig.allPosedEntities)
     entity.update(deltaTime: dt)
   }
