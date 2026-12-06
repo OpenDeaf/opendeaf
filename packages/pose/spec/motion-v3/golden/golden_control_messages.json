@@ -1,0 +1,51 @@
+[
+  {
+    "schema_id": "opendeaf.motion.v3",
+    "stream_id": "00112233-4455-4677-8899-aabbccddeeff",
+    "type": "start",
+    "rig_id": "opensign.vrm55.v1",
+    "rig_hash": "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de",
+    "fps": 30,
+    "t0_us": 1700000000012345,
+    "metadata_revision": 0
+  },
+  {
+    "schema_id": "opendeaf.motion.v3",
+    "stream_id": "00112233-4455-4677-8899-aabbccddeeff",
+    "type": "loci",
+    "metadata_revision": 258,
+    "anchors": {
+      "LOC_L": [
+        0.25,
+        1.24,
+        0.4
+      ],
+      "LOC_R": [
+        -0.23,
+        1.18,
+        0.41
+      ]
+    },
+    "source_span_ids": [
+      "pdf:wfa:p3:clause-2"
+    ]
+  },
+  {
+    "schema_id": "opendeaf.motion.v3",
+    "stream_id": "00112233-4455-4677-8899-aabbccddeeff",
+    "type": "loci",
+    "metadata_revision": 259,
+    "anchors": {
+      "LOC_L": null,
+      "LOC_R": [
+        -0.15,
+        1.22,
+        0.3
+      ]
+    },
+    "source_span_ids": [
+      "pdf:wfa:p3:clause-3",
+      "video:demo:8200-9100ms"
+    ]
+  }
+]

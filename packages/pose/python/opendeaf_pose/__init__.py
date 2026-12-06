@@ -1,5 +1,7 @@
-"""OpenDeaf Canonical 24 FPS Pose Contract (`opendeaf.pose.v1`) — Python bindings."""
+"""OpenDeaf pose v1 and motion v3 contracts — Python bindings."""
 
+from . import motion_v3
+from .motion_v3 import MotionChunk, MotionFrame, pack_chunk, unpack_chunk
 from .schema import (
     ARKIT_BLENDSHAPE_NAMES,
     BODY_DIM,
@@ -37,6 +39,11 @@ from .normalize import (
 from .filter import one_euro_smooth_array, resample_sequence
 
 __all__ = [
+    "motion_v3",
+    "MotionChunk",
+    "MotionFrame",
+    "pack_chunk",
+    "unpack_chunk",
     "ARKIT_BLENDSHAPE_NAMES",
     "BODY_DIM",
     "BODY_JOINT_NAMES",
