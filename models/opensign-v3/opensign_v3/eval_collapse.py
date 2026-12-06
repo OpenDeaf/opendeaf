@@ -73,11 +73,14 @@ def evaluate_caption_intervention(
     anchor_latents: torch.Tensor | None = None, anchor_mask: torch.Tensor | None = None,
     vae: MotionVAE | None = None, embed_motion: Callable[[CFMSampleOutput], torch.Tensor] | None = None,
     minimal_pair_targets: dict[str, torch.Tensor] | None = None,
+    require_equal_length: bool = True,
     num_steps: int = 8, seed: int = 0, velocity_std: float = 1.0, faithfulness_threshold: float = 0.90,
 ) -> dict[str, float | bool]:
     """Swap only the caption. Report fixed-state diagnostics and rollout faithfulness.
 
     Supply distinct captions in equal-token-length groups or curated foil indices.
+    require_equal_length=False explicitly permits unmatched-length curated foils.
+    mean_l2_separation compares true and foil motion embeddings at identical noise.
     nll_shift is foil minus true Gaussian velocity NLL per observed coordinate at
     the supplied fixed standard deviation. It is a flow-regression diagnostic.
     Faithfulness compares the true-caption rollout with paired and deranged ground
@@ -101,7 +104,7 @@ def evaluate_caption_intervention(
     foil = (_derange_groups(lengths, rng) if foil_indices is None else foil_indices).to(device)
     rows = torch.arange(batch, device=device)
     if (foil.dtype != torch.long or not torch.equal(foil.sort().values, rows)
-            or (foil == rows).any() or not torch.equal(lengths, lengths[foil])):
+            or (foil == rows).any() or (require_equal_length and not torch.equal(lengths, lengths[foil]))):
         raise ValueError("Foils must derange the batch and preserve caption length")
     if any(torch.equal(cond_tokens[i][valid[i]], cond_tokens[j][valid[j]]) for i, j in enumerate(foil.tolist())):
         raise ValueError("Foils must contain a different caption")
@@ -170,8 +173,12 @@ def evaluate_caption_intervention(
         true_error = mse_per_clip(a - target_velocity)
         foil_error = mse_per_clip(b - target_velocity)
         true_motion = rollout(cond_tokens, valid)
-        ratio = target_faithfulness_ratio(encode(true_motion), encode(target_motion), shuffled_gt)
+        foil_motion = rollout(cond_tokens[foil], valid[foil])
+        true_embedding = encode(true_motion)
+        ratio = target_faithfulness_ratio(true_embedding, encode(target_motion), shuffled_gt)
+        separation = (true_embedding - encode(foil_motion)).float().norm(dim=-1).mean()
         metrics = {
+            "mean_l2_separation": separation.item(),
             "velocity_shift_rms": mse_per_clip(a - b).mean().sqrt().item(),
             "nll_shift": ((foil_error - true_error).mean() / (2 * velocity_std ** 2)).item(),
             "velocity_win_rate": (foil_error > true_error).float().mean().item(),
@@ -186,7 +193,6 @@ def evaluate_caption_intervention(
                 return distances[mask].mean()
 
             true = _geometry(true_motion)
-            foil_motion = rollout(cond_tokens[foil], valid[foil])
             swapped = _geometry(foil_motion)
             null = _geometry(rollout(cond_tokens, empty))
             resampled = _geometry(rollout(cond_tokens, valid, seed + 1))

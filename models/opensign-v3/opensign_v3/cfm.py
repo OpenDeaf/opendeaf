@@ -80,6 +80,8 @@ class CFMConfig:
     caption_dropout_prob: float = 0.10
     latent_part_dims: tuple[int, int, int, int] | None = None
 
+    pair_embedding_dim: int | None = None  # Training-only projection into frozen caption space
+
     @property
     def state_in_dim(self) -> int:
         if self.mode == "euclidean_fk":
@@ -473,6 +475,8 @@ class ChunkFlowMatchingHead(nn.Module):
             nn.Linear(D, 2 * D),
         )
         self.out_proj = nn.Linear(D, c.velocity_out_dim)
+        self.pair_projection = (nn.Linear(c.velocity_out_dim, c.pair_embedding_dim, bias=False)
+                                if c.pair_embedding_dim is not None else None)
         with torch.no_grad():
             self.final_adaLN[1].weight.zero_()
             self.final_adaLN[1].bias.zero_()
@@ -682,6 +686,7 @@ class ChunkFlowMatchingHead(nn.Module):
         pair_projection: nn.Module | None = None,
         pair_representation: Literal["velocity", "latent"] = "velocity",
         pair_target_embeddings: torch.Tensor | None = None,
+        return_teacher: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Compute C1 or C2 flow matching and optional paired-caption supervision.
 
@@ -805,6 +810,8 @@ class ChunkFlowMatchingHead(nn.Module):
 
             fm_elem = (v_hat - u_t).pow(2).mean(dim=-1)  # [B, T]
             fm_loss = (fm_elem * fmask).sum() / fmask.sum().clamp(min=1.0)
+            if return_teacher:
+                losses.update(state_t=z_t, t=t, target_velocity=u_t)
             losses["fm_loss"] = fm_loss
             total = fm_loss + duration_loss_weight * dur_loss
 
@@ -861,6 +868,8 @@ class ChunkFlowMatchingHead(nn.Module):
         u_f = f1 - f0
 
         x_t = pack_flat_frame(r_t, matrix_to_rot6d(R_t), f_t)
+        if return_teacher:
+            losses.update(state_t=x_t, t=t, target_velocity=torch.cat((u_r, omega_target.flatten(-2), u_f), -1))
         v_hat = predict_true(x_t)
         v_r_hat, omega_hat, v_f_hat = self._split_tangent_velocity(v_hat)
 

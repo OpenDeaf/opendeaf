@@ -19,6 +19,7 @@ from .cfm import (
     make_tapered_stroke_mask,
     sinusoidal_embedding,
 )
+from .dataset import OD3MShardDataset, collate_od3m_batch, make_derangement_pair_indices
 from .losses import (
     MotionLossWeights,
     OpenSignMotionLoss,
@@ -95,7 +96,22 @@ from .vae import (
     build_chunk_causal_mask,
 )
 
+def __getattr__(name):
+    if name == "OpenSignV3Engine":
+        from .inference import OpenSignV3Engine
+        return OpenSignV3Engine
+    if name == "build_embedding_cache":
+        from .cache_embeddings import build_embedding_cache
+        return build_embedding_cache
+    raise AttributeError(name)
+
+
 __all__ = [
+    "OpenSignV3Engine",
+    "OD3MShardDataset",
+    "collate_od3m_batch",
+    "make_derangement_pair_indices",
+    "build_embedding_cache",
     # Rig & kinematics
     "AnatomicalHand21Decoder",
     "LEFT_FINGERTIP_OFFSETS_M",

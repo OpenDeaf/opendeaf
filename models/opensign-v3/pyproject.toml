@@ -11,9 +11,11 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "torch>=2.4.0",
     "pyyaml>=6.0.2",
+    "safetensors>=0.4.5",
 ]
 
 [project.optional-dependencies]
+hf = ["transformers>=4.51"]
 dev = [
     "pytest>=8.3.0",
 ]
@@ -24,5 +26,5 @@ include = ["opensign_v3*"]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
-pythonpath = ["."]
+pythonpath = [".", "../../packages/pose/python", "../../data/lifting-3d"]
 testpaths = ["tests"]
