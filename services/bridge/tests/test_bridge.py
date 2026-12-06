@@ -637,6 +637,157 @@ def test_neural_endpoints_safety_wall_and_confirmation_invariants(monkeypatch, t
     assert h_cfg["neural_max_slt_frames"] == 600
 
 
+@pytest.fixture
+def checkpoint_runtime(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+    from opendeaf_bilm import OpenDeafVocabSpec, train_bilm
+    from opendeaf_bridge.neural_runtime import NeuralSignRuntime
+    from opendeaf_tokenizer import PartAwareFSQVAE
+
+    tokenizer_ckpt = tmp_path / "pose.safetensors"
+    adapter_ckpt = tmp_path / "adapter.safetensors"
+    adapter_ckpt.touch()
+    vocab = OpenDeafVocabSpec(base_vocab_size=512)
+    prompts = {"slg": [], "slt": []}
+    part_ids = torch.zeros((1, 1), dtype=torch.long)
+
+    def generate_sign_tokens(prompt_ids, **kwargs):
+        prompts["slg"].append(prompt_ids.tolist()[0])
+        return SimpleNamespace(body_ids=part_ids, lh_ids=part_ids, rh_ids=part_ids, face_ids=part_ids)
+
+    def generate_text_from_sign(latents, prompt_ids, **kwargs):
+        prompts["slt"].append(prompt_ids.tolist()[0])
+        return SimpleNamespace(token_ids=torch.tensor([[73, 106, 257]]), confidence=torch.ones(1))
+
+
+    class PoseTokenizer:
+        def eval(self):
+            return self
+
+        def parameters(self):
+            return ()
+
+        def decode_indices(self, *parts):
+            return torch.full((1, 4, 356), 0.25)
+
+        def encode(self, features):
+            return SimpleNamespace(concat_codes=lambda: torch.zeros((1, 1, 16)))
+
+    class BiLM:
+        def __init__(self, adapter_meta):
+            self.adapter_meta = adapter_meta
+            self.vocab = vocab
+            self.generate_sign_tokens = generate_sign_tokens
+            self.generate_text_from_sign = generate_text_from_sign
+
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+        def load_adapter_checkpoint(self, path, *, strict):
+            assert strict
+            return self.adapter_meta
+
+    monkeypatch.setattr(PartAwareFSQVAE, "load_checkpoint", lambda *args, **kwargs: PoseTokenizer())
+    monkeypatch.setattr(train_bilm.AutoTokenizer, "from_pretrained", lambda *args: None)
+    def load(tokenizer_meta, adapter_meta, **options):
+        save_file(
+            {"unused": torch.zeros(1)}, str(tokenizer_ckpt),
+            metadata={"extra_json": json.dumps(tokenizer_meta)},
+        )
+        monkeypatch.setattr(train_bilm, "build_model_from_config", lambda *args, **kwargs: BiLM(adapter_meta))
+        runtime = NeuralSignRuntime(
+            tokenizer_ckpt=tokenizer_ckpt, bilm_adapter=adapter_ckpt, device="cpu", **options,
+        )
+        monkeypatch.setattr(main, "get_neural_runtime", lambda: runtime)
+        return vocab, prompts
+
+    return load
+
+
+@pytest.mark.parametrize(
+    ("tokenizer_meta", "adapter_meta", "verified", "has_arkit_face"),
+    [
+        ({}, {}, False, False),
+        ({"has_arkit_face": True}, {"has_arkit_face": True}, False, True),
+        ({"has_arkit_face": True}, {}, False, False),
+        ({}, {"has_arkit_face": True}, False, False),
+        ({"has_arkit_face": False}, {"has_arkit_face": True}, False, False),
+        ({"has_arkit_face": True}, {"nmm_mode": "full"}, False, False),
+        ({}, {}, True, True),
+        ({"has_arkit_face": False}, {}, True, False),
+        ({"has_arkit_face": True}, {"nmm_mode": "2d_only"}, True, False),
+    ],
+)
+def test_neural_slg_uses_checkpoint_nmm_capability(
+    checkpoint_runtime, tokenizer_meta, adapter_meta, verified, has_arkit_face,
+):
+    vocab, prompts = checkpoint_runtime(tokenizer_meta, adapter_meta, verified_legacy_arkit=verified)
+    result = client.post("/api/neural-slg", json={"text": "we eat dinner at home"}).json()
+    assert result["status"] == "ok" and result["has_arkit_face"] is has_arkit_face
+    assert prompts["slg"][0][0] == vocab.text_lang_id("zh-Hant")
+    assert prompts["slg"][0][2] == vocab.token_to_id("<|nmm:full|>" if has_arkit_face else "<|nmm:2d_only|>")
+    first_frame = result["frames"][0]
+    assert first_frame[294:346] == [0.25 if has_arkit_face else 0.0] * 52
+    assert first_frame[293] == first_frame[346] == 0.25
+
+
+
+@pytest.mark.parametrize(("profile", "language", "script", "expected"), [
+    ("gb10_v2_legacy", "hksl", "zh-Hant-HK", "yue"),
+    ("gb10_v2_legacy", "hksl", "ZH-hant-hk", "yue"),
+    ("gb10_v2_legacy", "hksl", "yue", "yue"),
+    ("gb10_v2_legacy", "hksl", "zh-Hans", "zh-Hans"),
+    ("gb10_v2_legacy", "hksl", "en", "en"),
+    ("gb10_v2_legacy", "csl", "zh-Hant-HK", "zh-Hant"),
+    ("strict", "hksl", "zh-Hant-HK", "zh-Hant"),
+    ("strict", "hksl", "yue", "yue"),
+])
+def test_neural_endpoints_capture_script_prompt(checkpoint_runtime, profile, language, script, expected):
+    vocab, prompts = checkpoint_runtime({}, {}, prompt_profile=profile)
+    assert vocab.text_lang_id("zh-Hant-HK") != vocab.text_lang_id("yue")
+    request = {"sign_language": language, "written_script": script}
+    slg = client.post("/api/neural-slg", json={
+        **request, "text": "我哋喺屋企食飯", "nmm_tags": [],
+        "max_sign_steps": 36, "min_sign_steps": 6,
+    }).json()
+    slt = client.post("/api/neural-slt", json={
+        **request, "features": [[0.0] * 356] * 8, "has_arkit_face": False,
+    }).json()
+    assert slg["status"] == slt["status"] == "ok"
+    assert slg["written_script"] == slt["written_script"] == script
+    assert prompts["slg"][0][0] == prompts["slt"][0][1] == vocab.text_lang_id(expected)
+
+
+def test_legacy_prompt_uses_unrestricted_effective_language(checkpoint_runtime):
+    vocab, prompts = checkpoint_runtime({}, {}, prompt_profile="gb10_v2_legacy")
+    response = client.post("/api/neural-slg", json={
+        "text": "我哋喺屋企食飯", "sign_language": "family", "written_script": "zh-Hant-HK",
+        "unrestricted": True, "nmm_tags": [],
+    }).json()
+    assert response["status"] == "ok"
+    assert response["sign_language"] == "hksl" and response["written_script"] == "zh-Hant-HK"
+    assert prompts["slg"][0][0] == vocab.text_lang_id("yue")
+
+
+def test_prompt_profile_invalidates_runtime_cache(monkeypatch):
+    from opendeaf_bridge.neural_runtime import get_neural_runtime
+
+    monkeypatch.setenv("OPENDEAF_NEURAL_TOKENIZER_CKPT", "pose.safetensors")
+    monkeypatch.setenv("OPENDEAF_NEURAL_BILM_ADAPTER", "bilm.safetensors")
+    monkeypatch.delenv("OPENDEAF_NEURAL_PROMPT_PROFILE", raising=False)
+    strict = get_neural_runtime()
+    assert strict.prompt_profile == "strict"
+    assert get_neural_runtime() is strict
+    monkeypatch.setenv("OPENDEAF_NEURAL_PROMPT_PROFILE", "gb10_v2_legacy")
+    legacy = get_neural_runtime()
+    assert legacy is not strict and legacy.prompt_profile == "gb10_v2_legacy"
+
 def test_bridge_imports_without_torch_and_bounds_neural_concurrency(monkeypatch, tmp_path):
     import asyncio
     import os

@@ -518,6 +518,7 @@ async def neural_slg(req: NeuralSLGRequest, request: Request):
         "is_high_stakes": False,
         "backend": "opendeaf-bilm",
         **out,
+        "written_script": req.written_script,
     }
 
 
@@ -602,6 +603,7 @@ async def neural_slt(req: NeuralSLTRequest, request: Request):
     text = str(out.get("text", ""))
     return {
         **out,
+        "written_script": req.written_script,
         "requires_signer_confirmation": True,
         "is_high_stakes": is_high_stakes_text(text) if text else False,
         "backend": "opendeaf-bilm",

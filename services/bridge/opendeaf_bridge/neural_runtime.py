@@ -6,9 +6,11 @@ Keeps heavy ML imports (`torch`, `numpy`, `transformers`) strictly lazy so a
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -46,11 +48,25 @@ def neural_config() -> dict[str, str] | None:
         "bilm_adapter": bilm_adapter,
         "backbone": os.getenv("OPENDEAF_NEURAL_BACKBONE", "Qwen/Qwen3-4B").strip() or "Qwen/Qwen3-4B",
         "device": os.getenv("OPENDEAF_NEURAL_DEVICE", "auto").strip() or "auto",
+        "prompt_profile": os.getenv("OPENDEAF_NEURAL_PROMPT_PROFILE", "").strip() or "strict",
+        "verified_legacy_arkit": os.getenv("OPENDEAF_NEURAL_VERIFIED_LEGACY_ARKIT", "").strip(),
     }
 
 
 def neural_backend() -> str:
     return "opendeaf-bilm" if neural_config() is not None else "unconfigured"
+
+
+def _arkit_capability(*sources: Any) -> bool | None:
+    """Read supervised facial capability, giving any explicit opt-out precedence."""
+    supported = False
+    for source in sources:
+        get = source.get if isinstance(source, Mapping) else lambda key: getattr(source, key, None)
+        flag = get("has_arkit_face")
+        if flag is False or get("nmm_mode") in ("2d_only", "<|nmm:2d_only|>"):
+            return False
+        supported |= flag is True
+    return True if supported else None
 
 
 class NeuralSignRuntime:
@@ -63,11 +79,18 @@ class NeuralSignRuntime:
         bilm_adapter: str | Path,
         backbone: str = "Qwen/Qwen3-4B",
         device: str = "auto",
+        prompt_profile: str = "strict",
+        verified_legacy_arkit: bool = False,
     ) -> None:
         self.tokenizer_ckpt = Path(tokenizer_ckpt)
         self.bilm_adapter = Path(bilm_adapter)
         self.backbone_name = backbone
         self.requested_device = device
+        if prompt_profile not in ("strict", "gb10_v2_legacy"):
+            raise ValueError(f"Unknown neural prompt profile: {prompt_profile!r}")
+        self.prompt_profile = prompt_profile
+        # Set only when supervision of this exact legacy checkpoint pair has been verified.
+        self.verified_legacy_arkit = verified_legacy_arkit
 
         self._lock = threading.Lock()
         self._loaded = False
@@ -76,6 +99,16 @@ class NeuralSignRuntime:
         self._bilm: Any = None
         self._hf_tok: Any = None
         self._use_bf16 = False
+        self._has_arkit_face = False
+
+    def _text_lang_id(self, vocab: Any, sign_language: str, written_script: str) -> int:
+        if (
+            self.prompt_profile == "gb10_v2_legacy"
+            and sign_language == "hksl"
+            and written_script.strip().lower() == "zh-hant-hk"
+        ):
+            return vocab.text_lang_id("yue")
+        return vocab.text_lang_id(written_script)
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -86,6 +119,7 @@ class NeuralSignRuntime:
             raise FileNotFoundError(f"Neural BiLM adapter checkpoint not found: {self.bilm_adapter}")
 
         import torch
+        from safetensors import safe_open
         from transformers import AutoTokenizer
         from opendeaf_bilm.train_bilm import build_model_from_config, select_device
         from opendeaf_tokenizer import PartAwareFSQVAE
@@ -101,6 +135,14 @@ class NeuralSignRuntime:
         }
         hf_tok = AutoTokenizer.from_pretrained(self.backbone_name)
         pose_tok = PartAwareFSQVAE.load_checkpoint(self.tokenizer_ckpt, map_location=dev).eval()
+        with safe_open(str(self.tokenizer_ckpt), framework="pt", device="cpu") as checkpoint:
+            tokenizer_meta = checkpoint.metadata() or {}
+        tokenizer_arkit = _arkit_capability(
+            json.loads(tokenizer_meta.get("extra_json", "{}")),
+            tokenizer_meta,
+            pose_tok,
+            getattr(pose_tok, "config", None),
+        )
         for p in pose_tok.parameters():
             p.requires_grad_(False)
 
@@ -110,7 +152,10 @@ class NeuralSignRuntime:
             backbone_override=self.backbone_name,
             gradient_checkpointing=False,
         ).to(dev)
-        bilm.load_adapter_checkpoint(self.bilm_adapter, strict=True)
+        adapter_meta = bilm.load_adapter_checkpoint(self.bilm_adapter, strict=True)
+        adapter_arkit = _arkit_capability(
+            adapter_meta, adapter_meta.get("config"), bilm, getattr(bilm, "config", None)
+        )
         bilm.eval()
 
         self._device = dev
@@ -118,6 +163,10 @@ class NeuralSignRuntime:
         self._hf_tok = hf_tok
         self._pose_tok = pose_tok
         self._bilm = bilm
+        capabilities = (tokenizer_arkit, adapter_arkit)
+        self._has_arkit_face = False not in capabilities and (
+            all(flag is True for flag in capabilities) or self.verified_legacy_arkit
+        )
         self._loaded = True
 
     def generate_slg(
@@ -145,12 +194,13 @@ class NeuralSignRuntime:
             import numpy as np
             import torch
             from opendeaf_bilm.train_bilm import _encode_text_ids
+            from opendeaf_pose import FACE_SLICE, NUM_ARKIT_BLENDSHAPES, NUM_FACE_RATIOS
 
             assert self._device is not None and self._bilm is not None and self._pose_tok is not None
             vocab = self._bilm.vocab
             if sign_lang not in vocab.sign_languages:
                 raise UnsupportedSignLanguageError(f"Sign language {sign_lang!r} missing from model vocabulary.")
-            nmm_tok = vocab.token_to_id("<|nmm:2d_only|>")
+            nmm_tok = vocab.token_to_id("<|nmm:full|>" if self._has_arkit_face else "<|nmm:2d_only|>")
 
             prompt_text = f"{' '.join(nmm_tags)} {text}".strip() if nmm_tags else text.strip()
             text_ids = _encode_text_ids(
@@ -167,7 +217,7 @@ class NeuralSignRuntime:
             prompt_ids = torch.tensor(
                 [
                     [
-                        vocab.text_lang_id(written_script),
+                        self._text_lang_id(vocab, sign_lang, written_script),
                         vocab.sign_lang_id(sign_lang),
                         nmm_tok,
                         *text_ids,
@@ -201,10 +251,15 @@ class NeuralSignRuntime:
                 )
 
             poses = torch.clamp(torch.nan_to_num(decoded[0].float(), nan=0.0, posinf=5.0, neginf=-5.0), -5.0, 5.0)
+            if not self._has_arkit_face:
+                # A legacy decoder can emit unused blendshape channels even for 2D-only training.
+                arkit_start = FACE_SLICE.stop - NUM_FACE_RATIOS - NUM_ARKIT_BLENDSHAPES
+                poses[:, arkit_start : arkit_start + NUM_ARKIT_BLENDSHAPES] = 0.0
             frames = np.round(poses.cpu().numpy(), 5).tolist()
             return {
                 "frames": frames,
                 "fps": 24,
+                "has_arkit_face": self._has_arkit_face,
                 "generated_ticks": int(gen.body_ids.shape[1]),
                 "unique_tokens": {
                     "body": int(gen.body_ids.unique().numel()),
@@ -260,7 +315,7 @@ class NeuralSignRuntime:
                 [
                     [
                         vocab.sign_lang_id(sign_lang),
-                        vocab.text_lang_id(written_script),
+                        self._text_lang_id(vocab, sign_lang, written_script),
                         nmm_tok,
                         vocab.sign_start_id,
                     ]
@@ -301,7 +356,7 @@ class NeuralSignRuntime:
 
 
 _RUNTIME_LOCK = threading.Lock()
-_RUNTIME_CACHE: tuple[tuple[str, str, str, str], NeuralSignRuntime] | None = None
+_RUNTIME_CACHE: tuple[tuple[str, ...], NeuralSignRuntime] | None = None
 
 
 def get_neural_runtime() -> NeuralSignRuntime | None:
@@ -310,7 +365,7 @@ def get_neural_runtime() -> NeuralSignRuntime | None:
     cfg = neural_config()
     if cfg is None:
         return None
-    key = (cfg["tokenizer_ckpt"], cfg["bilm_adapter"], cfg["backbone"], cfg["device"])
+    key = tuple(cfg.values())
     with _RUNTIME_LOCK:
         if _RUNTIME_CACHE is not None and _RUNTIME_CACHE[0] == key:
             return _RUNTIME_CACHE[1]
@@ -319,6 +374,8 @@ def get_neural_runtime() -> NeuralSignRuntime | None:
             bilm_adapter=cfg["bilm_adapter"],
             backbone=cfg["backbone"],
             device=cfg["device"],
+            prompt_profile=cfg["prompt_profile"],
+            verified_legacy_arkit=cfg["verified_legacy_arkit"] == "1",
         )
         _RUNTIME_CACHE = (key, rt)
         return rt
