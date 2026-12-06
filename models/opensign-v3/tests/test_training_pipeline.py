@@ -288,3 +288,12 @@ def test_duration_predictor_length_feature_roundtrip(data, stage1, tmp_path):
     assert engine.cfm.duration_predictor.use_length_feature is True
     frames = engine.synthesize("飲水", seed=3, num_steps=2)
     assert 2 <= len(frames) <= 10
+
+    from opensign_v3.verify_accuracy import verify_checkpoint_accuracy
+    acc = verify_checkpoint_accuracy(
+        path, vae_dir=stage1 / "best", cfm_dir=stage2 / "best", embedding_cache_path=cache,
+        split="val", max_clips=4, max_frames=9, num_steps=2, solver="midpoint", device="cpu",
+    )
+    assert acc["num_evaluated"] >= 1
+    assert math.isfinite(acc["body_mpjpe_mm"]) and math.isfinite(acc["hand_mpjpe_mm"])
+    assert 0.0 <= acc["retrieval_r1"] <= 1.0
