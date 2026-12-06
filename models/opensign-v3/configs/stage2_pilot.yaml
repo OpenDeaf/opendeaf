@@ -1,0 +1,90 @@
+# Stage 2 — Duration-Conditioned Chunk Flow Matching Pilot on DGX Spark GB10
+# Matches docs/OPENDEAF-100X-SOTA-BLUEPRINT.md Sections 4.2, 6.2 & 8.2.
+# ~30M-class DiT / AdaLN-Zero flow head conditioned on cached Qwen3-4B hidden states,
+# persistent discourse state h ([LOC_L]/[LOC_R]), explicit duration p(D | x, h),
+# and SignRR soft-core stroke/hold tapered-mask anchors.
+
+stage: "stage2_cfm_pilot"
+description: "OpenSign-v3 Stage 2 Chunk CFM Pilot (Experiment C1 Euclidean+FK & C2 SO(3) Tangent)"
+
+wire_contract:
+  schema_id: "opendeaf.motion.v3"
+  rig_id: "opensign.vrm55.v1"
+  rig_hash: "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de"
+  fps: 30
+  stream_chunk_frames: 6
+
+backbone_conditioning:
+  llm_model: "Qwen/Qwen3-4B"
+  use_cached_hidden_states: true    # Spark local pilot caches 4B prompt hidden states
+  cond_dim: 2560
+  stage1_vae_checkpoint: "artifacts/opensign_v3_stage1_vae.safetensors"
+  freeze_stage1_vae: true
+
+model:
+  mode: "euclidean_fk"              # Experiment C1 default; switch to "so3_tangent" for Experiment C2
+  latent_dim: 112
+  cond_dim: 2560
+  discourse_dim: 128                # Persistent entity / [LOC_L] / [LOC_R] / role-shift state h
+  d_model: 384
+  d_ff: 1280
+  n_heads: 6
+  num_layers: 8                     # ~30.1M params (~30M-class DiT/AdaLN-Zero)
+  chunk_size: 6                     # 200 ms streaming chunks @ 30 Hz
+  dropout: 0.0
+  rope_theta: 10000.0
+  min_duration_frames: 15           # 0.5 s @ 30 Hz
+  max_duration_frames: 600          # 20.0 s @ 30 Hz
+  anchor_dropout_prob: 0.25         # SignRR retrieval-miss & anchor-dropout robustness
+  duration_noise_std: 0.08          # Train with imperfect duration conditioning (Section 4.2)
+  so3_prior: "uniform"              # Haar SO(3) prior when mode="so3_tangent"
+  so3_prior_std: 1.0
+
+ablation_presets:
+  c1_euclidean_fk:
+    mode: "euclidean_fk"
+    fk_loss_weight: 0.5
+  c2_so3_tangent:
+    mode: "so3_tangent"
+    so3_prior: "uniform"
+    fk_loss_weight: 0.5
+
+losses:
+  duration_loss_weight: 0.25
+  fk_loss_weight: 0.5
+  motion_weights:
+    geodesic: 1.0
+    fk: 2.0
+    penetration: 2.5
+    contact: 1.5
+    rom: 1.0
+    face: 1.0
+
+sampling:
+  default_steps: 8
+  fast_steps: 4
+  solver: "euler"                   # Supports "euler" and "midpoint" (Lie-Midpoint in so3_tangent)
+
+data:
+  pilot_clip_count_target: "300-1000"
+  enforce_provenance_dag: true
+  enforce_signer_disjoint_splits: true
+  separate_zh_hant_hk_from_yue: true
+  signrr_anchor_taper_frames: 3
+
+training:
+  hardware_target: "dgx_spark_gb10"
+  precision: "bf16"
+  peak_ram_budget_gib: 25.0
+  max_steps: 1000                   # Gate 3: 1,000 stable Stage 2 updates on Spark <= 85 GiB RAM
+  micro_batch_size: 8
+  grad_accum_steps: 4
+  optimizer: "adamw"
+  learning_rate: 2.0e-4
+  min_learning_rate: 1.0e-5
+  lr_scheduler: "cosine"
+  warmup_steps: 100
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  eval_every_steps: 250
+  checkpoint_every_steps: 250
