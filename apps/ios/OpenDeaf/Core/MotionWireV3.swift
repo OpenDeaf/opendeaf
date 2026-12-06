@@ -413,6 +413,106 @@ public enum MotionWireV3 {
     return (word & (UInt16(1) << channel)) != 0
   }
 
+  /// Canonical `opensign.vrm55.v1` parent-local anatomical finger rotation `B_j · R_anat · B_j^T`
+  /// for flexion (positive toward palm `-Y`), radial/ulnar abduction, and thumb CMC opposition.
+  public static func canonicalFingerDelta(
+    isLeft: Bool, isThumb: Bool, flex: Float, abd: Float = 0, opp: Float = 0
+  ) -> simd_quatf {
+    let s: Float = isLeft ? 1 : -1
+    let d: SIMD3<Float> = isThumb ? SIMD3(0.8 * s, 0, 0.6) : SIMD3(s, 0, 0)
+    let ey = SIMD3<Float>(0, 1, 0)
+    let eflex = simd_cross(d, SIMD3<Float>(0, -1, 0))
+    let basis = simd_float3x3(columns: (eflex, ey, d))
+    let qFlex = simd_quatf(angle: flex, axis: SIMD3<Float>(1, 0, 0))
+    let qAbd = simd_quatf(angle: -s * abd, axis: SIMD3<Float>(0, 1, 0))
+    let qOpp = simd_quatf(angle: s * opp, axis: SIMD3<Float>(0, 0, 1))
+    let r = basis * simd_float3x3(simd_normalize(qFlex * qAbd * qOpp)) * basis.transpose
+    return simd_normalize(simd_quatf(r))
+  }
+
+  /// Extracts strictly physiological 15-bone canonical finger deltas (wire indices `25..39` left,
+  /// `40..54` right) from 21 stage-space hand keypoints and the posed palm delta `handDelta`.
+  /// Enforces 1-DOF PIP/DIP flexion hinges, clamped MCP splay, and anatomical thumb ROM so noisy
+  /// 2D DWPose neural hand predictions can never corkscrew, hyperextend, or fly apart.
+  public static func extractAnatomicalFingerDeltas(
+    points pts: [SIMD3<Float>], isLeft: Bool, handDelta: simd_quatf
+  ) -> [Int: simd_quatf] {
+    guard pts.count == 21 else { return [:] }
+    let invHand = simd_length_squared(handDelta.vector) > 1e-8
+      ? simd_normalize(handDelta).inverse
+      : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    let s: Float = isLeft ? 1 : -1
+    let baseWire = isLeft ? 25 : 40
+    var out = [Int: simd_quatf]()
+    out.reserveCapacity(15)
+
+    func segDir(_ a: Int, _ b: Int, fallback: SIMD3<Float>) -> SIMD3<Float> {
+      let raw = pts[b] - pts[a]
+      let len = simd_length(raw)
+      guard len.isFinite, len > 1e-5 else { return fallback }
+      let v = invHand.act(raw / len)
+      return simd_length_squared(v) > 1e-8 ? simd_normalize(v) : fallback
+    }
+
+    let fanBias: [Float] = [0.06, 0.01, -0.04, -0.09]
+    for fi in 1...4 {
+      let b0 = 1 + fi * 4
+      let defaultDir = SIMD3<Float>(s, 0, 0)
+      let u0 = segDir(b0, b0 + 1, fallback: defaultDir)
+      let u1 = segDir(b0 + 1, b0 + 2, fallback: u0)
+      let u2 = segDir(b0 + 2, b0 + 3, fallback: u1)
+
+      let rawSplay = atan2(u0.z, max(0.30, s * u0.x))
+      let mcpAbd = min(0.24, max(-0.24, rawSplay * 0.45 + fanBias[fi - 1] * 0.55))
+
+      let flex3D = atan2(-u0.y, max(0.08, hypot(s * u0.x, u0.z)))
+      let forwardProj = min(1, max(-1, s * u0.x))
+      let rawCurlFromShorten: Float =
+        abs(u0.y) < 0.18 && forwardProj < 0.88 ? min(0.95, acos(forwardProj) * 0.65) : 0
+      let mcpFlex = min(1.30, max(-0.10, max(flex3D, rawCurlFromShorten)))
+
+      let dMCP = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: mcpFlex, abd: mcpAbd)
+      let u1Rel = dMCP.inverse.act(u1)
+      let flexPip3D = atan2(-u1Rel.y, max(0.08, s * u1Rel.x))
+      let bend01 = acos(min(1, max(-1, simd_dot(u0, u1))))
+      let pipFlex: Float = flexPip3D > 0.08 ? min(1.65, flexPip3D) : min(1.25, bend01 * 0.60)
+      let clampedPip = max(0, pipFlex)
+      let dPIP = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: clampedPip)
+
+      let bend12 = acos(min(1, max(-1, simd_dot(u1, u2))))
+      let dipFlex = min(1.15, max(0, 0.65 * clampedPip + 0.20 * min(1.1, bend12)))
+      let dDIP = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: dipFlex)
+
+      let wireBase = baseWire + 3 + (fi - 1) * 3
+      out[wireBase + 0] = dMCP
+      out[wireBase + 1] = dPIP
+      out[wireBase + 2] = dDIP
+    }
+
+    let dTh = SIMD3<Float>(0.8 * s, 0, 0.6)
+    let efTh = simd_cross(dTh, SIMD3<Float>(0, -1, 0))
+    let ut0 = segDir(1, 2, fallback: dTh)
+    let ut1 = segDir(2, 3, fallback: ut0)
+    let ut2 = segDir(3, 4, fallback: ut1)
+
+    let cLong = simd_dot(ut0, dTh)
+    let cPalm = -ut0.y
+    let cLat = simd_dot(ut0, efTh)
+    let thFlex = min(0.75, max(-0.15, atan2(cPalm, max(0.20, cLong))))
+    let thAbd = min(0.45, max(-0.30, atan2(-s * cLat, max(0.25, cLong)) * 0.55))
+    let thOpp = min(0.85, max(-0.10, max(0, thFlex) * 0.70))
+    let bendT1 = acos(min(1, max(-1, simd_dot(ut0, ut1))))
+    let bendT2 = acos(min(1, max(-1, simd_dot(ut1, ut2))))
+    let thMCP = min(0.85, max(0, bendT1 * 0.55))
+    let thIP = min(0.95, max(0, bendT2 * 0.50))
+
+    out[baseWire + 0] = canonicalFingerDelta(
+      isLeft: isLeft, isThumb: true, flex: thFlex, abd: thAbd, opp: thOpp)
+    out[baseWire + 1] = canonicalFingerDelta(isLeft: isLeft, isThumb: true, flex: thMCP)
+    out[baseWire + 2] = canonicalFingerDelta(isLeft: isLeft, isThumb: true, flex: thIP)
+    return out
+  }
+
   // MARK: - JSON Control Messages (start / loci)
 
   private struct DynamicKey: CodingKey {

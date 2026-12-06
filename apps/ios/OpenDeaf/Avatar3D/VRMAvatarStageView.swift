@@ -215,12 +215,17 @@ private final class VRMStageController: ObservableObject {
 
   private struct CapturedV3Rig {
     let bound: [BoundV3Bone]
+    let boundByWire: [Int: BoundV3Bone]
     let allEntities: [Entity]
     let hasJawBone: Bool
     let hipsNode: Entity?
     let hipsRestPos: SIMD3<Float>
     let hipsParentStageInv: simd_quatf
     let hipsRootScale: Float
+  }
+
+  init() {
+    stageAnchor.addChild(avatarRoot)
   }
 
   func installScene(into content: inout RealityViewCameraContent) {
@@ -250,7 +255,9 @@ private final class VRMStageController: ObservableObject {
       stageAnchor.addChild(light)
     }
 
-    stageAnchor.addChild(avatarRoot)
+    if avatarRoot.parent !== stageAnchor {
+      stageAnchor.addChild(avatarRoot)
+    }
     content.add(stageAnchor)
 
     updateSub = content.subscribe(to: SceneEvents.Update.self) { [weak self] event in
@@ -454,6 +461,7 @@ private final class VRMStageController: ObservableObject {
 
     return CapturedV3Rig(
       bound: bound,
+      boundByWire: Dictionary(uniqueKeysWithValues: bound.map { ($0.wireIndex, $0) }),
       allEntities: bound.map(\.entity),
       hasJawBone: present[24] != nil,
       hipsNode: hipsNode,
@@ -712,7 +720,7 @@ private final class VRMStageController: ObservableObject {
       hasJawBone: v3Rig.hasJawBone,
       eyesObserved: eyesObserved,
       available: rig.availableExpressions)
-    entity.invalidateSkinPose(for: v3Rig.allEntities)
+    entity.invalidateSkinPose()
     entity.update(deltaTime: dt)
   }
 
@@ -838,43 +846,61 @@ private final class VRMStageController: ObservableObject {
       head.entity.setOrientation(simd_normalize(headDelta * head.restStageRot), relativeTo: stageAnchor)
     }
 
-    // 3. Shoulders, clavicles, arms, wrists, and articulated fingers (root -> tip).
+    // 3. Shoulders, clavicles, elbow-aligned arms, wrist-clamped + 50/50 twist forearms,
+    //    and strictly anatomical bind-frame fingers (zero corkscrew twist or flying fingers).
     for i in 0..<2 {
+      let isLeft = (i == 0)
       if let sh = rig.shoulders[i] {
         let lift = max(0, min(1, (b[8 + i].y - b[6 + i].y + 0.35) * 1.1))
-        let shrugAngle = (i == 0 ? 1 : -1) * Float(0.09) * lift
+        let shrugAngle = (isLeft ? 1 : -1) * Float(0.09) * lift
         let shrugQuat = simd_quatf(angle: shrugAngle, axis: SIMD3(0, 0, 1))
         sh.entity.setOrientation(simd_normalize(shrugQuat * sh.restStageRot), relativeTo: stageAnchor)
       }
-      if let upper = rig.upperArms[i] {
-        let dir = b[8 + i] - b[6 + i]
-        aim(upper, toward: dir)
+      let upperDir = b[8 + i] - b[6 + i]
+      let lowerDir = b[10 + i] - b[8 + i]
+      let points = isLeft ? pose.left : pose.right
+
+      guard let palm = rig.palms[i] else {
+        if let upper = rig.upperArms[i] { aim(upper, toward: upperDir) }
+        if let lower = rig.lowerArms[i] { aim(lower, toward: lowerDir) }
+        continue
       }
-      if let lower = rig.lowerArms[i] {
-        let dir = b[10 + i] - b[8 + i]
-        aim(lower, toward: dir)
-      }
-      guard let palm = rig.palms[i] else { continue }
-      let points = i == 0 ? pose.left : pose.right
       guard let points, points.count == 21 else {
+        if let upper = rig.upperArms[i] { aim(upper, toward: upperDir) }
+        if let lower = rig.lowerArms[i] { aim(lower, toward: lowerDir) }
         for (node, restRot) in palm.fingerReset {
           node.transform.rotation = restRot
         }
         continue
       }
 
-      if let targetBasis = palmBasis(
+      let targetPalm = palmBasis(
         wrist: points[0], index: points[5], middle: points[9], pinky: points[17])
-      {
-        let rot = simd_normalize(targetBasis * palm.restPalmBasisInv * palm.restHandRot)
-        palm.hand.setOrientation(rot, relativeTo: stageAnchor)
-      }
+      let handDelta = applyAnatomicalArmAndWrist(
+        upper: rig.upperArms[i],
+        lower: rig.lowerArms[i],
+        palm: palm,
+        upperDir: upperDir,
+        lowerDir: lowerDir,
+        targetPalmBasis: targetPalm,
+        isLeft: isLeft)
 
-      for fIdx in 0..<5 {
-        for sIdx in 0..<3 {
-          guard let bone = palm.fingers[fIdx][sIdx] else { continue }
-          let baseIdx = 1 + fIdx * 4 + sIdx
-          aim(bone, toward: points[baseIdx + 1] - points[baseIdx])
+      if let v3Rig {
+        let deltas = MotionWireV3.extractAnatomicalFingerDeltas(
+          points: points, isLeft: isLeft, handDelta: handDelta)
+        for (wireIdx, delta) in deltas {
+          if let boundBone = v3Rig.boundByWire[wireIdx] {
+            boundBone.entity.transform.rotation = simd_normalize(
+              boundBone.preQuat * delta * boundBone.postQuat)
+          }
+        }
+      } else {
+        for fIdx in 0..<5 {
+          for sIdx in 0..<3 {
+            guard let bone = palm.fingers[fIdx][sIdx] else { continue }
+            let baseIdx = 1 + fIdx * 4 + sIdx
+            aim(bone, toward: points[baseIdx + 1] - points[baseIdx])
+          }
         }
       }
     }
@@ -882,8 +908,94 @@ private final class VRMStageController: ObservableObject {
     // 4. ARKit 52 + VRM expressions + natural spontaneous blink.
     applyExpressions(on: entity, frame: frame, face: pose.face, available: rig.availableExpressions)
     entity.lookAtTarget = .position(activeCameraPosition)
-    entity.invalidateSkinPose(for: rig.allPosedEntities)
+    entity.invalidateSkinPose()
     entity.update(deltaTime: dt)
+  }
+
+  /// Aligns the upper arm with the anatomical elbow hinge plane, keeps forearm-to-elbow continuity,
+  /// clamps wrist swing to physiological bounds (`<= 62°`), and distributes pronation/supination
+  /// twist 50/50 across forearm and wrist so V1 clips never suffer elbow pinch or wrist candy-wrap.
+  private func applyAnatomicalArmAndWrist(
+    upper: BoneRest?,
+    lower: BoneRest?,
+    palm: PalmRest,
+    upperDir rawUpperDir: SIMD3<Float>,
+    lowerDir rawLowerDir: SIMD3<Float>,
+    targetPalmBasis: simd_quatf?,
+    isLeft: Bool
+  ) -> simd_quatf {
+    let ident = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    let s: Float = isLeft ? 1 : -1
+    let hasUpper = simd_length_squared(rawUpperDir) > 1e-6
+    let hasLower = simd_length_squared(rawLowerDir) > 1e-6
+    let uDir = hasUpper ? simd_normalize(rawUpperDir) : SIMD3<Float>(s, 0, 0)
+    let lDir = hasLower ? simd_normalize(rawLowerDir) : uDir
+
+    var uDelta = ident
+    if let upper, hasUpper {
+      let uSwing = quatFromTo(upper.restStageDir, uDir)
+      uDelta = uSwing
+      let bendCross = simd_cross(uDir, lDir)
+      let bendSin = simd_length(bendCross)
+      if bendSin > 0.12 {
+        let targetBendNormal = bendCross / bendSin
+        let restBendNormal = SIMD3<Float>(0, -s, 0)
+        let curBendNormal = uSwing.act(restBendNormal)
+        let cProj = curBendNormal - uDir * simd_dot(curBendNormal, uDir)
+        let tProj = targetBendNormal - uDir * simd_dot(targetBendNormal, uDir)
+        if simd_length_squared(cProj) > 1e-5 && simd_length_squared(tProj) > 1e-5 {
+          let cN = simd_normalize(cProj)
+          let tN = simd_normalize(tProj)
+          let cosA = min(1, max(-1, simd_dot(cN, tN)))
+          let sinA = simd_dot(uDir, simd_cross(cN, tN))
+          let roll = min(1.48, max(-1.48, atan2(sinA, cosA)))
+          let blend = min(1, max(0, (bendSin - 0.12) / 0.25))
+          uDelta = simd_normalize(simd_quatf(angle: roll * blend, axis: uDir) * uSwing)
+        }
+      }
+      upper.entity.setOrientation(simd_normalize(uDelta * upper.restStageRot), relativeTo: stageAnchor)
+    }
+
+    var loDelta = uDelta
+    var loBaseStage = ident
+    if let lower, hasLower {
+      let elbowHinge = quatFromTo(uDir, lDir)
+      loDelta = simd_normalize(elbowHinge * uDelta)
+      loBaseStage = simd_normalize(loDelta * lower.restStageRot)
+      lower.entity.setOrientation(loBaseStage, relativeTo: stageAnchor)
+    }
+
+    guard let targetPalmBasis else { return loDelta }
+    let rawHandDelta = simd_normalize(targetPalmBasis * palm.restPalmBasisInv)
+    let relWorld = simd_normalize(rawHandDelta * loDelta.inverse)
+    let proj = lDir * simd_dot(relWorld.imag, lDir)
+    var twist = simd_quatf(ix: proj.x, iy: proj.y, iz: proj.z, r: relWorld.real)
+    if simd_length_squared(twist.vector) > 1e-6 {
+      twist = simd_normalize(twist)
+      if twist.real < 0 { twist = -twist }
+    } else {
+      twist = ident
+    }
+    var swing = simd_normalize(relWorld * twist.inverse)
+    if swing.real < 0 { swing = -swing }
+    let swingAngle = 2 * acos(min(1, max(-1, swing.real)))
+    let maxWristSwing: Float = 1.08  // ~62 deg physiological wrist flexion/deviation bound
+    if swingAngle > maxWristSwing, simd_length_squared(swing.imag) > 1e-8 {
+      swing = simd_quatf(angle: maxWristSwing, axis: simd_normalize(swing.imag))
+    }
+    let twistAngle = 2 * acos(min(1, max(-1, twist.real)))
+    let maxTwist: Float = 1.83  // ~105 deg forearm pronation/supination bound
+    if twistAngle > maxTwist, simd_length_squared(twist.imag) > 1e-8 {
+      twist = simd_quatf(angle: maxTwist, axis: simd_normalize(twist.imag))
+    }
+
+    if let lower, hasLower {
+      let halfTwist = simd_slerp(ident, twist, 0.5)
+      lower.entity.setOrientation(simd_normalize(halfTwist * loBaseStage), relativeTo: stageAnchor)
+    }
+    let clampedHandDelta = simd_normalize(swing * twist * loDelta)
+    palm.hand.setOrientation(simd_normalize(clampedHandDelta * palm.restHandRot), relativeTo: stageAnchor)
+    return clampedHandDelta
   }
 
   private func aim(_ rest: BoneRest, toward direction: SIMD3<Float>) {

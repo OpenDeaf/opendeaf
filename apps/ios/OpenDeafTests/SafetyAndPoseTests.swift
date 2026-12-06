@@ -611,4 +611,40 @@ extension SafetyAndPoseTests {
     await vm.waitForLiveWorkerTurn()
     XCTAssertTrue(BridgeFixture.recordedSlgTexts.isEmpty)
   }
+
+  func testAnatomicalFingerRetargeterRejectsWild2DFingerNoise() throws {
+    // Construct a degenerate noisy 2D DWPose left hand with 170° backward/sideways finger kinks.
+    var pts = [SIMD3<Float>](repeating: .zero, count: 21)
+    let wildOffsets: [(Int, SIMD3<Float>)] = [
+      (1, SIMD3(0.04, -0.01, 0.04)), (2, SIMD3(-0.08, 0.09, -0.06)),
+      (3, SIMD3(0.10, -0.07, 0.08)), (4, SIMD3(-0.09, 0.08, -0.05)),
+      (5, SIMD3(0.09, 0.00, 0.03)), (6, SIMD3(-0.07, 0.10, 0.08)),   // wild backward bend
+      (7, SIMD3(0.11, 0.05, -0.09)), (8, SIMD3(-0.08, -0.06, 0.09)), // 170° zig-zag flip
+      (9, SIMD3(0.095, 0.00, 0.00)), (10, SIMD3(-0.06, 0.11, -0.08)),
+      (11, SIMD3(0.09, -0.09, 0.07)), (12, SIMD3(-0.05, 0.09, -0.09)),
+      (13, SIMD3(0.09, 0.00, -0.025)), (14, SIMD3(-0.07, 0.08, -0.10)),
+      (15, SIMD3(0.08, -0.08, 0.06)), (16, SIMD3(-0.06, 0.07, -0.08)),
+      (17, SIMD3(0.08, 0.00, -0.045)), (18, SIMD3(-0.05, 0.09, -0.09)),
+      (19, SIMD3(0.07, -0.07, 0.05)), (20, SIMD3(-0.04, 0.08, -0.07)),
+    ]
+    for (idx, p) in wildOffsets { pts[idx] = p }
+
+    let ident = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    let deltas = MotionWireV3.extractAnatomicalFingerDeltas(
+      points: pts, isLeft: true, handDelta: ident)
+    XCTAssertEqual(deltas.count, 15)
+    for idx in 25..<40 {
+      let q = try XCTUnwrap(deltas[idx])
+      XCTAssertTrue(q.vector.x.isFinite && q.vector.y.isFinite && q.vector.z.isFinite && q.vector.w.isFinite)
+      // Every joint rotation must stay strictly inside physiological bounds (never > 105°!)
+      let ang = 2 * acos(min(1, max(-1, abs(q.real))))
+      XCTAssertLessThanOrEqual(ang, 1.85, "Finger wire index \(idx) exceeded physiological ROM: \(ang) rad")
+    }
+    // PIP & DIP joints (indices 29, 30, 32, 33, 35, 36, 38, 39) must rotate strictly on hinge axis Z (zero X/Y twist/splay!)
+    for hingeIdx in [29, 30, 32, 33, 35, 36, 38, 39] {
+      let q = try XCTUnwrap(deltas[hingeIdx])
+      XCTAssertLessThan(abs(q.imag.x), 1e-4, "PIP/DIP wire index \(hingeIdx) leaked axial twist")
+      XCTAssertLessThan(abs(q.imag.y), 1e-4, "PIP/DIP wire index \(hingeIdx) leaked lateral splay")
+    }
+  }
 }
