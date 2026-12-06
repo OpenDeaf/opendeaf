@@ -677,11 +677,17 @@ private final class VRMStageController: ObservableObject {
       if (frame.boneMask & (UInt64(1) << 23)) != 0 { D[23] = MotionWireV3.clampEyeDelta(D[23]) }
     }
 
-    // Hips root translation scaled by avatarShoulderWidth / 0.36 relative to first observed root.
+    // Hips root translation scaled by avatarShoulderWidth / 0.36 relative to first observed root,
+    // clamped softly so noisy monocular root depth never zooms the signer off-screen.
     if let hips = v3Rig.hipsNode, (frame.boneMask & 1) != 0 {
       if v3RootRef == nil { v3RootRef = frame.root }
       if let ref = v3RootRef {
-        let deltaWorld = (frame.root - ref) * v3Rig.hipsRootScale
+        let rawDelta = frame.root - ref
+        let safeDelta = SIMD3<Float>(
+          min(0.25, max(-0.25, rawDelta.x)),
+          min(0.25, max(-0.25, rawDelta.y)),
+          min(0.15, max(-0.15, rawDelta.z)))
+        let deltaWorld = safeDelta * v3Rig.hipsRootScale
         hips.position = v3Rig.hipsRestPos + v3Rig.hipsParentStageInv.act(deltaWorld)
       }
     }
