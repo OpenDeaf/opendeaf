@@ -35,15 +35,16 @@ public struct MotionV3SamplesResponse: Decodable, Sendable {
 }
 
 public enum MotionV3StreamRequest: Sendable {
-  case synthesize(text: String, signLanguage: SignLanguage, nmmTags: [String] = [])
+  case synthesize(
+    text: String, signLanguage: SignLanguage, nmmTags: [String] = [], unrestricted: Bool = false)
   case sample(name: String)
 
   fileprivate var command: [String: Any] {
     switch self {
-    case .synthesize(let text, let signLanguage, let tags):
+    case .synthesize(let text, let signLanguage, let tags, let unrestricted):
       return [
         "type": "synthesize", "text": text, "sign_language": signLanguage.rawValue,
-        "nmm_tags": tags, "chunk_size": 6,
+        "nmm_tags": tags, "chunk_size": 6, "unrestricted": unrestricted,
       ]
     case .sample(let name):
       return ["type": "sample", "name": name, "chunk_size": 6]

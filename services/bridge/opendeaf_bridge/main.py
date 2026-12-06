@@ -649,6 +649,7 @@ class MotionV3SynthesisCommand(MotionV3Command):
     )
     seed: int | None = Field(default=None, ge=0, le=(1 << 63) - 1)
     fallback_sample: SampleName | bool = False
+    unrestricted: bool = False
 
 
 @app.get("/api/v3/status")
@@ -717,15 +718,27 @@ async def motion_v3_stream(websocket: WebSocket):
             return
 
         if isinstance(command, MotionV3SynthesisCommand):
-            eligibility = evaluate_neural_slg_eligibility(
-                command.text, sign_language=command.sign_language, nmm_tags=command.nmm_tags,
-                supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
-                max_chars=240, max_tokens=MAX_NEURAL_TEXT_TOKENS,
-            )
-            if not eligibility["eligible"]:
-                code = "safety_blocked" if eligibility["is_high_stakes"] else eligibility["status"]
-                await fail(code, eligibility["reason"])
-                return
+            if command.unrestricted:
+                eff_lang = command.sign_language.strip().lower()
+                if eff_lang == "family":
+                    eff_lang = "hksl"
+                    command = command.model_copy(update={"sign_language": eff_lang})
+                if not command.text.strip():
+                    await fail("invalid_request", "Text cannot be empty.")
+                    return
+                if eff_lang not in SUPPORTED_NEURAL_SIGN_LANGUAGES:
+                    await fail("unsupported_language", f"Unsupported sign language {command.sign_language!r}.")
+                    return
+            else:
+                eligibility = evaluate_neural_slg_eligibility(
+                    command.text, sign_language=command.sign_language, nmm_tags=command.nmm_tags,
+                    supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
+                    max_chars=240, max_tokens=MAX_NEURAL_TEXT_TOKENS,
+                )
+                if not eligibility["eligible"]:
+                    code = "safety_blocked" if eligibility["is_high_stakes"] else eligibility["status"]
+                    await fail(code, eligibility["reason"])
+                    return
 
         try:
             start, loci, chunks = await anyio.to_thread.run_sync(_motion_v3_payload, command)

@@ -330,12 +330,15 @@ public struct ReadyClauseClip: Equatable, Sendable {
   }
 
   private func tryMotionV3Synthesis(
-    _ text: String, signLanguage: SignLanguage, nmmTags: [String] = [], onStart: () -> Void = {}
+    _ text: String, signLanguage: SignLanguage, nmmTags: [String] = [], unrestricted: Bool = false,
+    onStart: () -> Void = {}
   ) async throws -> Bool {
     guard canStreamV3 else { return false }
     do {
       try await playMotionV3(
-        .synthesize(text: text, signLanguage: signLanguage, nmmTags: nmmTags), onStart: onStart)
+        .synthesize(
+          text: text, signLanguage: signLanguage, nmmTags: nmmTags, unrestricted: unrestricted),
+        onStart: onStart)
       return true
     } catch let error as MotionV3StreamError {
       try Task.checkCancellation()
@@ -800,7 +803,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
     defer { if generation == ticket && !Task.isCancelled { isGeneratingNeural = false } }
     do {
       if try await tryMotionV3Synthesis(
-        clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage)
+        clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage, unrestricted: true)
       {
         settled = .init(generation: ticket, offline: false)
         return
@@ -1164,7 +1167,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
         self.liveQueueState = .running
         do {
           let handled = try await self.tryMotionV3Synthesis(
-            clause.text, signLanguage: lang == .family ? .hksl : lang
+            clause.text, signLanguage: lang == .family ? .hksl : lang, unrestricted: true
           ) {
             self.replaceActiveOnNextLiveClip = false
             self.activeClauseSequence = clause.sequence
