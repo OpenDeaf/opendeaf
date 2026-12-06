@@ -431,20 +431,30 @@ public enum MotionWireV3 {
   }
 
   /// Extracts strictly physiological 15-bone canonical finger deltas (wire indices `25..39` left,
-  /// `40..54` right) from 21 stage-space hand keypoints and the posed palm delta `handDelta`.
-  /// Enforces 1-DOF PIP/DIP flexion hinges, clamped MCP splay, and anatomical thumb ROM so noisy
-  /// 2D DWPose neural hand predictions can never corkscrew, hyperextend, or fly apart.
+  /// `40..54` right) from 21 stage-space hand keypoints and the raw palm delta `rawHandDelta`
+  /// (the rotation matching `pts`, NOT a wrist-clamped hand rotation).
+  ///
+  /// Uses SO(3)- and chirality-flip-invariant extension ratios (`‖tip - mcp‖ / Σseg`) blended
+  /// with signed 3D flexion whenever genuine 3D palmar depth exists. Enforces 1-DOF PIP/DIP flexion
+  /// hinges, gentle anatomical fan splay, and safe thumb opposition so even noisy 2D DWPose clips
+  /// with flipped palm normals can never corkscrew, hyperextend, or splay fingers wildly.
   public static func extractAnatomicalFingerDeltas(
-    points pts: [SIMD3<Float>], isLeft: Bool, handDelta: simd_quatf
+    points pts: [SIMD3<Float>], isLeft: Bool, handDelta rawHandDelta: simd_quatf
   ) -> [Int: simd_quatf] {
     guard pts.count == 21 else { return [:] }
-    let invHand = simd_length_squared(handDelta.vector) > 1e-8
-      ? simd_normalize(handDelta).inverse
+    let invHand = simd_length_squared(rawHandDelta.vector) > 1e-8
+      ? simd_normalize(rawHandDelta).inverse
       : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     let s: Float = isLeft ? 1 : -1
     let baseWire = isLeft ? 25 : 40
     var out = [Int: simd_quatf]()
     out.reserveCapacity(15)
+
+    // Detect whether palm points have reliable 3D palmar orientation (thumb base on +Z radial side
+    // and non-planar palmar curl) vs flat/flipped 2D DWPose predictions.
+    let thumbBaseCanon = invHand.act(pts[1] - pts[0])
+    let pinkyBaseCanon = invHand.act(pts[17] - pts[0])
+    let chiralityValid = (thumbBaseCanon.z - pinkyBaseCanon.z) > 0.01
 
     func segDir(_ a: Int, _ b: Int, fallback: SIMD3<Float>) -> SIMD3<Float> {
       let raw = pts[b] - pts[a]
@@ -454,57 +464,79 @@ public enum MotionWireV3 {
       return simd_length_squared(v) > 1e-8 ? simd_normalize(v) : fallback
     }
 
-    let fanBias: [Float] = [0.06, 0.01, -0.04, -0.09]
+    // Natural relaxed anatomical finger fan (index slightly radial, little slightly ulnar).
+    let fanBias: [Float] = [0.06, 0.01, -0.03, -0.08]
     for fi in 1...4 {
       let b0 = 1 + fi * 4
       let defaultDir = SIMD3<Float>(s, 0, 0)
       let u0 = segDir(b0, b0 + 1, fallback: defaultDir)
       let u1 = segDir(b0 + 1, b0 + 2, fallback: u0)
-      let u2 = segDir(b0 + 2, b0 + 3, fallback: u1)
 
-      let rawSplay = atan2(u0.z, max(0.30, s * u0.x))
-      let mcpAbd = min(0.24, max(-0.24, rawSplay * 0.45 + fanBias[fi - 1] * 0.55))
+      // 1. Chirality- and rotation-invariant straightness / curl ratio from intrinsic segment geometry!
+      let l0 = simd_length(pts[b0 + 1] - pts[b0])
+      let l1 = simd_length(pts[b0 + 2] - pts[b0 + 1])
+      let l2 = simd_length(pts[b0 + 3] - pts[b0 + 2])
+      let totalLen = max(1e-5, l0 + l1 + l2)
+      let tipDist = simd_length(pts[b0 + 3] - pts[b0])
+      let extRatio = min(1.0, max(0.0, tipDist / totalLen))
+      // Map extRatio: >=0.93 -> 0 (straight open), 0.30 -> 1 (closed fist).
+      let invCurl = min(1.0, max(0.0, (0.93 - extRatio) / 0.63))
 
-      let flex3D = atan2(-u0.y, max(0.08, hypot(s * u0.x, u0.z)))
-      let forwardProj = min(1, max(-1, s * u0.x))
-      let rawCurlFromShorten: Float =
-        abs(u0.y) < 0.18 && forwardProj < 0.88 ? min(0.95, acos(forwardProj) * 0.65) : 0
-      let mcpFlex = min(1.30, max(-0.10, max(flex3D, rawCurlFromShorten)))
+      // 2. Also incorporate clean 3D palmar flexion ONLY when chirality is valid and curl is genuinely palmar (-Y).
+      let has3DPalmarCurl = chiralityValid && (u0.y < -0.10 || u1.y < -0.15)
+      let mcpFlex: Float
+      let pipFlex: Float
+      let dipFlex: Float
+      if has3DPalmarCurl {
+        let flex3D = atan2(-u0.y, max(0.08, hypot(s * u0.x, u0.z)))
+        mcpFlex = min(1.28, max(0.02, 0.70 * max(0, flex3D) + 0.30 * (invCurl * 1.15)))
+        let dMCPTmp = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: mcpFlex)
+        let u1Rel = dMCPTmp.inverse.act(u1)
+        let pip3D = max(0, atan2(-u1Rel.y, max(0.08, s * u1Rel.x)))
+        pipFlex = min(1.55, max(0.04, 0.70 * pip3D + 0.30 * (invCurl * 1.45)))
+        dipFlex = min(1.05, max(0.02, 0.65 * pipFlex))
+      } else {
+        // Flip-invariant physiological curl curve (smooth C-curve from open hand -> half curl -> fist).
+        mcpFlex = 0.05 + invCurl * 1.10   // 3° -> 66°
+        pipFlex = 0.06 + invCurl * 1.38   // 3.5° -> 82°
+        dipFlex = 0.04 + invCurl * 0.90   // 2.3° -> 54°
+      }
 
-      let dMCP = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: mcpFlex, abd: mcpAbd)
-      let u1Rel = dMCP.inverse.act(u1)
-      let flexPip3D = atan2(-u1Rel.y, max(0.08, s * u1Rel.x))
-      let bend01 = acos(min(1, max(-1, simd_dot(u0, u1))))
-      let pipFlex: Float = flexPip3D > 0.08 ? min(1.65, flexPip3D) : min(1.25, bend01 * 0.60)
-      let clampedPip = max(0, pipFlex)
-      let dPIP = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: clampedPip)
-
-      let bend12 = acos(min(1, max(-1, simd_dot(u1, u2))))
-      let dipFlex = min(1.15, max(0, 0.65 * clampedPip + 0.20 * min(1.1, bend12)))
-      let dDIP = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: dipFlex)
+      // 3. MCP splay: gentle natural fan when chirality is valid, strict natural fan otherwise (never crosses adjacent fingers!).
+      let mcpAbd: Float
+      if chiralityValid && s * u0.x > 0.40 {
+        let rawSplay = atan2(u0.z, max(0.40, s * u0.x))
+        let deltaSplay = min(0.09, max(-0.09, rawSplay - fanBias[fi - 1]))
+        mcpAbd = fanBias[fi - 1] + deltaSplay * 0.35
+      } else {
+        mcpAbd = fanBias[fi - 1]
+      }
 
       let wireBase = baseWire + 3 + (fi - 1) * 3
-      out[wireBase + 0] = dMCP
-      out[wireBase + 1] = dPIP
-      out[wireBase + 2] = dDIP
+      out[wireBase + 0] = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: mcpFlex, abd: mcpAbd)
+      out[wireBase + 1] = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: pipFlex)
+      out[wireBase + 2] = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: dipFlex)
     }
 
-    let dTh = SIMD3<Float>(0.8 * s, 0, 0.6)
-    let efTh = simd_cross(dTh, SIMD3<Float>(0, -1, 0))
-    let ut0 = segDir(1, 2, fallback: dTh)
-    let ut1 = segDir(2, 3, fallback: ut0)
-    let ut2 = segDir(3, 4, fallback: ut1)
+    // 4. Thumb (wire indices baseWire + 0..2): chirality-invariant curl + pinch detection!
+    let tl0 = simd_length(pts[2] - pts[1])
+    let tl1 = simd_length(pts[3] - pts[2])
+    let tl2 = simd_length(pts[4] - pts[3])
+    let tTotal = max(1e-5, tl0 + tl1 + tl2)
+    let tExt = min(1.0, max(0.0, simd_length(pts[4] - pts[1]) / tTotal))
+    let tCurl = min(1.0, max(0.0, (0.94 - tExt) / 0.55))
 
-    let cLong = simd_dot(ut0, dTh)
-    let cPalm = -ut0.y
-    let cLat = simd_dot(ut0, efTh)
-    let thFlex = min(0.75, max(-0.15, atan2(cPalm, max(0.20, cLong))))
-    let thAbd = min(0.45, max(-0.30, atan2(-s * cLat, max(0.25, cLong)) * 0.55))
-    let thOpp = min(0.85, max(-0.10, max(0, thFlex) * 0.70))
-    let bendT1 = acos(min(1, max(-1, simd_dot(ut0, ut1))))
-    let bendT2 = acos(min(1, max(-1, simd_dot(ut1, ut2))))
-    let thMCP = min(0.85, max(0, bendT1 * 0.55))
-    let thIP = min(0.95, max(0, bendT2 * 0.50))
+    // Detect thumb opposition/adduction toward index/middle tips (rotation & flip invariant!)
+    let palmLen = max(1e-4, simd_length(pts[9] - pts[0]))
+    let thumbToIdx = simd_length(pts[4] - pts[8]) / palmLen
+    let thumbToMidMcp = simd_length(pts[4] - pts[9]) / palmLen
+    let pinchDrive = min(1.0, max(0.0, (1.05 - min(thumbToIdx, thumbToMidMcp * 1.15)) / 0.75))
+
+    let thFlex = min(0.70, max(0.02, 0.08 + 0.42 * pinchDrive + 0.25 * tCurl))
+    let thAbd = min(0.28, max(-0.18, 0.16 * (1.0 - pinchDrive) - 0.10 * pinchDrive))
+    let thOpp = min(0.85, max(0.02, 0.10 + 0.68 * pinchDrive))
+    let thMCP = min(0.75, max(0.04, 0.08 + 0.50 * tCurl + 0.20 * pinchDrive))
+    let thIP = min(0.85, max(0.04, 0.06 + 0.58 * tCurl + 0.18 * pinchDrive))
 
     out[baseWire + 0] = canonicalFingerDelta(
       isLeft: isLeft, isThumb: true, flex: thFlex, abd: thAbd, opp: thOpp)

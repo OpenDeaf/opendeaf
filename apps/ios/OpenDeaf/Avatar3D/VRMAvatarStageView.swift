@@ -876,18 +876,19 @@ private final class VRMStageController: ObservableObject {
 
       let targetPalm = palmBasis(
         wrist: points[0], index: points[5], middle: points[9], pinky: points[17])
-      let handDelta = applyAnatomicalArmAndWrist(
+      let rawHandDelta = applyAnatomicalArmAndWrist(
         upper: rig.upperArms[i],
         lower: rig.lowerArms[i],
         palm: palm,
         upperDir: upperDir,
         lowerDir: lowerDir,
         targetPalmBasis: targetPalm,
+        points: points,
         isLeft: isLeft)
 
       if let v3Rig {
         let deltas = MotionWireV3.extractAnatomicalFingerDeltas(
-          points: points, isLeft: isLeft, handDelta: handDelta)
+          points: points, isLeft: isLeft, handDelta: rawHandDelta)
         for (wireIdx, delta) in deltas {
           if let boundBone = v3Rig.boundByWire[wireIdx] {
             boundBone.entity.transform.rotation = simd_normalize(
@@ -913,8 +914,9 @@ private final class VRMStageController: ObservableObject {
   }
 
   /// Aligns the upper arm with the anatomical elbow hinge plane, keeps forearm-to-elbow continuity,
-  /// clamps wrist swing to physiological bounds (`<= 62°`), and distributes pronation/supination
-  /// twist 50/50 across forearm and wrist so V1 clips never suffer elbow pinch or wrist candy-wrap.
+  /// filters impossible 2D palm-backwards flips & resting-hip wrist bends, clamps wrist swing to
+  /// physiological bounds (`<= 52°`), and distributes pronation/supination twist 50/50 across
+  /// forearm and wrist. Returns the unclamped `rawHandDelta` matching `points` for finger decoding.
   private func applyAnatomicalArmAndWrist(
     upper: BoneRest?,
     lower: BoneRest?,
@@ -922,6 +924,7 @@ private final class VRMStageController: ObservableObject {
     upperDir rawUpperDir: SIMD3<Float>,
     lowerDir rawLowerDir: SIMD3<Float>,
     targetPalmBasis: simd_quatf?,
+    points: [SIMD3<Float>],
     isLeft: Bool
   ) -> simd_quatf {
     let ident = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
@@ -967,7 +970,25 @@ private final class VRMStageController: ObservableObject {
 
     guard let targetPalmBasis else { return loDelta }
     let rawHandDelta = simd_normalize(targetPalmBasis * palm.restPalmBasisInv)
-    let relWorld = simd_normalize(rawHandDelta * loDelta.inverse)
+
+    // Guard against 2D DWPose palm-backwards flips: if the predicted hand axis points backwards
+    // toward the elbow (`dot(palmForward, lDir) < 0.15`), smoothly realign the wrist to the forearm
+    // while keeping forearm pronation/supination twist natural.
+    var effectiveTargetHandDelta = rawHandDelta
+    let rawPalmForward = points[9] - points[0]
+    let palmForwardDot: Float =
+      simd_length_squared(rawPalmForward) > 1e-6
+      ? simd_dot(simd_normalize(rawPalmForward), lDir)
+      : 1.0
+    if palmForwardDot < 0.25 {
+      // Re-aim rawHandDelta's longitudinal axis smoothly toward lDir without flipping roll.
+      let curHandLong = rawHandDelta.act(SIMD3<Float>(s, 0, 0))
+      let fixSwing = quatFromTo(curHandLong, lDir)
+      let tFix = min(1, max(0, (0.25 - palmForwardDot) / 0.55))
+      effectiveTargetHandDelta = simd_normalize(simd_slerp(ident, fixSwing, tFix) * rawHandDelta)
+    }
+
+    let relWorld = simd_normalize(effectiveTargetHandDelta * loDelta.inverse)
     let proj = lDir * simd_dot(relWorld.imag, lDir)
     var twist = simd_quatf(ix: proj.x, iy: proj.y, iz: proj.z, r: relWorld.real)
     if simd_length_squared(twist.vector) > 1e-6 {
@@ -978,13 +999,17 @@ private final class VRMStageController: ObservableObject {
     }
     var swing = simd_normalize(relWorld * twist.inverse)
     if swing.real < 0 { swing = -swing }
+
+    // When the arm hangs down at rest beside the hips (lDir.y < -0.65), relax wrist cocking so
+    // resting hands hang straight and naturally instead of bending outward like flippers.
+    let restRelax = min(1, max(0, (-lDir.y - 0.65) / 0.25))
+    let maxWristSwing: Float = 0.90 * (1 - 0.60 * restRelax)  // ~52° active signing, ~21° hanging rest
     let swingAngle = 2 * acos(min(1, max(-1, swing.real)))
-    let maxWristSwing: Float = 1.08  // ~62 deg physiological wrist flexion/deviation bound
     if swingAngle > maxWristSwing, simd_length_squared(swing.imag) > 1e-8 {
       swing = simd_quatf(angle: maxWristSwing, axis: simd_normalize(swing.imag))
     }
+    let maxTwist: Float = 1.65  // ~95° physiological forearm pronation/supination
     let twistAngle = 2 * acos(min(1, max(-1, twist.real)))
-    let maxTwist: Float = 1.83  // ~105 deg forearm pronation/supination bound
     if twistAngle > maxTwist, simd_length_squared(twist.imag) > 1e-8 {
       twist = simd_quatf(angle: maxTwist, axis: simd_normalize(twist.imag))
     }
@@ -995,7 +1020,7 @@ private final class VRMStageController: ObservableObject {
     }
     let clampedHandDelta = simd_normalize(swing * twist * loDelta)
     palm.hand.setOrientation(simd_normalize(clampedHandDelta * palm.restHandRot), relativeTo: stageAnchor)
-    return clampedHandDelta
+    return rawHandDelta
   }
 
   private func aim(_ rest: BoneRest, toward direction: SIMD3<Float>) {

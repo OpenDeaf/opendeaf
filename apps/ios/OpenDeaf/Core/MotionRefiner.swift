@@ -186,49 +186,51 @@ public enum MotionRefiner {
     let relY = p.y - shoulderCenter.y
     let relZ = p.z - shoulderCenter.z
 
-    if relY >= 0.28 * sw {
-      // Head & neck ellipsoid centered above shoulders.
-      let hx = 0.44 * sw
-      let hy = 0.48 * sw
-      let hz = 0.48 * sw
+    if relY >= 0.26 * sw {
+      // Head & neck ellipsoid calibrated against OpenDeafHuman.vrm actual mesh (+0.507*sw nose/face).
+      let hx = 0.46 * sw
+      let hy = 0.50 * sw
+      let hz = 0.56 * sw
       let dy = relY - 0.56 * sw
       let nx = relX / hx
       let ny = dy / hy
       let radial2 = nx * nx + ny * ny
       if radial2 < 1.0 {
-        let surfaceZ = 0.04 * sw + hz * sqrt(max(0, 1 - min(0.96, radial2)))
-        if relZ < max(0.36 * sw, surfaceZ) {
-          p.z = shoulderCenter.z + max(0.36 * sw, surfaceZ)
+        let surfaceZ = 0.06 * sw + hz * sqrt(max(0, 1 - min(0.96, radial2)))
+        let minHeadZ = max(0.54 * sw, surfaceZ)
+        if relZ < minHeadZ {
+          p.z = shoulderCenter.z + minHeadZ
         }
       }
       return p
     }
 
-    // Calibrated upper-torso & hip elliptic cylinder aligned to OpenDeafHuman.vrm surface measurements:
-    // ~0.435*sw depth at upper chest (relY = -0.2*sw), smoothly tapering to ~0.58*sw near lower waist/hem (relY = -0.8*sw).
-    let rx = 0.64 * sw
-    let waistT = min(1, max(0, (-relY - 0.20 * sw) / (0.60 * sw)))
+    // Calibrated upper-torso, belly & hip elliptic cylinder aligned to OpenDeafHuman.vrm actual mesh:
+    // Upper chest mesh reaches +0.491*sw, lower chest/belly reaches +0.586*sw; add ~0.08*sw hand clearance
+    // so wrists, palms, and curled fingers are NEVER buried inside or covered by the polo shirt.
+    let rx = 0.68 * sw
+    let waistT = min(1, max(0, (-relY - 0.15 * sw) / (0.60 * sw)))
     let waistSmooth = waistT * waistT * (3 - 2 * waistT)
-    let rz = (0.435 + 0.145 * waistSmooth) * sw
+    let rz = (0.57 + 0.10 * waistSmooth) * sw
     let nx = relX / rx
     if abs(relX) < rx {
-      let inUpperSigningZone = relY > -0.58 * sw
-      let frontSurfaceZ = rz * sqrt(max(0, 1 - min(0.95, nx * nx)))
-      if inUpperSigningZone || abs(relX) < 0.48 * sw {
-        // Signing in front of chest/stomach: ALWAYS project to front signing surface clear of torso.
-        let minFrontZ = max(0.36 * sw, frontSurfaceZ)
+      let inSigningTorsoZone = relY > -0.92 * sw
+      let frontSurfaceZ = rz * sqrt(max(0, 1 - min(0.92, nx * nx)))
+      if inSigningTorsoZone || abs(relX) < 0.54 * sw {
+        // Signing in front of chest/belly: ALWAYS project strictly in front of polo shirt surface.
+        let minFrontZ = max(0.52 * sw, frontSurfaceZ)
         if relZ < minFrontZ {
           p.z = shoulderCenter.z + minFrontZ
         }
-      } else if relZ < max(0.24 * sw, frontSurfaceZ) {
-        // Low resting hands near outer hips: smoothly clear outside polo hem laterally & slightly forward.
+      } else if relZ < max(0.36 * sw, frontSurfaceZ) {
+        // Low resting hands near outer hips: smoothly clear outside shorts/polo hem laterally & forward.
         let signX: Float = relX >= 0 ? 1 : -1
-        p.x = shoulderCenter.x + signX * max(abs(relX), 0.68 * sw)
-        p.z = max(p.z, shoulderCenter.z + 0.16 * sw)
+        p.x = shoulderCenter.x + signX * max(abs(relX), 0.72 * sw)
+        p.z = max(p.z, shoulderCenter.z + 0.34 * sw)
       }
-    } else if relZ < -0.10 * sw {
-      // Keep arms in front of the coronal back plane so hands never swing behind the back.
-      p.z = shoulderCenter.z - 0.10 * sw
+    } else if relZ < 0.08 * sw {
+      // Keep arms comfortably in front of the coronal torso plane so hands never swing behind the body.
+      p.z = shoulderCenter.z + 0.08 * sw
     }
     return p
   }
@@ -298,8 +300,8 @@ public enum MotionRefiner {
     let midRelX = midForearm.x - shoulderCenter.x
     let midRelZ = midForearm.z - shoulderCenter.z
 
-    let mElbow = min((0.44 * sw - elbowRelX * outwardX) / sw, (0.36 * sw - elbowRelZ) / sw)
-    let mForearm = min((0.48 * sw - abs(midRelX)) / sw, (0.32 * sw - midRelZ) / sw)
+    let mElbow = min((0.50 * sw - elbowRelX * outwardX) / sw, (0.50 * sw - elbowRelZ) / sw)
+    let mForearm = min((0.56 * sw - abs(midRelX)) / sw, (0.50 * sw - midRelZ) / sw)
     let signedMargin = max(mElbow, mForearm)
 
     let bandLo: Float = -0.06
