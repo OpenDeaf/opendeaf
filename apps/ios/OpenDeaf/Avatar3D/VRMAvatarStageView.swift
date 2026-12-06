@@ -1018,8 +1018,45 @@ private final class VRMStageController: ObservableObject {
       let halfTwist = simd_slerp(ident, twist, 0.5)
       lower.entity.setOrientation(simd_normalize(halfTwist * loBaseStage), relativeTo: stageAnchor)
     }
-    let clampedHandDelta = simd_normalize(swing * twist * loDelta)
-    palm.hand.setOrientation(simd_normalize(clampedHandDelta * palm.restHandRot), relativeTo: stageAnchor)
+    var finalHandDelta = simd_normalize(swing * twist * loDelta)
+
+    // Torso-tangent finger deflection: when the wrist is in front of the torso/head, prevent
+    // noisy 2D hand orientations from aiming the fingers backward (-Z) into the chest/belly,
+    // and gently roll inward-facing palms slightly upward/sideways so curled fingertips stay clear.
+    let actualWristPos = palm.hand.position(relativeTo: stageAnchor)
+    let nearBodyFront =
+      abs(actualWristPos.x) < 0.80 && actualWristPos.y > -1.05 && actualWristPos.y < 0.78
+      && actualWristPos.z < 0.96
+    if nearBodyFront {
+      let handLong = finalHandDelta.act(SIMD3<Float>(s, 0, 0))
+      let minAllowedZ: Float = 0.04
+      if handLong.z < minAllowedZ {
+        var safeDir = SIMD3<Float>(handLong.x, handLong.y, minAllowedZ)
+        if simd_length_squared(safeDir) < 1e-4 {
+          safeDir = SIMD3<Float>(-s * 0.4, 0.9, 0.20)
+        }
+        let deflect = quatFromTo(handLong, simd_normalize(safeDir))
+        finalHandDelta = simd_normalize(deflect * finalHandDelta)
+      }
+      // If palm still faces straight back into the chest (palmInward.z < -0.45), roll smoothly
+      // around the hand's longitudinal axis toward +Y (palm slightly up/sideways) so curled tips stay clear.
+      let palmInward = finalHandDelta.act(SIMD3<Float>(0, -1, 0))
+      if palmInward.z < -0.45 {
+        let longAxis = simd_normalize(finalHandDelta.act(SIMD3<Float>(s, 0, 0)))
+        let upHint = SIMD3<Float>(0, 1, 0.35)
+        let targetPalm = upHint - longAxis * simd_dot(upHint, longAxis)
+        let curPalm = palmInward - longAxis * simd_dot(palmInward, longAxis)
+        if simd_length_squared(targetPalm) > 1e-4 && simd_length_squared(curPalm) > 1e-4 {
+          let tN = simd_normalize(targetPalm)
+          let cN = simd_normalize(curPalm)
+          let rollAngle = atan2(simd_dot(longAxis, simd_cross(cN, tN)), min(1, max(-1, simd_dot(cN, tN))))
+          let strength = min(1, max(0, (-0.45 - palmInward.z) / 0.55)) * 0.65
+          finalHandDelta = simd_normalize(simd_quatf(angle: rollAngle * strength, axis: longAxis) * finalHandDelta)
+        }
+      }
+    }
+
+    palm.hand.setOrientation(simd_normalize(finalHandDelta * palm.restHandRot), relativeTo: stageAnchor)
     return rawHandDelta
   }
 

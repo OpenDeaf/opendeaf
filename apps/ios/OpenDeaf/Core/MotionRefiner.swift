@@ -208,29 +208,29 @@ public enum MotionRefiner {
     // Calibrated upper-torso, belly & hip elliptic cylinder aligned to OpenDeafHuman.vrm actual mesh:
     // Upper chest mesh reaches +0.491*sw, lower chest/belly reaches +0.586*sw; add ~0.08*sw hand clearance
     // so wrists, palms, and curled fingers are NEVER buried inside or covered by the polo shirt.
-    let rx = 0.68 * sw
+    let rx = 0.72 * sw
     let waistT = min(1, max(0, (-relY - 0.15 * sw) / (0.60 * sw)))
     let waistSmooth = waistT * waistT * (3 - 2 * waistT)
-    let rz = (0.57 + 0.10 * waistSmooth) * sw
+    let rz = (0.68 + 0.10 * waistSmooth) * sw
     let nx = relX / rx
     if abs(relX) < rx {
-      let inSigningTorsoZone = relY > -0.92 * sw
+      let inSigningTorsoZone = relY > -0.95 * sw
       let frontSurfaceZ = rz * sqrt(max(0, 1 - min(0.92, nx * nx)))
-      if inSigningTorsoZone || abs(relX) < 0.54 * sw {
-        // Signing in front of chest/belly: ALWAYS project strictly in front of polo shirt surface.
-        let minFrontZ = max(0.52 * sw, frontSurfaceZ)
+      if inSigningTorsoZone || abs(relX) < 0.58 * sw {
+        // Signing in front of chest/belly: keep wrist + curled fingertips strictly clear of polo shirt.
+        let minFrontZ = max(0.65 * sw, frontSurfaceZ)
         if relZ < minFrontZ {
           p.z = shoulderCenter.z + minFrontZ
         }
-      } else if relZ < max(0.36 * sw, frontSurfaceZ) {
+      } else if relZ < max(0.42 * sw, frontSurfaceZ) {
         // Low resting hands near outer hips: smoothly clear outside shorts/polo hem laterally & forward.
         let signX: Float = relX >= 0 ? 1 : -1
-        p.x = shoulderCenter.x + signX * max(abs(relX), 0.72 * sw)
-        p.z = max(p.z, shoulderCenter.z + 0.34 * sw)
+        p.x = shoulderCenter.x + signX * max(abs(relX), 0.75 * sw)
+        p.z = max(p.z, shoulderCenter.z + 0.40 * sw)
       }
-    } else if relZ < 0.08 * sw {
+    } else if relZ < 0.14 * sw {
       // Keep arms comfortably in front of the coronal torso plane so hands never swing behind the body.
-      p.z = shoulderCenter.z + 0.08 * sw
+      p.z = shoulderCenter.z + 0.14 * sw
     }
     return p
   }
