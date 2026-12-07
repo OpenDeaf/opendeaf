@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlparse
+from uuid import uuid4
 import weakref
 
 import anyio
@@ -14,6 +16,7 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from opendeaf_pose.motion_v3 import MotionFrame
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .neural_runtime import (
@@ -51,6 +54,8 @@ from .motion_v3_runtime import (
     ModelUnavailableError,
     MotionV3Runtime,
     SampleNotFoundError,
+    motion_stream_metadata,
+    pack_incremental_chunks,
 )
 
 
@@ -642,6 +647,7 @@ async def neural_slt(req: NeuralSLTRequest, request: Request):
 
 
 motion_v3_runtime = MotionV3Runtime()
+DEFAULT_V3_CHUNK_FRAMES = 6
 SampleName = Annotated[str, Field(min_length=1, max_length=255)]
 CapabilityName = Annotated[str, Field(min_length=1, max_length=64)]
 GuidanceScale = Annotated[float, Field(ge=0, allow_inf_nan=False)]
@@ -659,8 +665,9 @@ class ClausePlanInput(BaseModel):
 
 class MotionV3Command(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    chunk_size: int = Field(default=6, ge=1, le=MAX_CHUNK_FRAMES)
+    chunk_size: int = Field(default=DEFAULT_V3_CHUNK_FRAMES, ge=1, le=MAX_CHUNK_FRAMES)
     capabilities: list[CapabilityName] = Field(default_factory=list, max_length=16)
+    request_id: Annotated[str, Field(min_length=1, max_length=128)] | None = None
     first_chunk_frames: int | None = Field(default=None, ge=1, le=MAX_CHUNK_FRAMES)
     steady_chunk_frames: int | None = Field(default=None, ge=1, le=MAX_CHUNK_FRAMES)
 
@@ -794,80 +801,129 @@ def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dic
     return root_elig
 
 
-def _motion_v3_payload(
+def _motion_v3_sample_payload(
     command: MotionV3SampleCommand | MotionV3SynthesisCommand,
-    clause_plans: tuple[ClausePlan, ...] = (),
+    source_span_ids: list[str] | None,
+    name: str,
+    sample_fallback: bool,
 ):
-    wants_provenance = "provenance_v1" in command.capabilities
     chunk_size = command.steady_chunk_frames or command.chunk_size
-    source_span_ids = (
-        [c.source_span_id for c in clause_plans if c.source_span_id]
-        if clause_plans and any(c.source_span_id for c in clause_plans)
-        else None
+    frames = motion_v3_runtime.sample_frames(name)
+    start, loci, chunks = motion_v3_runtime.stream_frames_as_od3m_chunks(
+        frames, chunk_size=chunk_size, first_chunk_frames=command.first_chunk_frames,
+        source_span_ids=source_span_ids,
     )
+    provenance = None
+    if "provenance_v1" in command.capabilities:
+        provenance = motion_v3_runtime.sample_provenance(
+            name,
+            stream_id=start["stream_id"],
+            metadata_revision=(loci if loci is not None else start)["metadata_revision"],
+            sample_fallback=sample_fallback,
+        )
+    return start, provenance, loci, chunks
 
-    if command.type == "sample" or command.mode == "sample":
-        frames = motion_v3_runtime.sample_frames(command.name)
+
+def _motion_v3_synthesis_payload(
+    command: MotionV3SynthesisCommand,
+    source_span_ids: list[str] | None,
+    engine_info: dict | None,
+    controls_applied: tuple[str, ...],
+    motion: Sequence[MotionFrame] | Iterator[Sequence[MotionFrame]],
+    first_size: int,
+    steady_size: int,
+):
+    remaining_chunks = None
+    if isinstance(motion, Iterator):
+        stream_id = uuid4()
+        remaining_chunks = pack_incremental_chunks(motion, stream_id)
+        # Pack chunk zero before announcing the stream. An empty iterator fails here.
+        chunks: Iterable[bytes] = (next(remaining_chunks),)
+        # All snapshots for this stream are sent before any chunks use revision zero.
+        start, loci = motion_stream_metadata(stream_id, source_span_ids=source_span_ids, loci_revision=0)
+    else:
+        if not motion:
+            raise ValueError("OpenSign V3 returned no motion frames")
         start, loci, chunks = motion_v3_runtime.stream_frames_as_od3m_chunks(
-            frames, chunk_size=chunk_size, source_span_ids=source_span_ids,
+            motion, chunk_size=steady_size, first_chunk_frames=first_size,
+            source_span_ids=source_span_ids,
         )
-        revision = loci["metadata_revision"] if loci is not None else start["metadata_revision"]
-        provenance = (
-            motion_v3_runtime.sample_provenance(
-                command.name,
-                stream_id=start["stream_id"],
-                metadata_revision=revision,
-                sample_fallback=False,
-            )
-            if wants_provenance
-            else None
-        )
-        return start, provenance, loci, chunks
 
-    used_fallback_sample: str | None = None
-    engine_info: dict | None = None
-    controls_applied: tuple[str, ...] = ()
+    provenance = None
+    if "provenance_v1" in command.capabilities:
+        provenance = motion_v3_runtime.generated_provenance(
+            stream_id=start["stream_id"],
+            metadata_revision=(loci if loci is not None else start)["metadata_revision"],
+            controls_applied=controls_applied,
+            engine_info=engine_info,
+        )
+    return (start, provenance, loci, chunks), remaining_chunks
+
+
+async def _send_motion_v3_payload(
+    websocket: WebSocket, start: dict, provenance: dict | None, loci: dict | None, chunks: Iterable[bytes],
+):
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    await websocket.send_json(start)
+    if provenance is not None:
+        await websocket.send_json(provenance)
+    if loci is not None:
+        await websocket.send_json(loci)
+    for chunk in chunks:
+        await websocket.send_bytes(chunk)
+
+
+async def _send_motion_v3(
+    websocket: WebSocket,
+    command: MotionV3SampleCommand | MotionV3SynthesisCommand,
+    clause_plans: tuple[ClausePlan, ...],
+):
+    source_span_ids = [clause.source_span_id for clause in clause_plans if clause.source_span_id] or None
+    if isinstance(command, MotionV3SampleCommand) or command.mode == "sample":
+        payload = await anyio.to_thread.run_sync(
+            _motion_v3_sample_payload, command, source_span_ids, command.name, False,
+        )
+        await _send_motion_v3_payload(websocket, *payload)
+        return
+
+    wants_incremental = "incremental_commits_v1" in command.capabilities
+    # iOS sends the historical chunk_size=6 default even when negotiating incremental commits.
+    default_first_size = 3 if wants_incremental and command.chunk_size == DEFAULT_V3_CHUNK_FRAMES else command.chunk_size
+    first_size = command.first_chunk_frames or default_first_size
+    steady_size = command.steady_chunk_frames or command.chunk_size
+    started = False
     try:
-        frames, engine_info, controls_applied = motion_v3_runtime.synthesize_with_metadata(
+        async with motion_v3_runtime.stream_synthesize(
             command.text,
+            # The resolved plan already carries the language-appropriate NMM requests.
             plan=clause_plans,
+            first_chunk_frames=first_size,
+            steady_chunk_frames=steady_size,
             sign_language=command.sign_language.lower(),
             duration_frames=command.duration_frames,
             num_steps=command.num_steps,
             solver=command.solver,
             cfg_scales=tuple(command.cfg_scales),
             seed=command.seed,
-        )
-        if not frames:
-            raise ValueError("OpenSign V3 returned no motion frames")
+        ) as (engine_info, controls_applied, motion):
+            payload, remaining_chunks = await anyio.to_thread.run_sync(
+                _motion_v3_synthesis_payload, command, source_span_ids, engine_info, controls_applied,
+                motion, first_size, steady_size,
+            )
+            if remaining_chunks is not None:
+                started = True
+                await _send_motion_v3_payload(websocket, *payload)
+                while (chunk := await anyio.to_thread.run_sync(next, remaining_chunks, None)) is not None:
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                    await websocket.send_bytes(chunk)
+                return
     except ModelUnavailableError:
-        if not command.fallback_sample:
+        if started or not command.fallback_sample:
             raise
         name = command.name if command.fallback_sample is True else command.fallback_sample
-        frames = motion_v3_runtime.sample_frames(name)
-        used_fallback_sample = name
+        payload = await anyio.to_thread.run_sync(_motion_v3_sample_payload, command, source_span_ids, name, True)
 
-    start, loci, chunks = motion_v3_runtime.stream_frames_as_od3m_chunks(
-        frames, chunk_size=chunk_size, source_span_ids=source_span_ids,
-    )
-    revision = loci["metadata_revision"] if loci is not None else start["metadata_revision"]
-    if not wants_provenance:
-        provenance = None
-    elif used_fallback_sample is not None:
-        provenance = motion_v3_runtime.sample_provenance(
-            used_fallback_sample,
-            stream_id=start["stream_id"],
-            metadata_revision=revision,
-            sample_fallback=True,
-        )
-    else:
-        provenance = motion_v3_runtime.generated_provenance(
-            stream_id=start["stream_id"],
-            metadata_revision=revision,
-            controls_applied=controls_applied,
-            engine_info=engine_info,
-        )
-    return start, provenance, loci, chunks
+    await _send_motion_v3_payload(websocket, *payload)
 
 
 @app.websocket("/api/v3/motion/stream")
@@ -907,31 +963,33 @@ async def motion_v3_stream(websocket: WebSocket):
                 return
             clause_plans = _resolve_v3_clause_plans(command)
 
-        try:
-            start, provenance, loci, chunks = await anyio.to_thread.run_sync(
-                _motion_v3_payload, command, clause_plans
-            )
-        except ModelUnavailableError:
-            await fail("v3_model_unavailable", "OpenSign V3 checkpoints are unavailable.")
-            return
-        except ModelBusyError:
-            await fail("v3_model_busy", "The OpenSign V3 worker is busy. Try again shortly.")
-            return
-        except SampleNotFoundError:
-            await fail("sample_not_found", "OD3M sample not found.")
-            return
-        except Exception as exc:
-            logging.warning("OpenSign V3 stream failed (%s)", type(exc).__name__)
-            await fail("motion_failed", "Could not prepare V3 motion.")
-            return
-        await websocket.send_json(start)
-        if provenance is not None:
-            await websocket.send_json(provenance)
-        if loci is not None:
-            await websocket.send_json(loci)
-        for chunk in chunks:
-            await websocket.send_bytes(chunk)
-        await websocket.close()
+        async def send_stream(cancel_scope: anyio.CancelScope):
+            try:
+                try:
+                    await _send_motion_v3(websocket, command, clause_plans)
+                except WebSocketDisconnect:
+                    raise
+                except ModelUnavailableError:
+                    await fail("v3_model_unavailable", "OpenSign V3 checkpoints are unavailable.")
+                except ModelBusyError:
+                    await fail("v3_model_busy", "The OpenSign V3 worker is busy. Try again shortly.")
+                except SampleNotFoundError:
+                    await fail("sample_not_found", "OD3M sample not found.")
+                except Exception as exc:
+                    logging.warning("OpenSign V3 stream failed (%s)", type(exc).__name__)
+                    await fail("motion_failed", "Could not prepare V3 motion.")
+                else:
+                    await websocket.close()
+            except WebSocketDisconnect:
+                pass
+            finally:
+                cancel_scope.cancel()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(send_stream, tasks.cancel_scope)
+            while (await websocket.receive())["type"] != "websocket.disconnect":
+                pass
+            tasks.cancel_scope.cancel()
     except WebSocketDisconnect:
         return
 

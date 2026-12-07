@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import inspect
+from itertools import chain
 import json
 import logging
 import os
@@ -11,8 +13,10 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, AsyncIterator, Callable, Iterator, Sequence
 from uuid import UUID, uuid4
+
+import anyio
 
 from .neural_runtime import _REPO_ROOT
 
@@ -39,7 +43,7 @@ _ENGINE_DIR = _REPO_ROOT / "models/opensign-v3"
 MAX_CHUNK_FRAMES = 0xffff
 _MAX_SAMPLE_BYTES = HEADER.size + MAX_CHUNK_FRAMES * FRAME_SIZE
 DEFAULT_SAMPLE = "diag_thumb_index_pinch"
-SERVER_CAPABILITIES: tuple[str, ...] = ("provenance_v1", "clause_plan_v1")
+SERVER_CAPABILITIES: tuple[str, ...] = ("provenance_v1", "clause_plan_v1", "incremental_commits_v1")
 logger = logging.getLogger(__name__)
 
 
@@ -87,33 +91,29 @@ def _engine_accepts_plan(engine: Any) -> bool:
     )
 
 
-def _extract_requested_controls(plan: Sequence[Any] | None) -> tuple[str, ...]:
-    if not plan:
-        return ()
-    controls: list[str] = []
-    for clause in plan:
+def _controls_applied(
+    engine_info: dict[str, Any] | None,
+    plan: Sequence[Any] | None,
+    nmm_tags: Sequence[str] = (),
+) -> tuple[str, ...]:
+    supported = (engine_info or {}).get("supported_controls") or ()
+    controls = list(nmm_tags)
+    for clause in plan or ():
         raw = getattr(clause, "controls_requested", None)
         if raw is None and isinstance(clause, dict):
             raw = clause.get("controls_requested", clause.get("nmm_tags", ()))
         if raw:
-            for item in raw:
-                if isinstance(item, str) and item not in controls:
-                    controls.append(item)
-    return tuple(controls)
+            controls.extend(item for item in raw if isinstance(item, str))
+    return tuple(tag for tag in dict.fromkeys(controls) if tag in supported)
 
 
-def stream_frames_as_od3m_chunks(
-    frames: Sequence[MotionFrame],
+def motion_stream_metadata(
+    stream_uuid: UUID,
     *,
-    chunk_size: int = 6,
-    stream_id: UUID | str | None = None,
     loci_anchors: dict | None = None,
     source_span_ids: Sequence[str] | None = None,
-) -> tuple[dict, dict | None, list[bytes]]:
-    """Package a new stream with contiguous zero-based frame indices."""
-    if type(chunk_size) is not int or not 1 <= chunk_size <= MAX_CHUNK_FRAMES:
-        raise ValueError("chunk_size must fit in a nonzero uint16")
-    stream_uuid = uuid4() if stream_id is None else UUID(str(stream_id))
+    loci_revision: int = 1,
+) -> tuple[dict, dict | None]:
     start = StartMessage(
         type="start", schema_id=SCHEMA_ID, stream_id=str(stream_uuid), metadata_revision=0,
         rig_id=RIG_ID, rig_hash=RIG_HASH, fps=FPS, t0_us=time.time_ns() // 1000,
@@ -122,19 +122,52 @@ def stream_frames_as_od3m_chunks(
     if loci_anchors is not None or source_span_ids is not None:
         loci = LociMessage.model_validate_json(json.dumps({
             "type": "loci", "schema_id": SCHEMA_ID, "stream_id": start.stream_id,
-            "metadata_revision": 1,
+            "metadata_revision": loci_revision,
             "anchors": loci_anchors if loci_anchors is not None else {"LOC_L": None, "LOC_R": None},
             "source_span_ids": list(source_span_ids) if source_span_ids is not None else [],
         }))
-    revision = loci.metadata_revision if loci is not None else start.metadata_revision
-    chunks = [
-        pack_chunk(MotionChunk(
-            stream_uuid, first, revision, first + chunk_size >= len(frames),
-            tuple(frames[first:first + chunk_size]),
-        ))
-        for first in range(0, max(1, len(frames)), chunk_size)
-    ]
-    return start.model_dump(mode="json"), loci.model_dump(mode="json") if loci else None, chunks
+    return start.model_dump(mode="json"), loci.model_dump(mode="json") if loci else None
+
+
+def stream_frames_as_od3m_chunks(
+    frames: Sequence[MotionFrame],
+    *,
+    chunk_size: int = 6,
+    first_chunk_frames: int | None = None,
+    stream_id: UUID | str | None = None,
+    loci_anchors: dict | None = None,
+    source_span_ids: Sequence[str] | None = None,
+) -> tuple[dict, dict | None, list[bytes]]:
+    """Package buffered motion with contiguous zero-based frame indices."""
+    first_size = chunk_size if first_chunk_frames is None else first_chunk_frames
+    if any(type(size) is not int or not 1 <= size <= MAX_CHUNK_FRAMES for size in (chunk_size, first_size)):
+        raise ValueError("Chunk sizes must fit in a nonzero uint16")
+    stream_uuid = uuid4() if stream_id is None else UUID(str(stream_id))
+    start, loci = motion_stream_metadata(
+        stream_uuid, loci_anchors=loci_anchors, source_span_ids=source_span_ids,
+    )
+    revision = (loci if loci is not None else start)["metadata_revision"]
+    chunks = []
+    for first in chain((0,), range(first_size, len(frames), chunk_size)):
+        end = first + (chunk_size if first else first_size)
+        chunks.append(pack_chunk(MotionChunk(
+            stream_uuid, first, revision, end >= len(frames), tuple(frames[first:end]),
+        )))
+    return start, loci, chunks
+
+
+def pack_incremental_chunks(
+    chunks: Iterator[Sequence[MotionFrame]], stream_id: UUID,
+) -> Iterator[bytes]:
+    first = 0
+    for frames in chunks:
+        if not frames:
+            raise ValueError("OpenSign V3 returned an empty motion chunk")
+        yield pack_chunk(MotionChunk(stream_id, first, 0, False, tuple(frames)))
+        first += len(frames)
+    if first == 0:
+        raise ValueError("OpenSign V3 returned no motion frames")
+    yield pack_chunk(MotionChunk(stream_id, first, 0, True, ()))
 
 
 class MotionV3Runtime:
@@ -147,7 +180,7 @@ class MotionV3Runtime:
         monotonic: Callable[[], float] = time.monotonic,
     ):
         self._load_lock = threading.Lock()
-        self._inference_lock = threading.Lock()
+        self._synth_lock = threading.Lock()
         self._loaded_state: _LoadedEngine | None = None
         self._failed_load: _FailedLoad | None = None
         self._retry_backoff_s = retry_backoff_s
@@ -237,6 +270,29 @@ class MotionV3Runtime:
     def _load_engine(self) -> tuple[Any, dict[str, Any] | None]:
         return self.ensure_loaded()
 
+    @contextmanager
+    def _synthesis_slot(self) -> Iterator[None]:
+        if not self._synth_lock.acquire(blocking=False):
+            raise ModelBusyError
+        try:
+            yield
+        finally:
+            self._synth_lock.release()
+
+    def _require_engine(self) -> tuple[Any, dict[str, Any] | None]:
+        engine, engine_info = self.ensure_loaded()
+        if engine is None:
+            raise ModelUnavailableError
+        return engine, engine_info
+
+    @staticmethod
+    def _synthesize(
+        engine: Any, text: str, plan: Sequence[Any] | None, options: dict[str, Any],
+    ) -> list[MotionFrame]:
+        if plan is not None and _engine_accepts_plan(engine):
+            return engine.synthesize(text, plan=plan, **options)
+        return engine.synthesize(text, **options)
+
     def synthesize_with_metadata(
         self,
         text: str,
@@ -245,24 +301,60 @@ class MotionV3Runtime:
         **options: Any,
     ) -> tuple[list[MotionFrame], dict[str, Any] | None, tuple[str, ...]]:
         """Synthesize frames using ABI-gated `plan=` forwarding and checkpoint control gating."""
-        if not self._inference_lock.acquire(blocking=False):
-            raise ModelBusyError
-        try:
-            engine, engine_info = self.ensure_loaded()
-            if engine is None:
-                raise ModelUnavailableError
-            supported_controls = tuple(
-                str(c) for c in ((engine_info or {}).get("supported_controls") or ())
+        with self._synthesis_slot():
+            engine, engine_info = self._require_engine()
+            frames = self._synthesize(engine, text, plan, options)
+            return frames, engine_info, _controls_applied(engine_info, plan)
+
+    def _prepare_stream_synthesis(
+        self,
+        text: str,
+        plan: Sequence[Any] | None,
+        first_chunk_frames: int,
+        steady_chunk_frames: int,
+        options: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, tuple[str, ...], Sequence[MotionFrame] | Iterator[Sequence[MotionFrame]]]:
+        engine, engine_info = self._require_engine()
+        stream_chunks = getattr(engine, "stream_chunks", None)
+        if not callable(stream_chunks):
+            frames = self._synthesize(engine, text, plan, options)
+            return engine_info, _controls_applied(engine_info, plan), frames
+
+        applied = _controls_applied(engine_info, plan, options.get("nmm_tags", ()))
+        chunks = iter(stream_chunks(
+            text, plan=plan, first_chunk_frames=first_chunk_frames,
+            steady_chunk_frames=steady_chunk_frames, **options,
+        ))
+        return engine_info, applied, chunks
+
+    @asynccontextmanager
+    async def stream_synthesize(
+        self,
+        text: str,
+        *,
+        plan: Sequence[Any] | None = None,
+        first_chunk_frames: int = 3,
+        steady_chunk_frames: int = 6,
+        **options: Any,
+    ) -> AsyncIterator[
+        tuple[dict[str, Any] | None, tuple[str, ...], Sequence[MotionFrame] | Iterator[Sequence[MotionFrame]]]
+    ]:
+        """Hold the synthesis slot until the caller finishes consuming the engine iterator."""
+        with self._synthesis_slot():
+            engine_info, applied, motion = await anyio.to_thread.run_sync(
+                self._prepare_stream_synthesis, text, plan, first_chunk_frames, steady_chunk_frames, options,
             )
-            requested_controls = _extract_requested_controls(plan)
-            controls_applied = tuple(c for c in requested_controls if c in supported_controls)
-            if plan is not None and _engine_accepts_plan(engine):
-                frames = engine.synthesize(text, plan=plan, **options)
-            else:
-                frames = engine.synthesize(text, **options)
-            return frames, engine_info, controls_applied
-        finally:
-            self._inference_lock.release()
+            if isinstance(motion, Iterator):
+                try:
+                    yield engine_info, applied, motion
+                finally:
+                    close = getattr(motion, "close", None)
+                    if callable(close):
+                        # Thread pulls finish before AnyIO unwinds cancellation. Close before releasing the slot.
+                        with anyio.CancelScope(shield=True):
+                            await anyio.to_thread.run_sync(close)
+                return
+        yield engine_info, applied, motion
 
     def synthesize(
         self,

@@ -1,18 +1,22 @@
 import json
 import sys
+from threading import Event
 from types import ModuleType
 from uuid import UUID
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from opendeaf_bridge import main
-from opendeaf_bridge.motion_v3_runtime import MotionV3Runtime, stream_frames_as_od3m_chunks
+from opendeaf_bridge.motion_v3_runtime import ModelUnavailableError, MotionV3Runtime, stream_frames_as_od3m_chunks
 from opendeaf_pose import motion_v3 as wire
 
 SOCKET = "/api/v3/motion/stream"
 DIAGNOSTIC = "diag_thumb_index_pinch"
+CAPABILITIES = ["provenance_v1", "clause_plan_v1", "incremental_commits_v1"]
+SYNTHESIS = {"type": "synthesize", "text": "we eat dinner at home"}
 
 
 @pytest.fixture
@@ -77,7 +81,7 @@ def test_status_and_safe_sample_downloads(client, tmp_path, monkeypatch):
     assert status == {
         "schema_id": wire.SCHEMA_ID, "rig_id": wire.RIG_ID, "rig_hash": wire.RIG_HASH,
         "fps": 30, "v3_model_ready": False, "can_synthesize": False,
-        "model_state": "unconfigured", "capabilities": ["provenance_v1", "clause_plan_v1"],
+        "model_state": "unconfigured", "capabilities": CAPABILITIES,
         "supported_controls": [], "engine_info": None,
         "available_samples": [
             "HKSL sample", "diag_index_pip_100deg", "diag_open_hands",
@@ -190,6 +194,10 @@ def test_synthesis_uses_configured_engine_and_applies_safety_first(client, monke
     {"type": "sample", "chunk_size": 0},
     {"type": "sample", "chunk_size": "6"},
     {"type": "synthesize", "text": "dinner", "cfg_scales": [1, 2]},
+    {**SYNTHESIS, "request_id": ""},
+    {**SYNTHESIS, "request_id": "x" * 129},
+    {**SYNTHESIS, "request_id": 42},
+    {**SYNTHESIS, "unrecognized_field": True},
 ])
 def test_malformed_commands_close_with_protocol_error(client, command):
     assert read_error(client, command) == "invalid_request"
@@ -211,6 +219,287 @@ def test_pack_stream_loci_and_empty_final_chunk():
     assert wire.unpack_chunk(chunks[0]) == wire.MotionChunk(
         UUID(stream_id), 0, loci.metadata_revision, True, (),
     )
+
+
+def test_incremental_status_advertisement_does_not_lock_or_load(client, monkeypatch):
+    class ForbiddenLoadLock:
+        def __enter__(self):
+            pytest.fail("Status must not enter the checkpoint load lock")
+
+        def acquire(self, *_args, **_kwargs):
+            pytest.fail("Status must not acquire the checkpoint load lock")
+
+    runtime = main.motion_v3_runtime
+    monkeypatch.setenv("OPENDEAF_V3_VAE_CKPT", "vae")
+    monkeypatch.setenv("OPENDEAF_V3_CFM_CKPT", "cfm")
+    monkeypatch.setattr(runtime, "_load_lock", ForbiddenLoadLock())
+    monkeypatch.setattr(runtime, "ensure_loaded", lambda: pytest.fail("Status must not load the engine"))
+    response = client.get("/api/v3/status")
+    assert response.status_code == 200
+    assert response.json()["model_state"] == "configured_cold"
+    assert response.json()["capabilities"] == CAPABILITIES
+
+
+def configure_streaming_engine(monkeypatch, engine):
+    runtime = main.motion_v3_runtime
+    monkeypatch.setattr(runtime, "ensure_loaded", lambda: (engine, engine.info()))
+    return runtime
+
+
+@pytest.mark.parametrize("supported", [[], ["[BROW_UP_YN_Q]"]], ids=["legacy-v2.1", "control-capable"])
+def test_incremental_delivers_chunk_zero_before_chunk_one_and_rejects_busy(client, monkeypatch, supported):
+    allow_second = Event()
+    second_pull_started = Event()
+    frames = tuple(wire.MotionFrame(root=(i / 8, 1.0, 0.0)) for i in range(9))
+    caller = []
+
+    class StreamingEngine:
+        def info(self):
+            return {"supported_controls": supported, "calibration_version": "test-calibration"}
+
+        def stream_chunks(self, text, *, first_chunk_frames, steady_chunk_frames, plan, **options):
+            caller.append(text)
+            assert options["num_steps"] == 8 and options["duration_frames"] == 9
+            assert options["solver"] == "euler" and options["seed"] == 23
+            assert options["cfg_scales"] == (1.6, 3.2, 3.2, 2.2)
+            assert plan[0].controls_requested == ("[BROW_UP_YN_Q]", "[HEADSHAKE_NEG]")
+            assert (first_chunk_frames, steady_chunk_frames) == (3, 6)
+            yield frames[:first_chunk_frames]
+            second_pull_started.set()
+            assert allow_second.wait(timeout=5), "Chunk one should wait for delivery of chunk zero"
+            yield frames[first_chunk_frames:]
+
+        def synthesize(self, *_args, **_kwargs):
+            pytest.fail("The streaming ABI must be used in preference to synthesize()")
+
+    runtime = configure_streaming_engine(monkeypatch, StreamingEngine())
+    command = {
+        **SYNTHESIS,
+        "capabilities": CAPABILITIES,
+        "request_id": "01234567-89ab-4def-8123-0123456789ab",
+        "chunk_size": 6,  # iOS always sends the legacy default.
+        "sign_language": "asl",
+        "plan": [{
+            "text": SYNTHESIS["text"], "source_span_id": "doc:clause-0",
+            "nmm_tags": ["[BROW_UP_YN_Q]", "[HEADSHAKE_NEG]"],
+        }],
+        "num_steps": 8,
+        "duration_frames": 9,
+        "solver": "euler",
+        "seed": 23,
+    }
+    with client.websocket_connect(SOCKET) as socket:
+        try:
+            socket.send_json(command)
+            start = wire.NEGOTIATED_CONTROL_MESSAGES.validate_json(socket.receive_text())
+            provenance = wire.NEGOTIATED_CONTROL_MESSAGES.validate_json(socket.receive_text())
+            loci = wire.NEGOTIATED_CONTROL_MESSAGES.validate_json(socket.receive_text())
+            first = wire.unpack_chunk(socket.receive_bytes())
+            assert isinstance(start, wire.StartMessage)
+            assert isinstance(provenance, wire.ProvenanceMessage)
+            assert isinstance(loci, wire.LociMessage)
+            assert start.stream_id == provenance.stream_id == loci.stream_id
+            assert start.metadata_revision == provenance.metadata_revision == loci.metadata_revision == 0
+            assert loci.source_span_ids == ["doc:clause-0"]
+            assert provenance.stream_kind == "generated_render" and not provenance.sample_fallback
+            assert provenance.calibration_version == "test-calibration"
+            assert provenance.controls_applied == supported
+            assert first == wire.MotionChunk(UUID(start.stream_id), 0, 0, False, frames[:3])
+            assert second_pull_started.wait(timeout=2) and not allow_second.is_set()
+
+            assert read_error(client, command) == "v3_model_busy"
+            assert caller == [SYNTHESIS["text"]]
+            assert runtime._synth_lock.locked()
+        finally:
+            allow_second.set()
+
+        second = wire.unpack_chunk(socket.receive_bytes())
+        final = wire.unpack_chunk(socket.receive_bytes())
+        assert second == wire.MotionChunk(first.stream_id, 3, 0, False, frames[3:])
+        assert final == wire.MotionChunk(first.stream_id, 9, 0, True, ())
+        with pytest.raises(WebSocketDisconnect) as closed:
+            socket.receive_bytes()
+        assert closed.value.code == 1000
+    assert not runtime._synth_lock.locked()
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    ({}, [6, 6, 0]),
+    ({"capabilities": ["incremental_commits_v1"]}, [3, 6, 3, 0]),
+    ({"capabilities": ["incremental_commits_v1"], "first_chunk_frames": 6}, [6, 6, 0]),
+    ({"capabilities": ["incremental_commits_v1"], "chunk_size": 4, "first_chunk_frames": 2}, [2, 4, 4, 2, 0]),
+    ({"capabilities": ["incremental_commits_v1"], "first_chunk_frames": 2, "steady_chunk_frames": 5}, [2, 5, 5, 0]),
+])
+def test_streaming_chunk_size_overrides(client, monkeypatch, options, expected):
+    class StreamingEngine:
+        def info(self):
+            return {}
+
+        def stream_chunks(self, _text, *, first_chunk_frames, steady_chunk_frames, **_options):
+            frame = wire.MotionFrame()
+            yield (frame,) * first_chunk_frames
+            for offset in range(first_chunk_frames, 12, steady_chunk_frames):
+                yield (frame,) * min(steady_chunk_frames, 12 - offset)
+
+    configure_streaming_engine(monkeypatch, StreamingEngine())
+    with client.websocket_connect(SOCKET) as socket:
+        socket.send_json({**SYNTHESIS, **options})
+        _, frames, lengths = read_stream(socket)
+    assert len(frames) == 12
+    assert lengths == expected
+
+
+def test_disconnect_closes_iterator_and_releases_synthesis_slot(client, monkeypatch):
+    pulls = []
+    iterator_closed = Event()
+    raw_send = main.WebSocket.send_bytes
+    block_first_send = True
+
+    async def send_then_wait_for_disconnect(websocket, payload):
+        nonlocal block_first_send
+        await raw_send(websocket, payload)
+        if block_first_send:
+            block_first_send = False
+            await anyio.sleep_forever()
+
+    class StreamingEngine:
+        def info(self):
+            return {}
+
+        def stream_chunks(self, _text, **_options):
+            try:
+                for size in (3, 6):
+                    pulls.append(size)
+                    yield (wire.MotionFrame(),) * size
+            finally:
+                iterator_closed.set()
+
+    runtime = configure_streaming_engine(monkeypatch, StreamingEngine())
+    monkeypatch.setattr(main.WebSocket, "send_bytes", send_then_wait_for_disconnect)
+    command = {**SYNTHESIS, "capabilities": ["incremental_commits_v1"]}
+    with client.websocket_connect(SOCKET) as socket:
+        socket.send_json(command)
+        assert socket.receive_json()["type"] == "start"
+        assert len(wire.unpack_chunk(socket.receive_bytes()).frames) == 3
+        assert runtime._synth_lock.locked()
+        socket.close()
+        # The actual disconnect event closes the iterator, even before TestClient cancels the session.
+        assert iterator_closed.wait(timeout=2)
+    assert pulls == [3]
+    assert not runtime._synth_lock.locked()
+
+    with client.websocket_connect(SOCKET) as socket:
+        socket.send_json(command)
+        _, _, lengths = read_stream(socket)
+    assert lengths == [3, 6, 0]
+
+
+def test_disconnect_waits_for_inflight_pull_without_pulling_again(client, monkeypatch):
+    pulling_second = Event()
+    finish_second = Event()
+    disconnect_seen = Event()
+    pulls = []
+    sent = []
+    raw_receive = main.WebSocket.receive
+    raw_send = main.WebSocket.send_bytes
+
+    async def receive(websocket):
+        message = await raw_receive(websocket)
+        if message["type"] == "websocket.disconnect":
+            disconnect_seen.set()
+        return message
+
+    async def send_bytes(websocket, payload):
+        sent.append(wire.unpack_chunk(payload).first_frame_index)
+        await raw_send(websocket, payload)
+
+    class StreamingEngine:
+        def info(self):
+            return {}
+
+        def stream_chunks(self, _text, **_options):
+            frame = wire.MotionFrame()
+            yield (frame,) * 3
+            pulls.append(1)
+            pulling_second.set()
+            assert finish_second.wait(timeout=5)
+            yield (frame,) * 6
+            pulls.append(2)
+            yield (frame,) * 6
+
+    runtime = configure_streaming_engine(monkeypatch, StreamingEngine())
+    monkeypatch.setattr(main.WebSocket, "receive", receive)
+    monkeypatch.setattr(main.WebSocket, "send_bytes", send_bytes)
+    with client.websocket_connect(SOCKET) as socket:
+        try:
+            socket.send_json({**SYNTHESIS, "capabilities": ["incremental_commits_v1"]})
+            assert socket.receive_json()["type"] == "start"
+            assert len(wire.unpack_chunk(socket.receive_bytes()).frames) == 3
+            assert pulling_second.wait(timeout=2)
+            socket.close()
+            assert disconnect_seen.wait(timeout=2)
+            assert runtime._synth_lock.locked()
+        finally:
+            finish_second.set()
+    assert not runtime._synth_lock.locked()
+    assert pulls == [1]
+    assert sent == [0]
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    (None, "motion_failed"),
+    (ValueError, "motion_failed"),
+    (ModelUnavailableError, "v3_model_unavailable"),
+])
+def test_incremental_first_pull_failure_precedes_start(client, monkeypatch, failure, expected):
+    class StreamingEngine:
+        def info(self):
+            return {}
+
+        def stream_chunks(self, _text, **_options):
+            if failure is not None:
+                raise failure
+            yield from ()
+
+    runtime = configure_streaming_engine(monkeypatch, StreamingEngine())
+    command = {**SYNTHESIS, "capabilities": CAPABILITIES}
+    assert read_error(client, command) == expected
+    assert not runtime._synth_lock.locked()
+
+    fallback_command = {**command, "fallback_sample": True}
+    if failure is not ModelUnavailableError:
+        assert read_error(client, fallback_command) == expected
+        return
+
+    with client.websocket_connect(SOCKET) as socket:
+        socket.send_json(fallback_command)
+        assert socket.receive_json()["type"] == "start"
+        provenance = wire.NEGOTIATED_CONTROL_MESSAGES.validate_json(socket.receive_text())
+        assert isinstance(provenance, wire.ProvenanceMessage)
+        assert provenance.stream_kind == "diagnostic_sample" and provenance.sample_fallback
+        chunks = [wire.unpack_chunk(socket.receive_bytes()) for _ in range(10)]
+        assert chunks[-1].final and len(chunks[-1].frames) == 6
+
+
+def test_committed_incremental_stream_never_switches_to_fallback(client, monkeypatch):
+    class StreamingEngine:
+        def info(self):
+            return {}
+
+        def stream_chunks(self, _text, **_options):
+            yield (wire.MotionFrame(),) * 3
+            raise ModelUnavailableError
+
+    runtime = configure_streaming_engine(monkeypatch, StreamingEngine())
+    with client.websocket_connect(SOCKET) as socket:
+        socket.send_json({**SYNTHESIS, "capabilities": ["incremental_commits_v1"], "fallback_sample": True})
+        assert socket.receive_json()["type"] == "start"
+        assert not wire.unpack_chunk(socket.receive_bytes()).final
+        error = socket.receive_json()
+        assert error["type"] == "error" and error["code"] == "v3_model_unavailable"
+        with pytest.raises(WebSocketDisconnect):
+            socket.receive_bytes()
+    assert not runtime._synth_lock.locked()
 
 
 def test_status_never_loads_and_failed_config_can_retry(monkeypatch):
