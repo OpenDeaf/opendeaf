@@ -7,6 +7,8 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
+from contextlib import closing
 from pathlib import Path
 
 import torch
@@ -20,6 +22,7 @@ def resolve_device(device):
 
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+CACHE_SCHEMA_VERSION = 2
 
 
 class CaptionEncoder:
@@ -30,7 +33,7 @@ class CaptionEncoder:
         self.device, self.max_text_len = resolve_device(device), max_text_len
         if max_text_len < 1 or cond_dim < 1 or dtype not in DTYPES:
             raise ValueError("Invalid caption encoder dimensions or dtype")
-        self.storage_dtype = DTYPES[dtype] if dtype != "float32" else torch.float16
+        self.storage_dtype = DTYPES[dtype]
         self.cond_dim = cond_dim
         if backend == "hashed_test":
             return
@@ -90,37 +93,46 @@ def _blob(tensor):
 
 def build_embedding_cache(shard_paths, output_path, *, model_name_or_path="Qwen/Qwen3-4B",
                           backend="hf", max_text_len=64, batch_size=16, device="auto",
-                          dtype="bfloat16", local_files_only=False, cond_dim=128):
+                          dtype="bfloat16", local_files_only=False, cond_dim=128, manifest=None,
+                          release_track=None):
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
-    records = index_clips(shard_paths)
+    records = index_clips(shard_paths, release_track=release_track, require_valid_caption=True, manifest=manifest)
     if not records:
         raise ValueError("No caption records in the supplied shards")
     encoder = CaptionEncoder(model_name_or_path, backend, max_text_len=max_text_len, device=device,
                              dtype=dtype, local_files_only=local_files_only, cond_dim=cond_dim)
     meta = dict(model_name=str(model_name_or_path) if backend == "hf" else "hashed_test",
                 backend=backend, max_text_len=max_text_len, cond_dim=encoder.cond_dim,
-                dtype=str(encoder.storage_dtype).split(".")[-1], encoder_dtype=dtype, count=len(records), version=1)
+                dtype=dtype, pooled_dtype="float32", encoder_dtype=dtype, count=len(records),
+                version=CACHE_SCHEMA_VERSION, schema_version=CACHE_SCHEMA_VERSION)
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp_path = Path(tmp.name)
     try:
-        db = sqlite3.connect(tmp_path)
-        try:
+        with closing(sqlite3.connect(tmp_path, timeout=5)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("CREATE TABLE metadata (payload TEXT NOT NULL)")
             db.execute("INSERT INTO metadata VALUES (?)", (json.dumps(meta),))
-            db.execute("CREATE TABLE clips (id TEXT PRIMARY KEY, prompt TEXT, length INTEGER, tokens BLOB, pooled BLOB)")
+            db.execute("""CREATE TABLE clips (id TEXT PRIMARY KEY, prompt TEXT NOT NULL, length INTEGER NOT NULL,
+                       tokens BLOB NOT NULL, pooled BLOB NOT NULL, dtype TEXT NOT NULL, schema_version INTEGER NOT NULL)""")
             for start in range(0, len(records), batch_size):
                 rows = records[start:start + batch_size]
                 prompts = [conditioning_prompt(r.meta, r.text) for r in rows]
                 for record, prompt, (tokens, pooled) in zip(rows, prompts, encoder.encode(prompts), strict=True):
-                    db.execute("INSERT INTO clips VALUES (?,?,?,?,?)", (
-                        record.meta["clip_id"], prompt, len(tokens), _blob(tokens), _blob(pooled)))
+                    db.execute("INSERT INTO clips VALUES (?,?,?,?,?,?,?)", (
+                        record.meta["clip_id"], prompt, len(tokens), _blob(tokens), _blob(pooled),
+                        dtype, CACHE_SCHEMA_VERSION))
             db.commit()
-        finally:
-            db.close()
-        os.replace(tmp_path, path)
+        try:
+            os.link(tmp_path, path)  # Publish a fully checkpointed first generation atomically.
+        except FileExistsError:
+            # Replacing a live WAL inode can pair a new database with the previous
+            # generation's -wal/-shm. Let SQLite publish the rebuild in one transaction.
+            with closing(sqlite3.connect(tmp_path)) as src, closing(sqlite3.connect(path, timeout=5)) as dst:
+                dst.execute("PRAGMA journal_mode=WAL")
+                src.backup(dst)
     finally:
         tmp_path.unlink(missing_ok=True)
     return meta
@@ -129,30 +141,72 @@ def build_embedding_cache(shard_paths, output_path, *, model_name_or_path="Qwen/
 class EmbeddingCache:
     def __init__(self, path):
         self.path = Path(path).resolve()
-        self._db = self._pid = None
-        self.metadata = json.loads(self._connect().execute("SELECT payload FROM metadata").fetchone()[0])
+        self._local = threading.local()
+        try:
+            db = self._connect()
+            self._metadata_json, = db.execute("SELECT payload FROM metadata").fetchone()
+            self.metadata = json.loads(self._metadata_json)
+            self._version = self.metadata.get("schema_version", self.metadata.get("version"))
+            if type(self._version) is not int or self._version not in (1, CACHE_SCHEMA_VERSION):
+                raise ValueError(f"Unsupported embedding cache schema_version {self._version!r}")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(clips)")}
+            expected = {"dtype", "schema_version"} if self._version == CACHE_SCHEMA_VERSION else set()
+            if (columns & {"dtype", "schema_version"} != expected
+                    or self.metadata.get("version", self._version) != self._version):
+                raise ValueError("Embedding cache table and metadata schema_version disagree")
+            if self.metadata.get("dtype") not in DTYPES or self.metadata.get("pooled_dtype", "float32") != "float32":
+                raise ValueError("Unsupported embedding cache dtype")
+            if type(self.metadata.get("cond_dim")) is not int or self.metadata["cond_dim"] <= 0:
+                raise ValueError("Invalid embedding cache cond_dim")
+        finally:
+            self.close()
 
     def __getstate__(self):
-        return {**self.__dict__, "_db": None, "_pid": None}
+        return {k: v for k, v in vars(self).items() if k != "_local"}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._local = threading.local()
 
     def _connect(self):
-        if self._pid != os.getpid():
-            if self._db is not None:
-                self._db.close()
-            self._db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
-            self._pid = os.getpid()
-        return self._db
+        if getattr(self._local, "pid", None) != os.getpid():
+            self.close()
+            self._local.db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)
+            self._local.pid = os.getpid()
+        return self._local.db
+
+    def close(self):
+        """Release this thread's read connection. A subsequent get reopens it."""
+        if hasattr(self._local, "db"):
+            self._local.db.close()
+            del self._local.db, self._local.pid
 
     def get(self, clip_id, *, prompt=None):
-        row = self._connect().execute("SELECT prompt,length,tokens,pooled FROM clips WHERE id=?", (clip_id,)).fetchone()
+        columns = "prompt,length,tokens,pooled"
+        if self._version == CACHE_SCHEMA_VERSION:
+            columns += ",dtype,schema_version"
+        # Read metadata in the same SQLite snapshot as the blobs. A v1 reader
+        # spanning a rebuild must never decode a new BF16 row as its original FP16.
+        row = self._connect().execute(
+            f"SELECT metadata.payload,{columns} FROM clips CROSS JOIN metadata WHERE id=?", (clip_id,)
+        ).fetchone()
         if row is None:
             raise KeyError(f"Missing cached caption for {clip_id}")
-        saved_prompt, length, tokens, pooled = row
+        if row[0] != self._metadata_json:
+            raise ValueError("Embedding cache metadata changed since opening (dtype or encoder rebuild)")
+        saved_prompt, length, tokens, pooled = row[1:5]
+        dtype = self.metadata["dtype"]
+        if self._version == CACHE_SCHEMA_VERSION and row[5:] != (dtype, self._version):
+            raise ValueError(f"Embedding dtype or schema_version mismatch for {clip_id}")
         if prompt is not None and saved_prompt != prompt:
             raise ValueError(f"Caption changed since caching for {clip_id}")
         # Every stored token is valid. Padding exists only in collated batches.
-        tokens = torch.frombuffer(bytearray(tokens), dtype=DTYPES[self.metadata["dtype"]])
-        return dict(cond_tokens=tokens.view(length, self.metadata["cond_dim"]),
+        width = self.metadata["cond_dim"]
+        if (type(length) is not int or length <= 0 or len(pooled) != width * 4
+                or len(tokens) != length * width * DTYPES[dtype].itemsize):
+            raise ValueError(f"Invalid embedding blob size for {clip_id} ({dtype})")
+        tokens = torch.frombuffer(bytearray(tokens), dtype=DTYPES[dtype])
+        return dict(cond_tokens=tokens.view(length, width),
                     cond_mask=torch.ones(length, dtype=torch.bool),
                     pooled_embedding=torch.frombuffer(bytearray(pooled), dtype=torch.float32))
 
@@ -161,6 +215,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shards", nargs="+", required=True)
     parser.add_argument("--output", "--output-path", required=True)
+    parser.add_argument("--manifest", type=Path, help="Validated dataset manifest JSONL including upstream artifacts")
+    parser.add_argument("--release-track", help="Select compatible source release tracks")
     parser.add_argument("--model-name-or-path", default="Qwen/Qwen3-4B")
     parser.add_argument("--backend", choices=("hf", "hashed_test"), default="hf")
     parser.add_argument("--max-text-len", type=int, default=64)

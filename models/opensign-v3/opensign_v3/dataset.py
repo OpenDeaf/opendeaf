@@ -15,6 +15,7 @@ from torch.utils.data import Dataset
 
 ShardPaths = str | Path | Iterable[str | Path]
 MOTION_KEYS = ("root_xyz", "rot6d", "face_weights", "contact_word", "bone_mask", "face_mask", "padding_mask")
+DURATION_CENSOR_CODES = {"complete": 0, "right_censored_gt": 1, "lower_bound_ge": 2, "interior_uninformative": 3}
 
 
 @dataclass
@@ -24,6 +25,10 @@ class ClipRecord:
     size: int
     meta: dict
     text: str
+
+    @property
+    def caption_valid(self) -> bool:
+        return bool(self.text.strip())
 
 
 def _shards(paths: ShardPaths) -> list[Path]:
@@ -43,11 +48,136 @@ def _shards(paths: ShardPaths) -> list[Path]:
     return sorted(result)
 
 
-def index_clips(shard_paths: ShardPaths, split=None, release_track=None, sign_language=None):
+def _release_track(track):
+    from opendeaf_lift3d.shard import TRACK_ORDER
+
+    track = {"research_only": "research", "commercial": "commercial_apache"}.get(track, track)
+    if track not in TRACK_ORDER:
+        raise ValueError(f"Invalid release_track {track!r}")
+    return track
+
+
+def _training_provenance(meta, path, manifest_entry):
+    from opendeaf_data.manifest import (
+        NONCOMMERCIAL_RESEARCH_LICENSES, OPEN_COMMERCIAL_LICENSES, PRIVATE_LICENSES, SHAREALIKE_LICENSES,
+        ManifestEntry, detect_known_corpus_floor, validate_entry_for_policy,
+    )
+    from opendeaf_lift3d.shard import ClipProvenanceSidecar, ProvenanceMetadata, validate_provenance_policy
+
+    # Embedded provenance and outer fields must agree. A valid payload digest says
+    # nothing about whether its owner permits training or whether this is a render.
+    provenance = meta.get("provenance", {})
+    if not isinstance(provenance, dict):
+        raise ValueError("Invalid embedded provenance")
+    for key in provenance.keys() & meta.keys():
+        if provenance[key] != meta[key]:
+            raise ValueError(f"Conflicting provenance {key} for {meta['clip_id']}")
+    fields = {**provenance, **meta}
+    if fields.get("quarantined", False) is not False or fields.get("status") == "quarantined":
+        raise ValueError(f"Quarantined clip {meta['clip_id']}")
+    if fields.get("allow_public_training", True) is not True:
+        raise ValueError(f"Public training blocked for {meta['clip_id']}")
+    if fields.get("parent_artifact_hashes") and manifest_entry is None:
+        raise ValueError(f"Missing upstream artifact manifest for {meta['clip_id']}")
+    if any(k in meta for k in ("provenance_digest_sha256", "sidecar_version", "schema_id")):
+        # Versioned factory sidecars sign all schema fields, including their captions.
+        if fields.get("sidecar_version") != 2 or fields.get("schema_id") != "opendeaf.provenance.v1":
+            raise ValueError("Invalid training sidecar schema/version")
+        record = ClipProvenanceSidecar.model_validate({k: fields[k] for k in ClipProvenanceSidecar.model_fields
+                                                       if k in fields})
+        record.verify_digest()
+    else:
+        policy = {k: fields[k] for k in ProvenanceMetadata.model_fields if k in fields}
+        policy["release_track"] = _release_track(policy.get("release_track"))
+        if policy["release_track"] == "research":
+            # Pre-sidecar research shards did not require a recorded fitter.
+            policy.setdefault("fitter_lineage", ["unrecorded"])
+        if isinstance(policy.get("gloss"), list):
+            policy.pop("gloss")  # Legacy gloss arrays are handled by _caption below.
+        record = ProvenanceMetadata.model_validate(policy)
+    try:
+        validate_provenance_policy(record, for_training=True)
+    except PermissionError as exc:
+        raise ValueError(str(exc)) from exc
+
+    track = record.release_track
+    commercial = track != "research"
+    if "source" in provenance and (not isinstance(provenance["source"], str) or
+            provenance["source"].strip().casefold() != record.source_dataset.strip().casefold()):
+        raise ValueError(f"Embedded provenance source disagrees with source_dataset for {record.clip_id}")
+    # Manifest grants contain permissions/attributions that factory OD3M sidecars
+    # do not store. Use their validator for embedded grant fields and enforce its
+    # written-permission/expiry floor even on standalone legacy research records.
+    entry, policy_track = manifest_entry, track
+    if entry is None:
+        permissions = {k: fields[k] for k in ("allow_public_training", "allow_commercial_redistribution",
+                                              "attribution", "extractor_version") if k in fields}
+        has_manifest_grant = "allow_public_training" in permissions or "allow_commercial_redistribution" in permissions
+        if commercial and record.grant_status == "cleared_open":
+            permissions.setdefault("allow_public_training", True)
+            permissions.setdefault("allow_commercial_redistribution", True)
+        entry = ManifestEntry(clip_id=record.clip_id, dataset_name=record.source_dataset,
+                              sign_language=record.sign_language, signer_id=record.signer_id,
+                              source_video_id=record.source_broadcast_id, shard_path=str(path),
+                              num_frames=fields.get("num_frames", 1), license=record.license,
+                              consent_note=record.consent_note, release_track=track, **permissions)
+        if not has_manifest_grant and not commercial:
+            policy_track = "private_family"
+    ok, reason = validate_entry_for_policy(entry, policy_track)
+    if not ok:
+        raise ValueError(reason)
+    license_id = record.license.strip().lower()
+    allowed = OPEN_COMMERCIAL_LICENSES
+    if not commercial:
+        allowed = allowed | NONCOMMERCIAL_RESEARCH_LICENSES | PRIVATE_LICENSES | SHAREALIKE_LICENSES
+    if license_id not in allowed:
+        raise ValueError(f"Unapproved license {license_id!r} for {track}")
+    floors = {detect_known_corpus_floor(name) for name in
+              (record.source_dataset, fields.get("extractor_version") or "", fields.get("corpus") or "")}
+    if commercial and (fields.get("allow_commercial_redistribution", True) is not True or floors - {None}):
+        raise ValueError(f"Commercial redistribution blocked for {record.clip_id}")
+    if (license_id in PRIVATE_LICENSES or "private" in floors) and not (
+        manifest_entry is not None or fields.get("allow_public_training") is True and (record.consent_note or "").strip()
+    ):
+        raise ValueError(f"Missing private training consent for {record.clip_id}")
+    return track
+
+
+def _caption(meta):
+    if meta.get("caption_valid", True) is not True:
+        return ""
+    fields = ("text_yue", "text_zh_hant", "text_en", "gloss", "text_zh_hans", "text", "caption")
+    if "provenance_digest_sha256" in meta:
+        fields = fields[:4]  # Only these caption fields participate in the v2 sidecar digest.
+    for field in fields:
+        value = meta.get(field)
+        if field == "gloss" and isinstance(value, list) and all(isinstance(v, str) for v in value):
+            value = " ".join(v.strip() for v in value if v.strip())
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def index_clips(shard_paths: ShardPaths, split=None, release_track=None, sign_language=None,
+                *, require_valid_caption: bool = False, manifest=None):
+    from opendeaf_lift3d.shard import TRACK_ORDER, compute_file_sha256
+
     if split not in (None, "train", "val", "test"):
         raise ValueError(f"Invalid split {split!r}")
+    target = _release_track(release_track) if release_track is not None else None
+    eligible = None
+    if manifest is not None:
+        from opendeaf_data.manifest import DatasetManifest
+        if isinstance(manifest, (str, Path)):
+            manifest = DatasetManifest.load_jsonl(manifest)
+        # Track 1 checks each entry's own declared track and verifies its ancestry.
+        checked = manifest.filter_for_policy("research", verify_shards=True, deduplicate_shards=False)
+        eligible = {(Path(e.shard_path).resolve(), e.clip_id): e for e in checked.entries}
     records, seen = [], set()
     for path in _shards(shard_paths):
+        seal = path.with_suffix(".manifest.json")
+        if seal.is_file() and json.loads(seal.read_text()).get("shard_sha256") != compute_file_sha256(path):
+            raise ValueError(f"Sealed shard digest mismatch for {path}")
         motions, metadata = {}, {}
         with tarfile.open(path, mode="r:") as tar:
             for member in tar:
@@ -72,25 +202,20 @@ def index_clips(shard_paths: ShardPaths, split=None, release_track=None, sign_la
             if not isinstance(clip_id, str) or not clip_id or clip_id in seen:
                 raise ValueError(f"Invalid or duplicate clip_id {clip_id!r}")
             seen.add(clip_id)
-            if "provenance_digest_sha256" in meta:
-                from opendeaf_lift3d.shard import ClipProvenanceSidecar
-                # Factory provenance is checksummed independently of supplementary caption fields.
-                sidecar = ClipProvenanceSidecar.model_validate(
-                    {k: meta[k] for k in ClipProvenanceSidecar.model_fields if k in meta})
-                sidecar.verify_digest()
-            if any(v is not None and meta.get(k) != v for k, v in (
-                ("split", split), ("release_track", release_track), ("sign_language", sign_language)
-            )):
+            entry = None if eligible is None else eligible.get((path, clip_id))
+            if eligible is not None and entry is None:
+                raise ValueError(f"Clip {clip_id} lacks validated manifest provenance")
+            track = _training_provenance(meta, path, entry)
+            # The track argument selects compatible inputs. Each row has already
+            # passed its own (potentially stricter) grant and fitter policy.
+            if target and TRACK_ORDER[track] > TRACK_ORDER[target]:
                 continue
-            caption = clip_id
-            for field in ("text_yue", "text_zh_hant", "text_en", "gloss"):
-                value = meta.get(field)
-                if isinstance(value, list) and field == "gloss":
-                    value = " ".join(value)
-                if isinstance(value, str) and value.strip():
-                    caption = value.strip()
-                    break
-            records.append(ClipRecord(path, *motions[key], meta, caption))
+            if (split is not None and meta.get("split") != split
+                    or sign_language is not None and meta.get("sign_language") != sign_language):
+                continue
+            record = ClipRecord(path, *motions[key], meta, _caption(meta))
+            if not require_valid_caption or record.caption_valid:
+                records.append(record)
     return records
 
 
@@ -108,13 +233,54 @@ def _pad_motion(value, key, length):
     return torch.cat((value, pad))
 
 
+def _duration_metadata(meta, stored_length, start, length):
+    # Coordinates are half-open in the original clip, even for pre-windowed shards.
+    offset = meta.get("crop_start", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError(f"Invalid crop_start for {meta['clip_id']}")
+    stored_end = meta.get("crop_end", offset + stored_length)
+    full = meta.get("full_clip_frames", stored_end)
+    if (type(stored_end) is not int or type(full) is not int
+            or stored_end != offset + stored_length or stored_end > full):
+        raise ValueError(f"Invalid crop bounds for {meta['clip_id']}")
+    left, right = offset + start, offset + start + length
+    explicit = meta.get("duration_censor_mode")
+    if explicit is not None and (not isinstance(explicit, str) or explicit not in DURATION_CENSOR_CODES):
+        raise ValueError(f"Invalid duration_censor_mode {explicit!r}")
+    if left > 0:
+        # A known full endpoint alone cannot establish onset. When the producer
+        # explicitly supplies endpoint evidence, preserve it for that exact window.
+        mode = "interior_uninformative"
+        if start == 0 and right == stored_end == full and explicit is not None:
+            mode = explicit
+    elif right < full:
+        mode = explicit if explicit in ("lower_bound_ge", "interior_uninformative") else "right_censored_gt"
+    else:
+        mode = explicit or "complete"
+    duration = full if mode == "complete" else length
+    return dict(full_clip_frames=full, crop_start=left, crop_end=right,
+                duration_frames=torch.tensor(duration, dtype=torch.float32),
+                duration_censor_mode=mode, duration_censor_code=DURATION_CENSOR_CODES[mode])
+
+
+def _nmm_tags(meta):
+    tags = meta.get("nmm_tags", [])
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise ValueError(f"Invalid nmm_tags for {meta['clip_id']}")
+    return list(dict.fromkeys("[HEADSHAKE_NEG]" if tag.strip() == "[NEG_HEADSHAKE]" else tag.strip()
+                              for tag in tags if tag.strip()))
+
+
 class OD3MShardDataset(Dataset):
     """One clip per row. True padding_mask entries are valid observations."""
     def __init__(self, shard_paths: ShardPaths, *, split=None, release_track=None,
-                 sign_language=None, window_frames=None, max_frames=None, embedding_cache_path=None):
+                 sign_language=None, window_frames=None, max_frames=None, embedding_cache_path=None,
+                 require_valid_caption: bool = False, manifest=None):
         if any(v is not None and v < 1 for v in (window_frames, max_frames)):
             raise ValueError("Frame limits must be positive")
-        self.records = index_clips(shard_paths, split, release_track, sign_language)
+        self.records = index_clips(shard_paths, split, release_track, sign_language,
+                                   require_valid_caption=require_valid_caption or embedding_cache_path is not None,
+                                   manifest=manifest)
         self.window_frames, self.max_frames, self.split = window_frames, max_frames, split
         self.cache = None
         if embedding_cache_path is not None:
@@ -127,6 +293,7 @@ class OD3MShardDataset(Dataset):
     def __getitem__(self, index):
         from opendeaf_lift3d.shard import decompress_zstd
         from opendeaf_pose import motion_v3 as wire
+        from ._pipeline import frames_to_tensors, unpack_training_frames
 
         record = self.records[index]
         meta = record.meta
@@ -137,7 +304,7 @@ class OD3MShardDataset(Dataset):
         for field, data in (("od3m_zst_sha256", compressed), ("od3m_sha256", raw)):
             if field in meta and hashlib.sha256(data).hexdigest() != meta[field]:
                 raise ValueError(f"{field} mismatch for {meta['clip_id']}")
-        frames = wire.unpack_chunk(raw).frames
+        frames = unpack_training_frames(raw)
         if not frames or len(frames) != meta.get("num_frames", len(frames)):
             raise ValueError(f"Invalid frame count for {meta['clip_id']}")
         for k, expected in (("rig_hash", wire.RIG_HASH), ("rig_id", wire.RIG_ID),
@@ -148,19 +315,14 @@ class OD3MShardDataset(Dataset):
         start = 0
         if self.window_frames and self.split not in ("val", "test") and len(frames) > length:
             start = torch.randint(len(frames) - length + 1, ()).item()
-        frames = frames[start:start + length]
         sample = {k: meta.get(k) for k in ("clip_id", "sign_language", "source_dataset",
                                              "source_broadcast_id", "signer_id", "release_track", "split")}
         sample.update(
-            text=record.text, duration_frames=torch.tensor(float(length), dtype=torch.float32),
+            text=record.text, caption_valid=record.caption_valid, nmm_tags=_nmm_tags(meta),
             has_3d=(meta.get("has_3d") is not False and meta.get("is_2d_only") is not True
                     and meta.get("2d_only") is not True),
-            root_xyz=torch.tensor([f.root for f in frames], dtype=torch.float32),
-            rot6d=torch.tensor([f.rotations for f in frames], dtype=torch.float32),
-            face_weights=torch.tensor([f.face for f in frames], dtype=torch.float32),
-            contact_word=torch.tensor([f.contact_word for f in frames], dtype=torch.int64),
-            bone_mask=_mask_word([f.bone_mask for f in frames]), face_mask=_mask_word([f.face_mask for f in frames]),
-            padding_mask=torch.ones(length, dtype=torch.bool),
+            **_duration_metadata(meta, len(frames), start, length),
+            **frames_to_tensors(frames[start:start + length]),
         )
         if self.window_frames:
             for k in MOTION_KEYS:
@@ -180,8 +342,12 @@ def collate_od3m_batch(samples):
     size = max(len(s["padding_mask"]) for s in samples)
     batch = {k: torch.stack([_pad_motion(s[k], k, size) for s in samples]) for k in MOTION_KEYS}
     batch["duration_frames"] = torch.stack([s["duration_frames"] for s in samples])
+    for k in ("full_clip_frames", "crop_start", "crop_end", "duration_censor_code"):
+        batch[k] = torch.tensor([s[k] for s in samples], dtype=torch.long)
+    batch["caption_valid"] = torch.tensor([s["caption_valid"] for s in samples], dtype=torch.bool)
     batch["has_3d"] = torch.tensor([s["has_3d"] for s in samples], dtype=torch.bool)
-    for k in ("clip_id", "text", "sign_language", "source_dataset", "source_broadcast_id", "signer_id", "release_track", "split"):
+    for k in ("clip_id", "text", "sign_language", "source_dataset", "source_broadcast_id", "signer_id",
+              "release_track", "split", "duration_censor_mode", "nmm_tags"):
         batch[k] = [s[k] for s in samples]
     if any("cond_tokens" in s for s in samples):
         for k in ("cond_tokens", "cond_mask"):
