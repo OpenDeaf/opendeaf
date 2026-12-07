@@ -530,8 +530,8 @@ def so3_log(rot_mats: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
     )
     omega_general = (theta / safe_sin) * v
 
-    # Regime 3: near-pi (cos_theta < -0.99995, i.e., theta > pi - 0.01)
-    near_pi = cos_theta < -0.99995
+    # Regime 3: near-pi (cos_theta < -0.99995, or BF16/FP16 quantized half-turn with near-zero skew)
+    near_pi = (cos_theta < -0.99995) | ((cos_theta < -0.98) & (v_sq < 1e-4))
     eye = torch.eye(3, device=R.device, dtype=R.dtype)
     sym = 0.5 * (R + R.transpose(-1, -2)) - cos_theta.unsqueeze(-1) * eye
     diag = torch.diagonal(sym, dim1=-2, dim2=-1)  # [..., 3]

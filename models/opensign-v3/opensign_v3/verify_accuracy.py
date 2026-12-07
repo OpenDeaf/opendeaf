@@ -42,6 +42,9 @@ from .rig import (
     RIGHT_HAND_IDX,
     compute_all_fingertips,
     forward_kinematics,
+    matrix_to_rot6d,
+    rot6d_to_matrix,
+    unpack_bone_mask,
 )
 from safetensors.torch import load_file
 
@@ -59,7 +62,9 @@ def _time_normalize_xyz(pos: torch.Tensor, length: int, bins: int = 64) -> torch
     return resized.reshape(bins, pos.shape[1], 3)
 
 
-def _wrist_and_hand_mpjpe_mm(gen_root, gen_rot6d, gt_root, gt_rot6d, gen_len: int, gt_len: int) -> tuple[float, float]:
+def _wrist_and_hand_mpjpe_mm(
+    gen_root, gen_rot6d, gt_root, gt_rot6d, gen_len: int, gt_len: int, gt_bone_mask=None
+) -> tuple[float, float]:
     g_pos, g_rot = forward_kinematics(gen_root[None].float(), gen_rot6d[None].float(), True)
     t_pos, t_rot = forward_kinematics(gt_root[None].float(), gt_rot6d[None].float(), True)
     g_lh_tip, g_rh_tip = compute_all_fingertips(g_pos, g_rot)
@@ -67,7 +72,6 @@ def _wrist_and_hand_mpjpe_mm(gen_root, gen_rot6d, gt_root, gt_rot6d, gen_len: in
 
     g_body = _time_normalize_xyz(g_pos[0, :, BODY_BONE_INDICES, :] - g_pos[0, :, :1, :], gen_len)
     t_body = _time_normalize_xyz(t_pos[0, :, BODY_BONE_INDICES, :] - t_pos[0, :, :1, :], gt_len)
-    body_mm = float(torch.linalg.vector_norm(g_body - t_body, dim=-1).mean().item() * 1000.0)
 
     g_hands = torch.cat(
         (
@@ -83,11 +87,28 @@ def _wrist_and_hand_mpjpe_mm(gen_root, gen_rot6d, gt_root, gt_rot6d, gen_len: in
         ),
         dim=-2,
     )
-    hand_mm = float(
-        torch.linalg.vector_norm(
-            _time_normalize_xyz(g_hands, gen_len) - _time_normalize_xyz(t_hands, gt_len), dim=-1
-        ).mean().item() * 1000.0
-    )
+    g_hands_n = _time_normalize_xyz(g_hands, gen_len)
+    t_hands_n = _time_normalize_xyz(t_hands, gt_len)
+
+    if gt_bone_mask is not None and gen_len == gt_len:
+        bm = unpack_bone_mask(gt_bone_mask[:gt_len]).float()  # [T, 55]
+        bm_t = F.interpolate(bm.T[None], size=64, mode="nearest")[0].T  # [64, 55]
+        body_m = bm_t[:, BODY_BONE_INDICES]
+        lh_m = bm_t[:, LEFT_HAND_IDX : LEFT_HAND_IDX + 1] * torch.cat(
+            (bm_t[:, LEFT_HAND_BONE_INDICES], bm_t[:, (27, 30, 33, 36, 39)]), dim=-1
+        )
+        rh_m = bm_t[:, RIGHT_HAND_IDX : RIGHT_HAND_IDX + 1] * torch.cat(
+            (bm_t[:, RIGHT_HAND_BONE_INDICES], bm_t[:, (42, 45, 48, 51, 54)]), dim=-1
+        )
+        hand_m = torch.cat((lh_m, rh_m), dim=-1)
+        body_d = torch.linalg.vector_norm(g_body - t_body, dim=-1)
+        hand_d = torch.linalg.vector_norm(g_hands_n - t_hands_n, dim=-1)
+        body_mm = float(((body_d * body_m).sum() / body_m.sum().clamp(min=1.0)).item() * 1000.0)
+        hand_mm = float(((hand_d * hand_m).sum() / hand_m.sum().clamp(min=1.0)).item() * 1000.0)
+        return body_mm, hand_mm
+
+    body_mm = float(torch.linalg.vector_norm(g_body - t_body, dim=-1).mean().item() * 1000.0)
+    hand_mm = float(torch.linalg.vector_norm(g_hands_n - t_hands_n, dim=-1).mean().item() * 1000.0)
     return body_mm, hand_mm
 
 
@@ -167,12 +188,15 @@ def verify_checkpoint_accuracy(
             b["cond_tokens"], cond_mask=b["cond_mask"], duration_frames=gt_len, vae=vae,
             num_steps=num_steps, solver=solver, cfg_scales=CFG_SCALES, generator=gen_rng,
         )
+        # Canonicalize 6D bases before frozen VAE encoding so equivalent SO(3) poses yield identical latents.
+        gt_rot_canon = matrix_to_rot6d(rot6d_to_matrix(b["rot6d"].float())).to(b["rot6d"].dtype)
+        gen_rot_canon = matrix_to_rot6d(rot6d_to_matrix(out.rot6d.float())).to(out.rot6d.dtype)
         gt_z = vae.encode(
-            b["root_xyz"], b["rot6d"], b["face_weights"],
+            b["root_xyz"], gt_rot_canon, b["face_weights"],
             padding_mask=b["padding_mask"], sample_posterior=False,
         ).mu[0]
         gen_z = vae.encode(
-            out.root_xyz, out.rot6d, out.face_weights,
+            out.root_xyz, gen_rot_canon, out.face_weights,
             padding_mask=torch.ones((1, gt_len), dtype=torch.bool, device=dev),
             sample_posterior=False,
         ).mu[0]
@@ -180,22 +204,27 @@ def verify_checkpoint_accuracy(
         gt_embs.append(_time_normalize_latent(gt_z, gt_len).cpu())
 
         body_mm, hand_mm = _wrist_and_hand_mpjpe_mm(
-            out.root_xyz[0].cpu(), out.rot6d[0].cpu(),
-            b["root_xyz"][0].cpu(), b["rot6d"][0].cpu(),
-            gt_len, gt_len,
+            out.root_xyz[0].cpu(), gen_rot_canon[0].cpu(),
+            b["root_xyz"][0].cpu(), gt_rot_canon[0].cpu(),
+            gt_len, gt_len, gt_bone_mask=b["bone_mask"][0].cpu(),
         )
         body_mpjpes.append(body_mm)
         hand_mpjpes.append(hand_mm)
 
+        base_vae = getattr(vae, "vae", vae)
+        hand_bounded = (
+            cfg.mode == "euclidean_fk"
+            and getattr(getattr(base_vae, "config", None), "hand_decoder_mode", "") == "anatomical_21"
+        )
         phys = head.motion_criterion(
-            pred_root=out.root_xyz, pred_rot=out.rot6d,
-            target_root=b["root_xyz"], target_rot=b["rot6d"],
+            pred_root=out.root_xyz, pred_rot=gen_rot_canon,
+            target_root=b["root_xyz"], target_rot=gt_rot_canon,
             pred_face=out.face_weights, target_face=b["face_weights"],
             contact_word=b["contact_word"], bone_mask=b["bone_mask"],
             face_mask=b["face_mask"], frame_mask=b["padding_mask"],
-            has_3d=b["has_3d"], hand_angles_bounded=True,
+            has_3d=b["has_3d"], hand_angles_bounded=hand_bounded,
         )
-        pen_mm = float(phys["penetration"].item() * 1000.0)
+        pen_mm = float(phys["max_penetration_m"].item() * 1000.0)
         rom_val = float(phys["rom_total"].item())
         pen_list.append(pen_mm)
         rom_list.append(rom_val)

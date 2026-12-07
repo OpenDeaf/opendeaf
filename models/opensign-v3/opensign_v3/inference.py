@@ -141,6 +141,10 @@ def retime_and_smooth_clause(
     face = face_weights.float()
     t_in = int(root.shape[0])
 
+    if target_frames < 1:
+        raise ValueError(f"target_frames must be positive, got {target_frames}")
+    if target_frames == 1 and t_in >= 1:
+        return root[:1], matrix_to_rot6d(mats[:1]), face[:1]
     if target_frames != t_in and t_in >= 2 and target_frames >= 2:
         pos = torch.linspace(0.0, float(t_in - 1), target_frames, device=root.device, dtype=torch.float32)
         i0 = pos.floor().long().clamp(0, t_in - 1)
@@ -275,8 +279,12 @@ class OpenSignV3Engine:
             raise ValueError("Expected four finite per-part CFG scales")
 
         max_model_frames = int(getattr(self.cfm.duration_predictor, "max_frames", 600))
-        auto_chunk = duration_frames is None and max_model_frames >= 60
-        use_chunking = auto_chunk if clause_chunking is None else bool(clause_chunking)
+        # Respect explicit duration_frames cleanly rather than silently discarding it inside chunking.
+        if duration_frames is not None:
+            use_chunking = False
+        else:
+            auto_chunk = max_model_frames >= 60
+            use_chunking = auto_chunk if clause_chunking is None else bool(clause_chunking)
 
         if not use_chunking:
             prompt = conditioning_prompt({"sign_language": sign_language}, text)

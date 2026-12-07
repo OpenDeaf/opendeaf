@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from .cfm import CFMConfig, CFMSampleOutput, ChunkFlowMatchingHead, _caption_mask
 from .rig import (
     BODY_BONE_INDICES, LEFT_HAND_BONE_INDICES, RIGHT_HAND_BONE_INDICES, LEFT_HAND_IDX,
-    RIGHT_HAND_IDX, compute_all_fingertips, forward_kinematics,
+    RIGHT_HAND_IDX, compute_all_fingertips, forward_kinematics, matrix_to_rot6d, rot6d_to_matrix,
 )
 from .vae import MotionVAE, MotionVAEConfig
 
@@ -140,7 +140,8 @@ def evaluate_caption_intervention(
             # Apply the same frozen encoder to generated and reference *motion*,
             # including C1 where the sampled latent and re-encoded pose can differ.
             mask = torch.arange(sample.root_xyz.shape[1], device=device) < duration[:, None]
-            z = vae.encode(sample.root_xyz, sample.rot6d, sample.face_weights, padding_mask=mask,
+            rot_canon = matrix_to_rot6d(rot6d_to_matrix(sample.rot6d.float())).to(sample.rot6d.dtype)
+            z = vae.encode(sample.root_xyz, rot_canon, sample.face_weights, padding_mask=mask,
                            sample_posterior=False).mu
         elif sample.latents is not None:
             z = sample.latents

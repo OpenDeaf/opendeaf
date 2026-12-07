@@ -104,12 +104,27 @@ def _normalize_face_mask(
     return weights
 
 
-def _masked_mean(values: torch.Tensor, mask: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """Safe masked mean that returns 0.0 (with valid zero grad) when mask is empty."""
+def _masked_mean(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    eps: float = 1e-8,
+    sample_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Safe masked mean that returns 0.0 (with valid zero grad) when mask is empty.
+
+    When ``sample_weight`` (shape ``[B]``) is supplied, applies per-sample weighting to
+    the numerator while dividing by the unweighted valid count so low-weight timesteps
+    are not renormalized back up.
+    """
     if values.dtype in (torch.float16, torch.bfloat16):
         values = values.float()
     mask_f = mask.to(dtype=values.dtype, device=values.device)
     denom = mask_f.sum()
+    if sample_weight is not None:
+        sw = sample_weight.to(dtype=values.dtype, device=values.device).view(
+            -1, *([1] * (values.ndim - 1))
+        )
+        return (values * mask_f * sw).sum() / denom.clamp(min=eps)
     return (values * mask_f).sum() / denom.clamp(min=eps)
 
 
@@ -127,6 +142,8 @@ def rotation_geodesic_loss(
     frame_mask: torch.Tensor | None = None,
     bone_weights: torch.Tensor | None = None,
     eps: float = 1e-6,
+    *,
+    sample_weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute masked SO(3) geodesic rotation error in radians.
 
@@ -170,7 +187,7 @@ def rotation_geodesic_loss(
     if bone_weights is not None:
         weight = weight * bone_weights.to(device=R_pred.device, dtype=R_pred.dtype)
 
-    return _masked_mean(angle, weight).to(orig_dtype)
+    return _masked_mean(angle, weight, sample_weight=sample_weight).to(orig_dtype)
 
 
 def fk_position_and_velocity_loss(
@@ -191,6 +208,7 @@ def fk_position_and_velocity_loss(
     *,
     pred_fk: tuple[torch.Tensor, torch.Tensor] | None = None,
     target_fk: tuple[torch.Tensor, torch.Tensor] | None = None,
+    sample_weight: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Differentiable 55-bone FK position, velocity, and jerk smoothness loss.
 
@@ -265,22 +283,38 @@ def fk_position_and_velocity_loss(
 
     pred_hands, pred_pinches = hand_features(pred_fk)
     tgt_hands, tgt_pinches = hand_features(target_fk)
-    hand_observed = torch.cat([bmask[..., pivots + tips] for pivots, tips in zip(hand_indices, distal_indices)], dim=-1)
+    hand_observed = torch.cat(
+        [
+            bmask[..., pivots + tips] * bmask[..., wrist : wrist + 1]
+            for pivots, tips, wrist in zip(hand_indices, distal_indices, (LEFT_HAND_IDX, RIGHT_HAND_IDX))
+        ],
+        dim=-1,
+    )
     hand_mask = hand_observed.unsqueeze(-1) * axis_mask
     # Apply reconstruction weights once, after intersecting temporal observations.
     tip_weights = bmask.new_tensor(([1.0] * 15 + [2.0] * 5) * 2).unsqueeze(-1)
-    pinch_mask = torch.cat([bmask[..., tips[0], None] * bmask[..., tips[1:]] for tips in distal_indices], dim=-1)
-    pinch_loss = _masked_mean(F.smooth_l1_loss(pred_pinches, tgt_pinches, beta=huber_beta, reduction="none"), pinch_mask)
+    pinch_mask = torch.cat(
+        [
+            bmask[..., tips[0], None] * bmask[..., tips[1:]] * bmask[..., wrist : wrist + 1]
+            for tips, wrist in zip(distal_indices, (LEFT_HAND_IDX, RIGHT_HAND_IDX))
+        ],
+        dim=-1,
+    )
+    pinch_loss = _masked_mean(
+        F.smooth_l1_loss(pred_pinches, tgt_pinches, beta=huber_beta, reduction="none"),
+        pinch_mask,
+        sample_weight=sample_weight,
+    )
 
     # Smooth-L1 losses in meters
     root_err = F.smooth_l1_loss(pred_root, target_root, beta=huber_beta, reduction="none")
-    root_loss = _masked_mean(root_err, fmask.unsqueeze(-1) * axis_mask.squeeze(-2))
+    root_loss = _masked_mean(root_err, fmask.unsqueeze(-1) * axis_mask.squeeze(-2), sample_weight=sample_weight)
 
     body_err = F.smooth_l1_loss(pred_body, tgt_body, beta=huber_beta, reduction="none")
-    body_loss = _masked_mean(body_err, body_mask)
+    body_loss = _masked_mean(body_err, body_mask, sample_weight=sample_weight)
 
     hand_err = F.smooth_l1_loss(pred_hands, tgt_hands, beta=huber_beta, reduction="none")
-    hand_loss = _masked_mean(hand_err, hand_mask * tip_weights)
+    hand_loss = _masked_mean(hand_err, hand_mask * tip_weights, sample_weight=sample_weight)
 
     # Calibrated millimeter MPJPE diagnostics (common units across body and hands)
     body_l2 = torch.sqrt((((pred_body - tgt_body) * axis_mask) ** 2).sum(dim=-1) + 1e-12)
@@ -306,6 +340,7 @@ def fk_position_and_velocity_loss(
         vel_loss = _masked_mean(
             F.smooth_l1_loss(pred_vel, tgt_vel, beta=huber_beta, reduction="none"),
             vel_mask * temporal_weights,
+            sample_weight=sample_weight,
         )
 
         if pred_pos.shape[t_dim] >= 4:
@@ -319,10 +354,12 @@ def fk_position_and_velocity_loss(
             jerk_match = _masked_mean(
                 F.smooth_l1_loss(pred_jerk, tgt_jerk, beta=huber_beta, reduction="none"),
                 jerk_mask,
+                sample_weight=sample_weight,
             )
             jerk_reg = _masked_mean(
                 F.smooth_l1_loss(pred_jerk, torch.zeros_like(pred_jerk), beta=huber_beta, reduction="none"),
                 jerk_mask,
+                sample_weight=sample_weight,
             )
             jerk_loss = jerk_match + jerk_reg_weight * jerk_reg
         else:
@@ -468,6 +505,7 @@ def body_penetration_and_contact_loss(
     contact_weight: float = 1.0,
     quad_barrier_scale: float = 20.0,
     palm_touch_radius: float = 0.025,
+    sample_weight: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Differentiable torso/head penetration barrier + known-contact surface reward.
 
@@ -545,10 +583,11 @@ def body_penetration_and_contact_loss(
         else frame_mask.to(device=positions.device, dtype=positions.dtype)
     )
 
-    torso_pen_loss = _masked_mean(torso_cost_frame, fmask)
-    head_pen_loss = _masked_mean(head_cost_frame, fmask)
+    torso_pen_loss = _masked_mean(torso_cost_frame, fmask, sample_weight=sample_weight)
+    head_pen_loss = _masked_mean(head_cost_frame, fmask, sample_weight=sample_weight)
     pen_loss = torso_pen_loss + head_pen_loss
-    max_pen = torch.maximum(pen_torso, pen_head).max()
+    valid_pen = torch.maximum(pen_torso, pen_head) * (fmask.unsqueeze(-1) > 0).to(pen_torso.dtype)
+    max_pen = valid_pen.max()
 
     # Intentional labeled contact supervision (L_contact)
     # Channel order: [L_face, L_torso, L_opp_palm, L_own_palm, R_face, R_torso, R_opp_palm, R_own_palm]
@@ -585,11 +624,15 @@ def body_penetration_and_contact_loss(
         ), dim=-2)
         chan_dist = distances.abs().amin(-1)
         contact_err = chan_dist + 10.0 * chan_dist.pow(2)
-        contact_loss = _masked_mean(contact_err, active)
+        contact_loss = _masked_mean(contact_err, active, sample_weight=sample_weight)
         margins = distances.new_tensor([0.020, 0.020, 0.020, 0.015] * 2)
-        shortfall = F.relu(margins - chan_dist)
+        # Signed clearance: penetrating fingertips (d < 0) incur >margin shortfall & push OUTWARD!
+        signed_min = distances.amin(-1)
+        shortfall = F.relu(margins - signed_min)
         separated = (known_bits & ~contact_bits).to(fmask) * fmask.unsqueeze(-1)
-        separation_loss = _masked_mean(shortfall + 10.0 * shortfall.square(), separated)
+        separation_loss = _masked_mean(
+            shortfall + 10.0 * shortfall.square(), separated, sample_weight=sample_weight
+        )
 
     total = penetration_weight * pen_loss + contact_weight * (contact_loss + separation_loss)
     return {
@@ -635,6 +678,7 @@ def physiological_rom_loss(
     finger_weight: float = 1.0,
     *,
     hand_angles_bounded: bool = False,
+    sample_weight: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Anatomical range-of-motion (ROM) constraint loss for head/neck and fingers.
 
@@ -684,9 +728,9 @@ def physiological_rom_loss(
     combined_mask = neck_mask * head_mask
 
     head_neck_rom = (
-        _masked_mean(_head_excess(R_neck), neck_mask)
-        + _masked_mean(_head_excess(R_head), head_mask)
-        + _masked_mean(_head_excess(R_combined), combined_mask)
+        _masked_mean(_head_excess(R_neck), neck_mask, sample_weight=sample_weight)
+        + _masked_mean(_head_excess(R_head), head_mask, sample_weight=sample_weight)
+        + _masked_mean(_head_excess(R_combined), combined_mask, sample_weight=sample_weight)
     )
 
     if hand_angles_bounded:
@@ -781,7 +825,7 @@ def physiological_rom_loss(
 
     all_finger_pen = torch.cat((mcp_pen, hinge_pen, thumb_cmc_pen, thumb_dist_pen), dim=-1)
     all_finger_mask = torch.cat((mcp_m, hinge_m, thumb_cmc_m, thumb_dist_m), dim=-1)
-    finger_rom = _masked_mean(all_finger_pen, all_finger_mask)
+    finger_rom = _masked_mean(all_finger_pen, all_finger_mask, sample_weight=sample_weight)
 
     total = head_weight * head_neck_rom + finger_weight * finger_rom
     return {
@@ -825,13 +869,16 @@ class OpenSignMotionLoss(nn.Module):
         has_3d: torch.Tensor | None = None,
         *,
         hand_angles_bounded: bool = False,
+        sample_weight: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         R_pred = _ensure_rot_matrices(pred_rot)
         R_tgt = _ensure_rot_matrices(target_rot)
 
         pred_fk = forward_kinematics_from_matrices(pred_root, R_pred, return_world_rotations=True)
         target_fk = forward_kinematics_from_matrices(target_root, R_tgt, return_world_rotations=True)
-        geo = rotation_geodesic_loss(R_pred, R_tgt, bone_mask=bone_mask, frame_mask=frame_mask)
+        geo = rotation_geodesic_loss(
+            R_pred, R_tgt, bone_mask=bone_mask, frame_mask=frame_mask, sample_weight=sample_weight
+        )
         fk = fk_position_and_velocity_loss(
             pred_root,
             R_pred,
@@ -842,20 +889,27 @@ class OpenSignMotionLoss(nn.Module):
             has_3d=has_3d,
             pred_fk=pred_fk,
             target_fk=target_fk,
+            sample_weight=sample_weight,
         )
         pen_contact = body_penetration_and_contact_loss(
             positions=pred_fk[0],
             world_rotations=pred_fk[1],
             contact_word=contact_word,
             frame_mask=frame_mask,
+            sample_weight=sample_weight,
         )
-        rom = physiological_rom_loss(R_pred, bone_mask=bone_mask, frame_mask=frame_mask,
-                                     hand_angles_bounded=hand_angles_bounded)
+        rom = physiological_rom_loss(
+            R_pred,
+            bone_mask=bone_mask,
+            frame_mask=frame_mask,
+            hand_angles_bounded=hand_angles_bounded,
+            sample_weight=sample_weight,
+        )
 
         if pred_face is not None and target_face is not None:
             face_err = F.smooth_l1_loss(pred_face.float(), target_face.float(), beta=0.05, reduction="none")
             fm = _normalize_face_mask(face_mask, pred_face, frame_mask)
-            face_loss = _masked_mean(face_err, fm)
+            face_loss = _masked_mean(face_err, fm, sample_weight=sample_weight)
         else:
             face_loss = pred_root.new_zeros(())
 
@@ -875,6 +929,7 @@ class OpenSignMotionLoss(nn.Module):
             "body_mpjpe_mm": fk["body_mpjpe_mm"],
             "hand_mpjpe_mm": fk["hand_mpjpe_mm"],
             "penetration": pen_contact["penetration"],
+            "max_penetration_m": pen_contact["max_penetration_m"],
             "contact": pen_contact["contact"],
             "separation": pen_contact["separation"],
             "pinch": fk["pinch"],

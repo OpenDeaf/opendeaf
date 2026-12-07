@@ -297,3 +297,88 @@ def test_duration_predictor_length_feature_roundtrip(data, stage1, tmp_path):
     assert acc["num_evaluated"] >= 1
     assert math.isfinite(acc["body_mpjpe_mm"]) and math.isfinite(acc["hand_mpjpe_mm"])
     assert 0.0 <= acc["retrieval_r1"] <= 1.0
+
+
+def test_separation_loss_pushes_penetrating_fingertip_outward():
+    """P1-1 regression: known separation must use signed distance, not abs(d)."""
+    from opensign_v3.losses import body_penetration_and_contact_loss
+    from opensign_v3.rig import (
+        LEFT_DISTAL_INDICES, RIGHT_HAND_IDX, compute_hand_end_effectors,
+        forward_kinematics, identity_rot6d,
+    )
+
+    root = torch.zeros(1, 1, 3)
+    rot = identity_rot6d(1, 1)
+    pos, wrot = forward_kinematics(root, rot, return_world_rotations=True)
+    # Place left index fingertip directly inside right palm sphere (radius 25 mm -> signed d = -20 mm!)
+    ee = compute_hand_end_effectors(pos, wrot)
+    r_palm = ee["right_palm"][0, 0].detach()
+    l_idx_distal = LEFT_DISTAL_INDICES[1]  # leftIndexDistal (30)
+    tip_offset = (ee["left_fingertips"][0, 0, 1] - pos[0, 0, l_idx_distal]).detach()
+    pos = pos.clone()
+    pos[0, 0, l_idx_distal] = r_palm - tip_offset + torch.tensor([0.0, 0.005, 0.0])
+    pos.requires_grad_(True)
+    # Channel 2 = L_opp_palm known=1, contact=0 -> bit (1 << 10)
+    contact_word = torch.tensor([[1 << 10]], dtype=torch.int64)
+    out = body_penetration_and_contact_loss(positions=pos, world_rotations=wrot, contact_word=contact_word)
+    assert out["separation"].item() > 0.01  # previously 0.0 when d <= -20mm!
+    out["separation"].backward()
+    # Gradient w.r.t. fingertip Y (away from palm center) must be negative so descent pushes OUTWARD!
+    assert pos.grad[0, 0, l_idx_distal, 1].item() < 0.0
+
+
+def test_cfm_per_sample_t2_weighting_suppresses_noisy_t0_gradients():
+    """P1-2 regression: pure-noise t=0.01 must NOT overpower clean t=0.67 FK physics gradients."""
+    from opensign_v3.cfm import CFMConfig, ChunkFlowMatchingHead
+    from opensign_v3.rig import identity_rot6d
+    from opensign_v3.vae import MotionVAE, MotionVAEConfig
+
+    torch.manual_seed(0)
+    vae_cfg = MotionVAEConfig(
+        body_latent_dim=8, lh_latent_dim=8, rh_latent_dim=8, face_latent_dim=4,
+        d_model=24, d_ff=48, n_heads=3, num_enc_layers=1, num_dec_layers=1,
+    )
+    vae = MotionVAE(vae_cfg).eval()
+    cfg = CFMConfig(cond_dim=16, discourse_dim=8, d_model=24, d_ff=48, n_heads=3, num_layers=1,
+                    latent_dim=vae.config.latent_dim, caption_dropout_prob=0.0)
+    head = ChunkFlowMatchingHead(cfg)
+
+    B, T = 2, 4
+    z1 = torch.randn(B, T, vae.config.latent_dim)
+    z0 = torch.randn_like(z1)
+    t = torch.tensor([0.01, 0.67])
+    z_t = (1.0 - t.view(B, 1, 1)) * z0 + t.view(B, 1, 1) * z1
+    v_hat = torch.zeros_like(z1, requires_grad=True)
+    z1_hat = z_t + (1.0 - t.view(B, 1, 1)) * v_hat
+    dec = vae.decode(z1_hat)
+    phys = head.motion_criterion(
+        pred_root=dec.root_xyz, pred_rot=dec.rot6d,
+        target_root=torch.zeros(B, T, 3), target_rot=identity_rot6d(B, T),
+        sample_weight=t.pow(2).detach(),
+    )
+    phys["total"].backward()
+    grad_t001 = v_hat.grad[0].abs().mean().item()
+    grad_t067 = v_hat.grad[1].abs().mean().item()
+    assert grad_t001 < grad_t067 * 0.05  # Previously 71x LARGER instead of ~1500x smaller!
+
+
+def test_bf16_half_turn_so3_log_does_not_collapse_to_zero():
+    """P1-8 regression: BF16 quantized 180-degree rotations must recover angle ~pi, never 0."""
+    from opensign_v3.rig import so3_exp, so3_log
+
+    u = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float32)
+    u = u / u.norm(dim=-1, keepdim=True)
+    R_bf16 = so3_exp(math.pi * u).bfloat16()
+    w = so3_log(R_bf16).float()
+    assert math.isclose(w.norm().item(), math.pi, abs_tol=0.15)
+
+
+def test_retime_target_frames_one_returns_single_frame():
+    """P2-3 regression: retime_and_smooth_clause(..., target_frames=1) must return 1 frame."""
+    from opensign_v3.inference import retime_and_smooth_clause
+    from opensign_v3.rig import identity_rot6d
+
+    r, rot, f = retime_and_smooth_clause(
+        torch.zeros(12, 3), identity_rot6d(12), torch.zeros(12, 52), target_frames=1
+    )
+    assert r.shape == (1, 3) and rot.shape == (1, 55, 6) and f.shape == (1, 52)

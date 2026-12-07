@@ -267,7 +267,7 @@ class DurationPredictor(nn.Module):
         else:
             mlp_in = torch.cat((pooled, discourse_hidden), dim=-1)
 
-        params = self.mlp(mlp_in)
+        params = self.mlp(mlp_in).float()
         mu_log_d = params[..., 0].clamp(math.log(self.min_frames), math.log(self.max_frames))
         log_std = params[..., 1].clamp(-3.0, 1.0)
 
@@ -822,21 +822,73 @@ class ChunkFlowMatchingHead(nn.Module):
 
             v_hat = predict_true(z_t)
 
-            fm_elem = (v_hat - u_t).pow(2).mean(dim=-1)  # [B, T]
-            fm_loss = (fm_elem * fmask).sum() / fmask.sum().clamp(min=1.0)
+            # Mask unobserved VAE latent branches so missing hands/face never supervise neutral fills
+            c1_channel_mask: torch.Tensor | None = None
+            if bone_mask is not None or face_mask is not None:
+                base_vae = getattr(vae, "vae", vae) if vae is not None else None
+                if base_vae is not None and hasattr(base_vae, "config"):
+                    b_dims = (
+                        int(base_vae.config.body_latent_dim),
+                        int(base_vae.config.lh_latent_dim),
+                        int(base_vae.config.rh_latent_dim),
+                        int(base_vae.config.face_latent_dim),
+                    )
+                elif z1.shape[-1] == 112:
+                    b_dims = (32, 32, 32, 16)
+                else:
+                    b_dims = None
+                if b_dims is not None and sum(b_dims) == z1.shape[-1]:
+                    bm = _normalize_bone_mask(bone_mask, (B, T), NUM_BONES, device, dtype)
+                    body_obs = (bm[..., :25].amax(dim=-1, keepdim=True) > 0.5).to(dtype)
+                    lh_obs = (
+                        ((bm[..., 9:10] > 0.5) & (bm[..., 25:40].amax(dim=-1, keepdim=True) > 0.5))
+                        if bone_mask is not None
+                        else torch.ones((B, T, 1), device=device, dtype=dtype)
+                    ).to(dtype)
+                    rh_obs = (
+                        ((bm[..., 13:14] > 0.5) & (bm[..., 40:55].amax(dim=-1, keepdim=True) > 0.5))
+                        if bone_mask is not None
+                        else torch.ones((B, T, 1), device=device, dtype=dtype)
+                    ).to(dtype)
+                    if face_mask is not None:
+                        fm_b = _normalize_face_mask(
+                            face_mask, torch.zeros((B, T, NUM_FACE_CHANNELS), device=device, dtype=dtype), None
+                        )
+                        face_obs = (fm_b.amax(dim=-1, keepdim=True) > 0.5).to(dtype)
+                    else:
+                        face_obs = torch.ones((B, T, 1), device=device, dtype=dtype)
+                    c1_channel_mask = torch.cat(
+                        (
+                            body_obs.expand(B, T, b_dims[0]),
+                            lh_obs.expand(B, T, b_dims[1]),
+                            rh_obs.expand(B, T, b_dims[2]),
+                            face_obs.expand(B, T, b_dims[3]),
+                        ),
+                        dim=-1,
+                    )
+
+            if c1_channel_mask is not None:
+                fm_mask = c1_channel_mask * fmask.unsqueeze(-1)
+                fm_loss = ((v_hat - u_t).pow(2) * fm_mask).sum() / fm_mask.sum().clamp(min=1.0)
+            else:
+                fm_elem = (v_hat - u_t).pow(2).mean(dim=-1)  # [B, T]
+                fm_loss = (fm_elem * fmask).sum() / fmask.sum().clamp(min=1.0)
             if return_teacher:
                 losses.update(state_t=z_t, t=t, target_velocity=u_t)
             losses["fm_loss"] = fm_loss
             total = fm_loss + duration_loss_weight * dur_loss
 
             if pair_indices is not None:
-                losses["pair_loss"] = pair_loss(z_t, v_hat, u_t, z1[pair_indices] - z0)
+                losses["pair_loss"] = pair_loss(z_t, v_hat, u_t, z1[pair_indices] - z0, c1_channel_mask)
                 total = total + pair_weight * losses["pair_loss"]
 
-            # Differentiable FK + penetration/contact + physiological ROM via one-step clean latent
+            # Differentiable FK + penetration/contact + physiological ROM via one-step clean latent.
+            # Per-sample t^2 weighting compensates the one-step (1 - t) chain-rule factor so
+            # pure-noise states (t ~ 0) do not dominate FK/physics gradients over clean states.
             if vae is not None and target_root_xyz is not None and target_rot is not None and fk_loss_weight > 0.0:
                 z1_hat = z_t + (1.0 - t_b) * v_hat
                 decoded = vae.decode(z1_hat, padding_mask=padding_mask)
+                sample_t_weight = t.pow(2).detach()
                 phys = criterion(
                     pred_root=decoded.root_xyz,
                     pred_rot=decoded.rot6d,
@@ -850,9 +902,9 @@ class ChunkFlowMatchingHead(nn.Module):
                     frame_mask=padding_mask,
                     has_3d=has_3d,
                     hand_angles_bounded=decoded.left_hand_angles is not None,
+                    sample_weight=sample_t_weight,
                 )
-                time_weight = t.pow(2).mean().detach().clamp(min=0.1)
-                total = total + (fk_loss_weight * time_weight) * phys["total"]
+                total = total + fk_loss_weight * phys["total"]
                 for k, v in phys.items():
                     losses[f"phys_{k}"] = v
 
@@ -891,7 +943,14 @@ class ChunkFlowMatchingHead(nn.Module):
         so3_err = (omega_hat - omega_target).pow(2).mean(dim=-1)  # [B, T, 55]
         so3_loss = (so3_err * bmask).sum() / bmask.sum().clamp(min=1.0)
 
-        root_fm_loss = ((v_r_hat - u_r).pow(2).mean(dim=-1) * fmask).sum() / fmask.sum().clamp(min=1.0)
+        root_axis_mask = torch.ones((B, T, 3), device=device, dtype=dtype)
+        if has_3d is not None:
+            h3 = has_3d.to(device=device, dtype=dtype)
+            while h3.ndim < 2:
+                h3 = h3.unsqueeze(-1)
+            root_axis_mask = torch.stack((torch.ones_like(h3.expand(B, T)), torch.ones_like(h3.expand(B, T)), h3.expand(B, T)), dim=-1)
+        root_mask = root_axis_mask * fmask.unsqueeze(-1)
+        root_fm_loss = ((v_r_hat - u_r).pow(2) * root_mask).sum() / root_mask.sum().clamp(min=1.0)
         fm_face = _normalize_face_mask(face_mask, v_f_hat, fmask)
         face_fm_loss = _masked_mean((v_f_hat.float() - u_f.float()).square(), fm_face)
 
@@ -906,7 +965,7 @@ class ChunkFlowMatchingHead(nn.Module):
             foil_omega = so3_log(R0.transpose(-1, -2) @ R1[pair_indices])
             reference = torch.cat((u_r, omega_target.flatten(-2), u_f), dim=-1)
             foil = torch.cat((r1[pair_indices] - r0, foil_omega.flatten(-2), f1[pair_indices] - f0), dim=-1)
-            channels = torch.cat((torch.ones_like(u_r), bmask.repeat_interleave(3, -1), fm_face), -1)
+            channels = torch.cat((root_axis_mask, bmask.repeat_interleave(3, -1), fm_face), -1)
             losses["pair_loss"] = pair_loss(x_t, v_hat, reference, foil, channels)
             total = total + pair_weight * losses["pair_loss"]
 
@@ -915,6 +974,7 @@ class ChunkFlowMatchingHead(nn.Module):
             r1_hat = r_t + (1.0 - t_b) * v_r_hat
             R1_hat = torch.matmul(R_t, so3_exp((1.0 - t_rot) * omega_hat))
             f1_hat = (f_t + (1.0 - t_b) * v_f_hat).clamp(0.0, 1.0)
+            sample_t_weight = t.pow(2).detach()
             phys = criterion(
                 pred_root=r1_hat,
                 pred_rot=R1_hat,
@@ -927,9 +987,9 @@ class ChunkFlowMatchingHead(nn.Module):
                 face_mask=face_mask,
                 frame_mask=padding_mask,
                 has_3d=has_3d,
+                sample_weight=sample_t_weight,
             )
-            time_weight = t.pow(2).mean().detach().clamp(min=0.1)
-            total = total + (fk_loss_weight * time_weight) * phys["total"]
+            total = total + fk_loss_weight * phys["total"]
             for k, v in phys.items():
                 losses[f"phys_{k}"] = v
 
