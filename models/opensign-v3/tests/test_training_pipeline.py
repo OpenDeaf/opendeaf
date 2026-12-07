@@ -167,7 +167,7 @@ def test_stage2_to_live_wire(data, stage1, mode):
     rot = torch.tensor([f.rotations for f in frames]).view(7, 55, 2, 3)
     torch.testing.assert_close(rot @ rot.transpose(-1, -2), torch.eye(2).expand(7, 55, 2, 2), atol=1e-5, rtol=0)
     uid = UUID(int=42)
-    start, chunks = engine.stream_chunks("早晨", stream_id=uid, chunk_size=3, **opts)
+    start, chunks = engine.pack_stream("早晨", stream_id=uid, chunk_size=3, **opts)
     assert wire.CONTROL_MESSAGES.validate_json(json.dumps(start)).stream_id == str(uid)
     decoded = [wire.unpack_chunk(chunk) for chunk in chunks]
     assert [c.first_frame_index for c in decoded] == [0, 3, 6]
@@ -224,11 +224,12 @@ def test_factory_shard_without_embedded_caption(tmp_path):
     clip = "news:segment/017"
     meta = ProvenanceMetadata(clip_id=clip, source_dataset="synthetic_fixture", release_track="research",
                               source_broadcast_id="day2", signer_id="s1", sign_language="hksl",
-                              split="val", fitter_lineage=["synthetic"])
+                              split="val", fitter_lineage=["mediapipe"])
     with ResumableWebDatasetSharder(tmp_path) as writer:
         writer.write_clip([wire.MotionFrame()], meta)
     ds = OD3MShardDataset(tmp_path, split="val")
-    assert ds[0]["text"] == clip and ds[0]["clip_id"] == clip and ds[0]["has_3d"]
+    assert ds[0]["text"] == "" and ds[0]["caption_valid"] is False
+    assert ds[0]["clip_id"] == clip and ds[0]["has_3d"]
     assert ds[0]["bone_mask"].item() == 0
 
 

@@ -5,20 +5,18 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
 from uuid import UUID, uuid4
 
 import torch
-from safetensors.torch import load_file
+from opendeaf_pose.motion_v3 import MotionFrame, RIG_ID
 
-from ._pipeline import CFG_SCALES, PrecisionFlowHead, UnscalingVAEDecoderWrapper, load_vae, motion_frames
+from ._pipeline import CFG_SCALES, load_cfm, load_vae, motion_frames, resolve_checkpoint_dir
 from .cache_embeddings import DTYPES, CaptionEncoder, resolve_device
-from .cfm import CFMConfig
+from .cfm import HistoryKVCache
 from .dataset import conditioning_prompt
-from .rig import matrix_to_rot6d, rot6d_to_matrix, so3_exp, so3_log
-
-if TYPE_CHECKING:
-    from opendeaf_pose.motion_v3 import MotionFrame
+from .rig import CausalLieOneEuroFilter, dual_portal_tongue_gate, matrix_to_rot6d, rot6d_to_matrix, so3_exp, so3_log
 
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?")
@@ -135,7 +133,7 @@ def retime_and_smooth_clause(
     target_frames: int,
     smooth_sigma: float = 1.1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Geodesic SO(3) tempo resampling and zero-phase tangent-space Gaussian smoothing."""
+    """Offline geodesic tempo resampling with optional forward-only One-Euro filtering."""
     root = root_xyz.float()
     mats = rot6d_to_matrix(rot6d.float())
     face = face_weights.float()
@@ -161,27 +159,8 @@ def retime_and_smooth_clause(
         root = root.expand(target_frames, -1).clone()
         face = face.expand(target_frames, -1).clone()
 
-    t_out = int(root.shape[0])
-    if smooth_sigma > 0.0 and t_out >= 5:
-        radius = 2
-        offsets = list(range(-radius, radius + 1))
-        raw_w = [math.exp(-0.5 * (k / smooth_sigma) ** 2) for k in offsets]
-        norm_w = [w / sum(raw_w) for w in raw_w]
-        idx_base = torch.arange(t_out, device=root.device)
-
-        omega_acc = torch.zeros((t_out, mats.shape[1], 3), device=root.device, dtype=torch.float32)
-        root_acc = torch.zeros_like(root)
-        face_acc = torch.zeros_like(face)
-        mats_t = mats.transpose(-1, -2)
-        for k, w in zip(offsets, norm_w):
-            nb = (idx_base + k).clamp(0, t_out - 1)
-            if k != 0:
-                omega_acc = omega_acc + w * so3_log(mats_t @ mats[nb])
-            root_acc = root_acc + w * root[nb]
-            face_acc = face_acc + w * face[nb]
-        mats = mats @ so3_exp(omega_acc)
-        root = root_acc
-        face = face_acc.clamp(0.0, 1.0)
+    if smooth_sigma > 0:
+        mats, root, face = CausalLieOneEuroFilter().filter_sequence(mats, root, face)
 
     return root, matrix_to_rot6d(mats), face
 
@@ -223,10 +202,69 @@ def bridge_clauses_so3(
     return torch.cat(roots, dim=0), torch.cat(rots, dim=0), torch.cat(faces, dim=0)
 
 
+def canonical_controls(tags):
+    if isinstance(tags, str) or not all(isinstance(tag, str) and tag.strip() for tag in tags):
+        raise ValueError("Expected a sequence of nonempty control tags")
+    return tuple(dict.fromkeys("[HEADSHAKE_NEG]" if tag.strip() == "[NEG_HEADSHAKE]" else tag.strip()
+                               for tag in tags))
+
+
+def condition_with_controls(tokens, requested, control_vectors):
+    vectors = [control_vectors[tag].to(tokens) for tag in canonical_controls(requested) if tag in control_vectors]
+    return torch.cat((tokens, torch.stack(vectors))) if vectors else tokens
+
+
+def _gate_tongue(face, rig_capability):
+    # ARKit wire slots: jawOpen, mouthClose, mouthFunnel, mouthPucker, tongueOut.
+    gated = face.clone()
+    gated[..., 51] = dual_portal_tongue_gate(face[..., 24], face[..., 26], face[..., 31], face[..., 37],
+                                              face[..., 51], rig_capability=rig_capability)
+    return gated
+
+
+def _clause_field(clause, key, default=None):
+    return clause.get(key, default) if isinstance(clause, Mapping) else getattr(clause, key, default)
+
+
+def _stream_clauses(text, plan):
+    if plan:
+        for i, clause in enumerate(plan):
+            yield clause, i + 1 == len(plan)
+        return
+    # A punctuation boundary always seals its prefix, regardless of the length
+    # of the next clause. Never repack two clauses to fill a text budget.
+    text = text.strip()
+    for match in re.finditer(r"[^。！？!?；;，,、.\n]+[。！？!?；;，,、.\n]*|[。！？!?；;，,、.\n]+", text):
+        block = match.group()
+        start = load = 0
+        # Fixed budgets (16 CJK characters / 10 Latin words). A later suffix
+        # cannot rebalance an earlier unpunctuated stretch of text.
+        for token in re.finditer(f"{_CJK_RE.pattern}|{_LATIN_WORD_RE.pattern}", block):
+            cost = 5 if _CJK_RE.fullmatch(token.group()) else 8
+            if load + cost > 80:
+                yield block[start:token.start()].strip(), False
+                start, load = token.start(), 0
+            load += cost
+        if block[start:].strip():
+            yield block[start:].strip(), match.end() == len(text)
+
+
+
 class OpenSignV3Engine:
-    def __init__(self, vae, cfm, encoder, device, dtype):
+    def __init__(self, vae, cfm, encoder, device, dtype, *, supported_controls=(), calibration_version=RIG_ID):
         self.vae, self.cfm, self.encoder = vae, cfm, encoder
         self.device, self.dtype = device, dtype
+        self.supported_controls = canonical_controls(supported_controls)
+        self.calibration_version = calibration_version
+        self.control_vectors = {}
+        if self.supported_controls:
+            vectors = encoder.encode(self.supported_controls)
+            self.control_vectors = {tag: pooled for tag, (_, pooled) in zip(self.supported_controls, vectors, strict=True)}
+        if cfm.config.mode == "euclidean_fk":
+            c = vae.config
+            cfm.config.latent_part_dims = (c.body_latent_dim, c.lh_latent_dim, c.rh_latent_dim, c.effective_face_latent_dim)
+            if c.latent_layout == "6group":
+                cfm.config.latent_6group_dims = tuple(s.stop - s.start for s in c.latent_slices.values())
 
     @classmethod
     def from_checkpoints(cls, vae_dir: str | Path, cfm_dir: str | Path, *,
@@ -235,21 +273,13 @@ class OpenSignV3Engine:
         device = resolve_device(device)
         if dtype not in DTYPES:
             raise ValueError(f"Unsupported dtype {dtype}")
-        cfm_dir = Path(cfm_dir)
-        vae = load_vae(vae_dir, device)
-        config = CFMConfig.from_dict(json.loads((cfm_dir / "cfm_config.json").read_text()))
-        if config.mode == "euclidean_fk" and config.latent_dim != vae.config.latent_dim:
-            raise ValueError("VAE and CFM latent dimensions differ")
-        head = PrecisionFlowHead(config)
-        head.precision = dtype if device.type == "cuda" else "float32"
-        head.load_state_dict(load_file(cfm_dir / "model.safetensors"))
-        head.to(device).requires_grad_(False).eval()
-        stats_path = cfm_dir / "latent_stats.safetensors"
-        if stats_path.is_file():
-            stats = load_file(stats_path)
-            vae = UnscalingVAEDecoderWrapper(vae, stats["latent_mean"].to(device),
-                                             stats["latent_std"].to(device)).eval()
-        meta_path = cfm_dir / "text_encoder.json"
+        head, vae = load_cfm(cfm_dir, device, vae=load_vae(vae_dir, device), dtype=dtype)
+        config = head.config
+        directory = resolve_checkpoint_dir(cfm_dir)
+        data = json.loads((directory / "cfm_config.json").read_text())
+        if "latent_layout" in data and config.mode == "euclidean_fk" and config.latent_layout != vae.config.latent_layout:
+            raise ValueError("CFM latent_layout differs from its VAE")
+        meta_path = directory / "text_encoder.json"
         meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
         backend = meta.get("backend", "hf") if text_encoder_backend == "auto" else text_encoder_backend
         name = text_encoder_model or meta.get("model_name", "Qwen/Qwen3-4B")
@@ -257,20 +287,118 @@ class OpenSignV3Engine:
                                  cond_dim=config.cond_dim, max_text_len=meta.get("max_text_len", 64))
         if encoder.cond_dim != config.cond_dim:
             raise ValueError("Text encoder width differs from checkpoint conditioning width")
-        return cls(vae, head, encoder, device, head.precision)
+        vae_metadata = json.loads((resolve_checkpoint_dir(vae_dir) / "vae_config.json").read_text())
+        return cls(vae, head, encoder, device, head.precision, supported_controls=data.get("supported_controls", ()),
+                   calibration_version=data.get("calibration_version", vae_metadata.get("calibration_version", RIG_ID)))
 
     def info(self) -> dict[str, Any]:
         return {"ready": True, "device": str(self.device), "dtype": self.dtype,
                 "vae_params": sum(p.numel() for p in self.vae.parameters()),
                 "cfm_params": sum(p.numel() for p in self.cfm.parameters()),
                 "hand_decoder_mode": self.vae.config.hand_decoder_mode, "cfm_mode": self.cfm.config.mode,
+                "latent_layout": self.vae.config.latent_layout, "supported_controls": list(self.supported_controls),
+                "calibration_version": self.calibration_version, "supports_incremental_streaming": True,
                 "text_encoder": self.encoder.model_name if self.encoder.backend == "hf" else "hashed_test"}
+
+    def controls_applied(self, requested: Sequence[str]) -> tuple[str, ...]:
+        return tuple(tag for tag in canonical_controls(requested) if tag in self.supported_controls)
+
+    def _conditioning(self, text, language, tags):
+        prompt = conditioning_prompt({"sign_language": language}, text)
+        tokens, _ = self.encoder.encode([prompt])[0]
+        return condition_with_controls(tokens, tags, self.control_vectors).to(self.device, torch.float32)[None]
+
+    @torch.inference_mode()
+    def stream_chunks(
+        self, text: str, *, sign_language: str = "hksl", nmm_tags: Sequence[str] = (),
+        plan: Sequence[Any] | None = None, first_chunk_frames: int = 3, steady_chunk_frames: int = 6,
+        num_steps: int = 10, duration_frames: int | None = None, solver: str = "midpoint",
+        cfg_scales: Sequence[float] = CFG_SCALES, seed: int | None = None,
+        window_frames: int = 120, rig_capability: str = "articulated_55",
+    ) -> Iterator[tuple[MotionFrame, ...]]:
+        """Commit one chunk per next(). Cache, decoder history, RNG and filter belong to this utterance."""
+        if not text.strip() or not sign_language.strip():
+            raise ValueError("Provide nonempty text and sign_language")
+        if any(type(n) is not int or n < 1 for n in (first_chunk_frames, steady_chunk_frames, window_frames, num_steps)):
+            raise ValueError("Chunk sizes, window_frames and num_steps must be positive integers")
+        if duration_frames is not None and (type(duration_frames) is not int or duration_frames < 1):
+            raise ValueError("duration_frames must be a positive integer")
+        widths = (4, 6) if self.vae.config.latent_layout == "6group" and self.cfm.config.mode == "euclidean_fk" else (4,)
+        if len(cfg_scales) not in widths or not all(math.isfinite(w) for w in cfg_scales):
+            raise ValueError("Invalid per-part CFG scales for this checkpoint")
+        generator = torch.Generator(device=self.device)
+        if seed is None:
+            generator.seed()
+        else:
+            generator.manual_seed(seed)
+        cache = HistoryKVCache(window_frames=window_frames)
+        smoother = CausalLieOneEuroFilter()
+        latent_history = id_history = None
+        offset = chunk_id = 0
+        for clause, last in _stream_clauses(text, plan):
+            if _clause_field(clause, "discontinuity", False):
+                cache.reset()
+                smoother.reset()
+                latent_history = id_history = None
+            phrase = clause if isinstance(clause, str) else _clause_field(clause, "text")
+            if not isinstance(phrase, str) or not phrase.strip():
+                raise ValueError("Each clause needs nonempty text")
+            controls = _clause_field(clause, "controls_requested", _clause_field(clause, "nmm_tags", ()))
+            cond = self._conditioning(phrase, _clause_field(clause, "sign_language", sign_language),
+                                      (*nmm_tags, *controls))
+            if last and duration_frames is not None:
+                horizon = end = duration_frames
+            else:
+                length = _clause_field(clause, "duration_frames")
+                if length is None:
+                    length = math.ceil(self.cfm.predict_duration(cond).mean_frames.item())
+                if type(length) is not int or length <= 0:
+                    raise ValueError("Clause duration_frames must be a positive integer")
+                horizon = end = offset + length
+                if not last:
+                    # Switch conditioning only between complete streaming commits.
+                    tail = max(0, end - first_chunk_frames)
+                    end = first_chunk_frames + math.ceil(tail / steady_chunk_frames) * steady_chunk_frames
+                if duration_frames is not None:
+                    end = min(end, duration_frames)
+            while offset < end:
+                n = min(first_chunk_frames if offset == 0 else steady_chunk_frames, end - offset)
+                out, cache = self.cfm.sample_chunk_cached(
+                    cond, n, duration_frames or max(horizon, offset + n), kv_cache=cache, frame_offset=offset,
+                    num_steps=num_steps, solver=solver,
+                    cfg_scales=tuple(cfg_scales), window_frames=window_frames, generator=generator)
+                if out.latents is not None:
+                    # Decode the active chunk against committed latents under explicit chunk IDs.
+                    z = out.latents
+                    ids = torch.full((n,), chunk_id, device=z.device, dtype=torch.long)
+                    if latent_history is not None:
+                        z = torch.cat((latent_history, z), dim=1)
+                        ids = torch.cat((id_history, ids))
+                    decoded = self.vae.decode(z, chunk_ids=ids)
+                    root, rot, face = decoded.root_xyz[0, -n:], decoded.rot6d[0, -n:], decoded.face_weights[0, -n:]
+                    start = max(0, len(ids) - window_frames + 1)
+                    latent_history, id_history = z[:, start:], ids[start:]
+                else:
+                    root, rot, face = out.root_xyz[0], out.rot6d[0], out.face_weights[0]
+                rot, root, face = smoother.filter_sequence(rot, root, face)
+                frames = motion_frames(root, rot, _gate_tongue(face, rig_capability))
+                offset += n
+                chunk_id += 1
+                yield tuple(frames)
+            if offset == duration_frames:
+                return
 
     @torch.inference_mode()
     def synthesize(self, text: str, *, sign_language: str = "hksl", duration_frames: int | None = None,
                    num_steps: int = 8, solver: str = "euler", cfg_scales: tuple[float, float, float, float] = CFG_SCALES,
                    seed: int | None = None, clause_chunking: bool | None = None,
-                   smooth_sigma: float = 1.1, pacing_factor: float = 1.25) -> list[MotionFrame]:
+                   smooth_sigma: float = 1.1, pacing_factor: float = 1.25, nmm_tags: Sequence[str] = (),
+                   plan: Sequence[Any] | None = None, rig_capability: str = "articulated_55") -> list[MotionFrame]:
+        if plan:
+            return [f for chunk in self.stream_chunks(text, sign_language=sign_language, plan=plan, nmm_tags=nmm_tags,
+                                                      duration_frames=duration_frames, num_steps=num_steps, solver=solver,
+                                                      cfg_scales=cfg_scales, seed=seed, rig_capability=rig_capability)
+                    for f in chunk]
         if not text.strip() or not sign_language.strip():
             raise ValueError("Provide nonempty text and sign_language")
         if duration_frames is not None and (type(duration_frames) is not int or duration_frames < 1):
@@ -287,18 +415,16 @@ class OpenSignV3Engine:
             use_chunking = auto_chunk if clause_chunking is None else bool(clause_chunking)
 
         if not use_chunking:
-            prompt = conditioning_prompt({"sign_language": sign_language}, text)
-            tokens, _ = self.encoder.encode([prompt])[0]
-            cond = tokens.to(device=self.device, dtype=torch.float32)[None]
+            cond = self._conditioning(text, sign_language, nmm_tags)
             g = None if seed is None else torch.Generator(device=self.device).manual_seed(seed)
             result = self.cfm.sample(cond, vae=self.vae, duration_frames=duration_frames, num_steps=num_steps,
                                      solver=solver, cfg_scales=cfg_scales, generator=g)
             root, rot6d, face = result.root_xyz[0], result.rot6d[0], result.face_weights[0]
-            if smooth_sigma > 0.0 and len(root) >= 16:
+            if smooth_sigma > 0.0:
                 root, rot6d, face = retime_and_smooth_clause(
                     root, rot6d, face, target_frames=len(root), smooth_sigma=smooth_sigma
                 )
-            return motion_frames(root, rot6d, face)
+            return motion_frames(root, rot6d, _gate_tongue(face, rig_capability))
 
         clauses = split_signing_clauses(text)
         if not clauses:
@@ -307,9 +433,7 @@ class OpenSignV3Engine:
         segments: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         clause_cap = min(240, max_model_frames)
         for idx, clause in enumerate(clauses):
-            prompt = conditioning_prompt({"sign_language": sign_language}, clause)
-            tokens, _ = self.encoder.encode([prompt])[0]
-            cond = tokens.to(device=self.device, dtype=torch.float32)[None]
+            cond = self._conditioning(clause, sign_language, nmm_tags)
             pred_frames = float(self.cfm.predict_duration(cond).mean_frames[0].item())
             readable = estimate_readable_clause_frames(clause, min_frames=56, max_frames=clause_cap)
 
@@ -330,14 +454,16 @@ class OpenSignV3Engine:
                 result.rot6d[0],
                 result.face_weights[0],
                 target_frames=target_clause,
-                smooth_sigma=smooth_sigma,
+                smooth_sigma=0.,
             )
             segments.append(seg)
 
         root_all, rot6d_all, face_all = bridge_clauses_so3(segments, bridge_frames=8)
-        return motion_frames(root_all, rot6d_all, face_all)
+        if smooth_sigma > 0:
+            rot6d_all, root_all, face_all = CausalLieOneEuroFilter().filter_sequence(rot6d_all, root_all, face_all)
+        return motion_frames(root_all, rot6d_all, _gate_tongue(face_all, rig_capability))
 
-    def stream_chunks(self, text: str, *, chunk_size: int = 6, stream_id: UUID | None = None,
+    def pack_stream(self, text: str, *, chunk_size: int = 6, stream_id: UUID | None = None,
                       t0_us: int = 0, **synthesis_options) -> tuple[dict[str, Any], list[bytes]]:
         """Return a JSON-serializable start control followed by contiguous binary chunks."""
         from opendeaf_pose import motion_v3 as wire

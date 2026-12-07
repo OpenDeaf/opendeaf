@@ -11,17 +11,42 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from pathlib import Path
 from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
 
+from ._pipeline import load_cfm, load_vae
 from .cfm import CFMConfig, CFMSampleOutput, ChunkFlowMatchingHead, _caption_mask
 from .rig import (
     BODY_BONE_INDICES, LEFT_HAND_BONE_INDICES, RIGHT_HAND_BONE_INDICES, LEFT_HAND_IDX,
     RIGHT_HAND_IDX, compute_all_fingertips, forward_kinematics, matrix_to_rot6d, rot6d_to_matrix,
 )
 from .vae import MotionVAE, MotionVAEConfig
+
+
+def load_evaluation_models(cfm, vae=None, device="cpu"):
+    """Load exported model directories/files and historical tensor-only PyTorch checkpoints."""
+    if isinstance(vae, (str, Path)):
+        path = Path(vae)
+        if path.is_file() and path.suffix in {".pt", ".pth"}:
+            data = torch.load(path, map_location=device, weights_only=True)
+            vae = MotionVAE(MotionVAEConfig.from_dict(data["config"])).to(device)
+            vae.load_state_dict(data["state_dict"])
+            vae.requires_grad_(False).eval()
+        else:
+            vae = load_vae(path, device)
+    if isinstance(cfm, (str, Path)):
+        path = Path(cfm)
+        if path.is_file() and path.suffix in {".pt", ".pth"}:
+            data = torch.load(path, map_location=device, weights_only=True)
+            cfm = ChunkFlowMatchingHead(CFMConfig.from_dict(data["config"])).to(device)
+            cfm.load_state_dict(data["state_dict"])
+            cfm.requires_grad_(False).eval()
+        else:
+            return load_cfm(path, device, vae=vae)
+    return cfm, vae
 
 
 def _derange_groups(groups: torch.Tensor, rng: torch.Generator) -> torch.Tensor:
@@ -66,12 +91,12 @@ def _geometry(sample: CFMSampleOutput):
 
 @torch.no_grad()
 def evaluate_caption_intervention(
-    model: ChunkFlowMatchingHead, *, state_t: torch.Tensor, t: torch.Tensor,
+    model: ChunkFlowMatchingHead | str | Path, *, state_t: torch.Tensor, t: torch.Tensor,
     cond_tokens: torch.Tensor, target_velocity: torch.Tensor, target_motion: CFMSampleOutput,
     cond_mask: torch.Tensor | None = None, foil_indices: torch.Tensor | None = None,
     padding_mask: torch.Tensor | None = None, discourse_state: torch.Tensor | None = None,
     anchor_latents: torch.Tensor | None = None, anchor_mask: torch.Tensor | None = None,
-    vae: MotionVAE | None = None, embed_motion: Callable[[CFMSampleOutput], torch.Tensor] | None = None,
+    vae: MotionVAE | str | Path | None = None, embed_motion: Callable[[CFMSampleOutput], torch.Tensor] | None = None,
     minimal_pair_targets: dict[str, torch.Tensor] | None = None,
     require_equal_length: bool = True,
     num_steps: int = 8, seed: int = 0, velocity_std: float = 1.0, faithfulness_threshold: float = 0.90,
@@ -94,6 +119,7 @@ def evaluate_caption_intervention(
     if velocity_std <= 0:
         raise ValueError("velocity_std must be positive")
     device = state_t.device
+    model, vae = load_evaluation_models(model, vae, device)
     batch, frames = state_t.shape[:2]
     duration = target_motion.duration_frames.to(device)
     valid = _caption_mask(cond_tokens, cond_mask)
@@ -243,8 +269,8 @@ def evaluate_caption_intervention(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate fixed-history caption intervention on a held-out batch.")
-    parser.add_argument("--cfm", required=True, help="PyTorch checkpoint containing config and state_dict")
-    parser.add_argument("--vae", help="Optional frozen VAE checkpoint with the same keys (required for raw C2 poses)")
+    parser.add_argument("--cfm", required=True, help="Export directory, .safetensors file, or tensor-only .pt checkpoint")
+    parser.add_argument("--vae", help="Frozen VAE directory or weights file for pose-space metrics")
     parser.add_argument("--batch", required=True, help="Tensor dictionary of evaluator inputs; target_motion is a "
                         "dictionary of CFMSampleOutput fields, including duration_frames")
     parser.add_argument("--device", default="cpu")
@@ -252,18 +278,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    def load(path):
-        return torch.load(path, map_location=args.device, weights_only=True)
-
-    checkpoint = load(args.cfm)
-    model = ChunkFlowMatchingHead(CFMConfig.from_dict(checkpoint["config"])).to(args.device)
-    model.load_state_dict(checkpoint["state_dict"])
-    vae = None
-    if args.vae:
-        checkpoint = load(args.vae)
-        vae = MotionVAE(MotionVAEConfig.from_dict(checkpoint["config"])).to(args.device)
-        vae.load_state_dict(checkpoint["state_dict"])
-    batch = load(args.batch)
+    model, vae = load_evaluation_models(args.cfm, args.vae, args.device)
+    batch = torch.load(args.batch, map_location=args.device, weights_only=True)
     batch["target_motion"] = CFMSampleOutput(**batch["target_motion"])
     metrics = evaluate_caption_intervention(model, **batch, vae=vae, num_steps=args.steps, seed=args.seed)
     print(json.dumps({k: v if math.isfinite(v) else None for k, v in metrics.items()}, indent=2, allow_nan=False))

@@ -1,13 +1,9 @@
 """Automated quantitative accuracy verifier for trained OpenSign V3 checkpoints.
 
-Measures 3 independent verification layers on held-out ``val``/``test`` OD3M shards:
-  1. **Physical & Kinematic Realism**: wrist-aligned 20-pt hand MPJPE, body MPJPE,
-     torso/head penetration, physiological ROM violations, wrist speed & acceleration.
-  2. **Caption Intervention & Faithfulness**: ``target_faithfulness_ratio`` (< 0.90 gate),
-     ``nll_shift``, and ``mean_l2_separation`` across length-matched held-out pairs.
-  3. **Held-Out 3D Retrieval & DTW Alignment Accuracy**: embeds generated vs real human
-     3D motions through the frozen VAE encoder to compute ``R@1``, ``R@5``, ``median_rank``,
-     and time-normalized 3D wrist/hand distance broken down by ``source_dataset`` / ``sign_language``.
+Scores generated motion on the original held-out observation grid at both predicted
+and oracle durations. FK errors require an observed ancestor chain. Monocular
+clips use orthographic XY normalized by observed shoulder span. Face error is
+absolute ARKit weight error. Retrieval uses observed 3D motion only.
 
 Usage:
     python -m opensign_v3.verify_accuracy \\
@@ -22,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,24 +26,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import eval_collapse
-from ._pipeline import CFG_SCALES, PrecisionFlowHead, UnscalingVAEDecoderWrapper, load_vae, on_device
+from . import rig
+from ._pipeline import CFG_SCALES, load_cfm, load_vae, on_device
 from .cache_embeddings import resolve_device
-from .cfm import CFMConfig, CFMSampleOutput
 from .dataset import OD3MShardDataset, collate_od3m_batch
-from .rig import (
-    BODY_BONE_INDICES,
-    LEFT_HAND_BONE_INDICES,
-    LEFT_HAND_IDX,
-    RIGHT_HAND_BONE_INDICES,
-    RIGHT_HAND_IDX,
-    compute_all_fingertips,
-    forward_kinematics,
-    matrix_to_rot6d,
-    rot6d_to_matrix,
-    unpack_bone_mask,
-)
-from safetensors.torch import load_file
+from .inference import retime_and_smooth_clause
+from .losses import body_penetration_and_contact_loss, physiological_rom_loss
 
 
 def _time_normalize_latent(z: torch.Tensor, length: int, bins: int = 64) -> torch.Tensor:
@@ -55,61 +40,133 @@ def _time_normalize_latent(z: torch.Tensor, length: int, bins: int = 64) -> torc
     return F.normalize(resized.flatten(), dim=0)
 
 
-def _time_normalize_xyz(pos: torch.Tensor, length: int, bins: int = 64) -> torch.Tensor:
-    # pos: [T, J, 3] -> [bins, J, 3]
-    seq = pos[: max(1, length)].float().reshape(max(1, length), -1).T[None]
-    resized = F.interpolate(seq, size=bins, mode="linear", align_corners=False)[0].T
-    return resized.reshape(bins, pos.shape[1], 3)
+@dataclass
+class ErrorMetric:
+    unit: str
+    error_sum: float = 0.
+    observed_frames: int = 0
+    observed_joints: int = 0  # joint-frame (or ARKit channel-frame) observations
+
+    def add(self, errors, mask):
+        self.error_sum += errors[mask].double().sum().item()
+        self.observed_frames += mask.any(-1).sum().item()
+        self.observed_joints += mask.sum().item()
+
+    def merge(self, other):
+        self.error_sum += other.error_sum
+        self.observed_frames += other.observed_frames
+        self.observed_joints += other.observed_joints
+
+    def report(self):
+        return dict(status="available" if self.observed_joints else "unavailable", unit=self.unit,
+                    value=self.error_sum / self.observed_joints if self.observed_joints else None,
+                    observed_frames=self.observed_frames, observed_joints=self.observed_joints)
 
 
-def _wrist_and_hand_mpjpe_mm(
-    gen_root, gen_rot6d, gt_root, gt_rot6d, gen_len: int, gt_len: int, gt_bone_mask=None
-) -> tuple[float, float]:
-    g_pos, g_rot = forward_kinematics(gen_root[None].float(), gen_rot6d[None].float(), True)
-    t_pos, t_rot = forward_kinematics(gt_root[None].float(), gt_rot6d[None].float(), True)
-    g_lh_tip, g_rh_tip = compute_all_fingertips(g_pos, g_rot)
-    t_lh_tip, t_rh_tip = compute_all_fingertips(t_pos, t_rot)
+_GROUPS = ("body", "left_hand", "right_hand", "hands", "fingertips")
 
-    g_body = _time_normalize_xyz(g_pos[0, :, BODY_BONE_INDICES, :] - g_pos[0, :, :1, :], gen_len)
-    t_body = _time_normalize_xyz(t_pos[0, :, BODY_BONE_INDICES, :] - t_pos[0, :, :1, :], gt_len)
 
-    g_hands = torch.cat(
-        (
-            torch.cat((g_pos[0, :, LEFT_HAND_BONE_INDICES, :], g_lh_tip[0]), dim=-2) - g_pos[0, :, LEFT_HAND_IDX : LEFT_HAND_IDX + 1, :],
-            torch.cat((g_pos[0, :, RIGHT_HAND_BONE_INDICES, :], g_rh_tip[0]), dim=-2) - g_pos[0, :, RIGHT_HAND_IDX : RIGHT_HAND_IDX + 1, :],
-        ),
-        dim=-2,
-    )
-    t_hands = torch.cat(
-        (
-            torch.cat((t_pos[0, :, LEFT_HAND_BONE_INDICES, :], t_lh_tip[0]), dim=-2) - t_pos[0, :, LEFT_HAND_IDX : LEFT_HAND_IDX + 1, :],
-            torch.cat((t_pos[0, :, RIGHT_HAND_BONE_INDICES, :], t_rh_tip[0]), dim=-2) - t_pos[0, :, RIGHT_HAND_IDX : RIGHT_HAND_IDX + 1, :],
-        ),
-        dim=-2,
-    )
-    g_hands_n = _time_normalize_xyz(g_hands, gen_len)
-    t_hands_n = _time_normalize_xyz(t_hands, gt_len)
+def _new_scores():
+    return {"metrics_3d": {g: ErrorMetric("mm") for g in _GROUPS},
+            "metrics_2d": {g: ErrorMetric("shoulder_spans") for g in _GROUPS},
+            "face": ErrorMetric("absolute_blendshape_weight")}
 
-    if gt_bone_mask is not None and gen_len == gt_len:
-        bm = unpack_bone_mask(gt_bone_mask[:gt_len]).float()  # [T, 55]
-        bm_t = F.interpolate(bm.T[None], size=64, mode="nearest")[0].T  # [64, 55]
-        body_m = bm_t[:, BODY_BONE_INDICES]
-        lh_m = bm_t[:, LEFT_HAND_IDX : LEFT_HAND_IDX + 1] * torch.cat(
-            (bm_t[:, LEFT_HAND_BONE_INDICES], bm_t[:, (27, 30, 33, 36, 39)]), dim=-1
-        )
-        rh_m = bm_t[:, RIGHT_HAND_IDX : RIGHT_HAND_IDX + 1] * torch.cat(
-            (bm_t[:, RIGHT_HAND_BONE_INDICES], bm_t[:, (42, 45, 48, 51, 54)]), dim=-1
-        )
-        hand_m = torch.cat((lh_m, rh_m), dim=-1)
-        body_d = torch.linalg.vector_norm(g_body - t_body, dim=-1)
-        hand_d = torch.linalg.vector_norm(g_hands_n - t_hands_n, dim=-1)
-        body_mm = float(((body_d * body_m).sum() / body_m.sum().clamp(min=1.0)).item() * 1000.0)
-        hand_mm = float(((hand_d * hand_m).sum() / hand_m.sum().clamp(min=1.0)).item() * 1000.0)
-        return body_mm, hand_mm
 
-    body_mm = float(torch.linalg.vector_norm(g_body - t_body, dim=-1).mean().item() * 1000.0)
-    hand_mm = float(torch.linalg.vector_norm(g_hands_n - t_hands_n, dim=-1).mean().item() * 1000.0)
-    return body_mm, hand_mm
+def _merge_scores(total, clip):
+    total["face"].merge(clip["face"])
+    for space in ("metrics_3d", "metrics_2d"):
+        for group in _GROUPS:
+            total[space][group].merge(clip[space][group])
+
+
+def _report(scores):
+    return {k: v.report() if isinstance(v, ErrorMetric) else {g: m.report() for g, m in v.items()}
+            for k, v in scores.items()}
+
+
+def ancestor_support(packed, valid):
+    bones = rig.unpack_bone_mask(packed).bool() & valid[..., None]
+    for i, parent in enumerate(rig.PARENT_INDICES):
+        if parent >= 0:
+            bones[..., i] &= bones[..., parent]
+    return bones
+
+
+def _geometry(root, rot):
+    pos, world = rig.forward_kinematics(root, rot, True)
+    tips = rig.compute_all_fingertips(pos, world)
+    parts = {"body": pos[:, rig.BODY_BONE_INDICES] - pos[:, :1]}
+    wrist_tips = []
+    for side, wrist, fingers, tip in zip(("left_hand", "right_hand"), (rig.LEFT_HAND_IDX, rig.RIGHT_HAND_IDX),
+                                         (rig.LEFT_HAND_BONE_INDICES, rig.RIGHT_HAND_BONE_INDICES), tips, strict=True):
+        parts[side] = torch.cat((pos[:, fingers], tip), dim=1) - pos[:, wrist, None]
+        wrist_tips.append(tip - pos[:, wrist, None])
+    parts["hands"] = torch.cat((parts["left_hand"], parts["right_hand"]), dim=1)
+    parts["fingertips"] = torch.cat(wrist_tips, dim=1)
+    return parts, pos
+
+
+def _score_motion(scores, generated, target, bones, faces, has_3d):
+    gen, _ = _geometry(*generated[:2])
+    gt, gt_pos = _geometry(*target[:2])
+    masks = {"body": bones[:, rig.BODY_BONE_INDICES]}
+    tip_masks = []
+    for side, fingers, distal in (("left_hand", rig.LEFT_HAND_BONE_INDICES, rig.LEFT_DISTAL_INDICES),
+                                  ("right_hand", rig.RIGHT_HAND_BONE_INDICES, rig.RIGHT_DISTAL_INDICES)):
+        masks[side] = bones[:, fingers + distal]
+        tip_masks.append(bones[:, distal])
+    masks["hands"] = torch.cat((masks["left_hand"], masks["right_hand"]), dim=1)
+    masks["fingertips"] = torch.cat(tip_masks, dim=1)
+    # The upper-arm pivots are the outer shoulder landmarks of this rig.
+    left, right = rig.BONE_INDEX["leftUpperArm"], rig.BONE_INDEX["rightUpperArm"]
+    span = (gt_pos[:, left, :2] - gt_pos[:, right, :2]).norm(dim=-1)
+    calibrated = bones[:, left] & bones[:, right] & (span > 1e-6)
+    for group, observed in masks.items():
+        delta = gen[group] - gt[group]
+        if has_3d:
+            scores["metrics_3d"][group].add(1000 * delta.norm(dim=-1), observed)
+        else:
+            error = delta[..., :2].norm(dim=-1) / span[:, None].clamp_min(1e-6)
+            scores["metrics_2d"][group].add(error, observed & calibrated[:, None])
+    scores["face"].add((generated[2] - target[2]).abs(), faces)
+
+
+def _wrist_and_hand_mpjpe_mm(gen_root, gen_rot6d, gt_root, gt_rot6d, gen_len, gt_len, gt_bone_mask=None):
+    """Legacy 3D scalar interface. Unsupported body/hand groups return None."""
+    words = (torch.full((gt_len,), (1 << rig.NUM_BONES) - 1, dtype=torch.long, device=gt_root.device)
+             if gt_bone_mask is None else gt_bone_mask[:gt_len])
+    valid = torch.ones_like(words, dtype=torch.bool)
+    gen_face, gt_face = gen_root.new_zeros((gen_len, 52)), gt_root.new_zeros((gt_len, 52))
+    gen = retime_and_smooth_clause(gen_root[:gen_len], gen_rot6d[:gen_len], gen_face, target_frames=gt_len, smooth_sigma=0.)
+    scores = _new_scores()
+    _score_motion(scores, gen, (gt_root[:gt_len], gt_rot6d[:gt_len], gt_face), ancestor_support(words, valid),
+                  torch.zeros_like(gt_face, dtype=torch.bool), True)
+    return tuple(scores["metrics_3d"][g].report()["value"] for g in ("body", "hands"))
+
+
+def _embedding(vae, motion, bones, faces, valid):
+    root, rot, face = motion
+    rot = rig.matrix_to_rot6d(rig.rot6d_to_matrix(rot))
+    rot = torch.where(bones[..., None], rot, rot.new_tensor((1, 0, 0, 0, 1, 0)))
+    z = vae.encode(torch.where(bones[:, :1], root, 0.)[None], rot[None], torch.where(faces, face, 0.)[None],
+                   padding_mask=valid[None], bone_mask=bones[None], face_mask=faces[None], sample_posterior=False)
+    return _time_normalize_latent(z.mu[0, valid], int(valid.sum())).cpu()
+
+
+def _retrieval(generated, targets):
+    if not targets:
+        return [], None
+    g, t = torch.stack(generated), torch.stack(targets)
+    order = (g @ t.T).argsort(descending=True, dim=1)
+    ranks = (order == torch.arange(len(t))[:, None]).nonzero()[:, 1] + 1
+    distances = torch.cdist(g, t)
+    off = distances[~torch.eye(len(t), dtype=torch.bool)]
+    ratio = (distances.diag().mean() / off.mean()).item() if off.numel() and off.mean() > 0 else None
+    return ranks.tolist(), ratio
+
+
+def _mean(values):
+    return float(np.mean(values)) if values else None
 
 
 @torch.no_grad()
@@ -128,17 +185,11 @@ def verify_checkpoint_accuracy(
     seed: int = 42,
 ) -> dict[str, Any]:
     dev = resolve_device(device)
-    cfm_path = Path(cfm_dir)
-    vae = load_vae(vae_dir, dev)
-    cfg = CFMConfig.from_dict(json.loads((cfm_path / "cfm_config.json").read_text()))
-    head = PrecisionFlowHead(cfg)
-    head.precision = "bfloat16" if dev.type == "cuda" else "float32"
-    head.load_state_dict(load_file(cfm_path / "model.safetensors"))
-    head.to(dev).requires_grad_(False).eval()
-    stats_path = cfm_path / "latent_stats.safetensors"
-    if stats_path.is_file():
-        stats = load_file(stats_path)
-        vae = UnscalingVAEDecoderWrapper(vae, stats["latent_mean"].to(dev), stats["latent_std"].to(dev)).eval()
+    if max_clips < 1:
+        raise ValueError("max_clips must be positive")
+    head, vae = load_cfm(cfm_dir, dev, vae=load_vae(vae_dir, dev))
+    mode = vae.config.hand_decoder_mode
+    hand_bounded = head.config.mode == "euclidean_fk" and mode.startswith("anatomical_")
 
     ds = OD3MShardDataset(
         shard_paths, split=split, max_frames=max_frames, embedding_cache_path=embedding_cache_path
@@ -165,126 +216,88 @@ def verify_checkpoint_accuracy(
         if not progressed:
             break
 
-    gen_embs: list[torch.Tensor] = []
-    gt_embs: list[torch.Tensor] = []
-    meta_rows: list[dict[str, Any]] = []
-    dur_abs_errs: list[float] = []
-    body_mpjpes: list[float] = []
-    hand_mpjpes: list[float] = []
-    pen_list: list[float] = []
-    rom_list: list[float] = []
-    by_src_stats: dict[str, dict[str, list[float]]] = {}
-
-    for row_i, ds_idx in enumerate(chosen):
-        sample = ds[ds_idx]
+    durations = ("predicted_duration", "oracle_duration")
+    scores = {d: _new_scores() for d in durations}
+    src_scores = {}
+    sources, gallery_sources, gt_embs, dur_errs = [], [], [], []
+    gen_embs = {d: [] for d in durations}
+    penetration = {d: [] for d in durations}
+    rom = {d: [] for d in durations}
+    count_3d = 0
+    for row, index in enumerate(chosen):
+        sample = ds[index]
         b = on_device(collate_od3m_batch([sample]), dev)
-        gt_len = int(b["duration_frames"][0].item())
-        pred_dur = float(head.predict_duration(b["cond_tokens"], cond_mask=b["cond_mask"]).mean_frames[0].item())
-        dur_err = abs(pred_dur - gt_len)
-        dur_abs_errs.append(dur_err)
+        src = sample.get("source_dataset") or "unknown"
+        sources.append(src)
+        if src not in src_scores:
+            src_scores[src] = {d: _new_scores() for d in durations}
+        has_3d = sample["has_3d"]
+        count_3d += int(has_3d)
+        gt_len = sample["crop_end"] - sample["crop_start"]
+        target = tuple(b[k][0, :gt_len] for k in ("root_xyz", "rot6d", "face_weights"))
+        valid = b["padding_mask"][0, :gt_len]
+        bones = ancestor_support(b["bone_mask"][0, :gt_len], valid)
+        faces = rig.unpack_face_mask(b["face_mask"][0, :gt_len]).bool() & valid[:, None]
+        observed = valid & (bones.any(-1) | faces.any(-1))
+        pred = head.predict_duration(b["cond_tokens"], cond_mask=b["cond_mask"]).mean_frames.item()
+        dur_errs.append(abs(pred - sample["duration_frames"].item()) if sample["duration_censor_code"] == 0 else None)
+        include_in_gallery = has_3d and observed.any()
+        if include_in_gallery:
+            gt_embs.append(_embedding(vae, target, bones, faces, observed))
+            gallery_sources.append(src)
+        for d in durations:
+            # Reset the RNG for the paired duration ablation on this clip.
+            out = head.sample(b["cond_tokens"], cond_mask=b["cond_mask"], vae=vae, num_steps=num_steps,
+                              duration_frames=gt_len if d == "oracle_duration" else None, solver=solver,
+                              cfg_scales=CFG_SCALES, generator=torch.Generator(device=dev).manual_seed(seed + row))
+            motion = retime_and_smooth_clause(out.root_xyz[0], out.rot6d[0], out.face_weights[0],
+                                              target_frames=gt_len, smooth_sigma=0.)
+            clip = _new_scores()
+            _score_motion(clip, motion, target, bones, faces, has_3d)
+            _merge_scores(scores[d], clip)
+            _merge_scores(src_scores[src][d], clip)
+            if include_in_gallery:
+                gen_embs[d].append(_embedding(vae, motion, bones, faces, observed))
+            # Penetration and ROM describe the generated trajectory on its native
+            # time grid. Neither needs a GT pose, depth, mask or duration.
+            pos, world = rig.forward_kinematics(out.root_xyz, out.rot6d, True)
+            pen = body_penetration_and_contact_loss(positions=pos, world_rotations=world)
+            angles = physiological_rom_loss(rig.rot6d_to_matrix(out.rot6d), hand_angles_bounded=hand_bounded)
+            penetration[d].append(1000 * pen["max_penetration_m"].item())
+            rom[d].append(angles["total"].item())
 
-        gen_rng = torch.Generator(device=dev).manual_seed(seed + row_i)
-        out = head.sample(
-            b["cond_tokens"], cond_mask=b["cond_mask"], duration_frames=gt_len, vae=vae,
-            num_steps=num_steps, solver=solver, cfg_scales=CFG_SCALES, generator=gen_rng,
-        )
-        # Canonicalize 6D bases before frozen VAE encoding so equivalent SO(3) poses yield identical latents.
-        gt_rot_canon = matrix_to_rot6d(rot6d_to_matrix(b["rot6d"].float())).to(b["rot6d"].dtype)
-        gen_rot_canon = matrix_to_rot6d(rot6d_to_matrix(out.rot6d.float())).to(out.rot6d.dtype)
-        gt_z = vae.encode(
-            b["root_xyz"], gt_rot_canon, b["face_weights"],
-            padding_mask=b["padding_mask"], sample_posterior=False,
-        ).mu[0]
-        gen_z = vae.encode(
-            out.root_xyz, gen_rot_canon, out.face_weights,
-            padding_mask=torch.ones((1, gt_len), dtype=torch.bool, device=dev),
-            sample_posterior=False,
-        ).mu[0]
-        gen_embs.append(_time_normalize_latent(gen_z, gt_len).cpu())
-        gt_embs.append(_time_normalize_latent(gt_z, gt_len).cpu())
+    retrieval = {d: _retrieval(gen_embs[d], gt_embs) for d in durations}
 
-        body_mm, hand_mm = _wrist_and_hand_mpjpe_mm(
-            out.root_xyz[0].cpu(), gen_rot_canon[0].cpu(),
-            b["root_xyz"][0].cpu(), gt_rot_canon[0].cpu(),
-            gt_len, gt_len, gt_bone_mask=b["bone_mask"][0].cpu(),
-        )
-        body_mpjpes.append(body_mm)
-        hand_mpjpes.append(hand_mm)
+    def summary(group, indices, source=None):
+        result = {}
+        for d in durations:
+            ranks, ratio = retrieval[d]
+            if source is not None:
+                ranks = [r for r, name in zip(ranks, gallery_sources, strict=True) if source == name]
+            arm = _report(group[d])
+            arm.update(penetration_mm=_mean([penetration[d][i] for i in indices]),
+                       rom_loss=_mean([rom[d][i] for i in indices]), retrieval_r1=_mean([r <= 1 for r in ranks]),
+                       retrieval_r5=_mean([r <= 5 for r in ranks]), median_rank=float(np.median(ranks)) if ranks else None)
+            if source is None:
+                arm["target_faithfulness_ratio"] = ratio
+            result[d] = arm
+        oracle = result["oracle_duration"]
+        for key in ("penetration_mm", "rom_loss", "retrieval_r1", "retrieval_r5", "median_rank"):
+            result[key] = oracle[key]
+        result.update(body_mpjpe_mm=oracle["metrics_3d"]["body"]["value"],
+                      hand_mpjpe_mm=oracle["metrics_3d"]["hands"]["value"],
+                      duration_mae_frames=_mean([dur_errs[i] for i in indices if dur_errs[i] is not None]))
+        return result
 
-        base_vae = getattr(vae, "vae", vae)
-        hand_bounded = (
-            cfg.mode == "euclidean_fk"
-            and getattr(getattr(base_vae, "config", None), "hand_decoder_mode", "") == "anatomical_21"
-        )
-        phys = head.motion_criterion(
-            pred_root=out.root_xyz, pred_rot=gen_rot_canon,
-            target_root=b["root_xyz"], target_rot=gt_rot_canon,
-            pred_face=out.face_weights, target_face=b["face_weights"],
-            contact_word=b["contact_word"], bone_mask=b["bone_mask"],
-            face_mask=b["face_mask"], frame_mask=b["padding_mask"],
-            has_3d=b["has_3d"], hand_angles_bounded=hand_bounded,
-        )
-        pen_mm = float(phys["max_penetration_m"].item() * 1000.0)
-        rom_val = float(phys["rom_total"].item())
-        pen_list.append(pen_mm)
-        rom_list.append(rom_val)
-
-        src = str(sample.get("source_dataset") or "unknown")
-        bucket = by_src_stats.setdefault(src, {"dur_err": [], "body_mm": [], "hand_mm": [], "pen_mm": []})
-        bucket["dur_err"].append(dur_err)
-        bucket["body_mm"].append(body_mm)
-        bucket["hand_mm"].append(hand_mm)
-        bucket["pen_mm"].append(pen_mm)
-        meta_rows.append({"clip_id": sample["clip_id"], "source_dataset": src, "text": sample["text"], "gt_frames": gt_len, "pred_frames": pred_dur})
-
-    # Held-out Retrieval Accuracy (R@1, R@5, Median Rank) + Pairwise Faithfulness Ratio
-    G = torch.stack(gen_embs)  # [N, D]
-    T = torch.stack(gt_embs)   # [N, D]
-    sim = G @ T.T              # [N, N] cosine similarity
-    ranks: list[int] = []
-    for i in range(len(chosen)):
-        order = torch.argsort(sim[i], descending=True)
-        rank = int((order == i).nonzero(as_tuple=False)[0].item()) + 1
-        ranks.append(rank)
-
-    # Faithfulness ratio on full held-out set: dist(gen_i, gt_i) / mean_{j!=i} dist(gen_i, gt_j)
-    dist_mat = torch.cdist(G, T, p=2)
-    diag = dist_mat.diag()
-    off_mask = ~torch.eye(len(chosen), dtype=torch.bool)
-    off_mean = dist_mat[off_mask].mean().item() if len(chosen) > 1 else float("nan")
-    faithfulness = float(diag.mean().item() / off_mean) if len(chosen) > 1 and off_mean > 0 else float("nan")
-
-    per_source_summary = {}
-    for src, vals in sorted(by_src_stats.items()):
-        src_indices = [i for i, m in enumerate(meta_rows) if m["source_dataset"] == src]
-        src_ranks = [ranks[i] for i in src_indices]
-        per_source_summary[src] = {
-            "count": len(src_indices),
-            "duration_mae_frames": float(np.mean(vals["dur_err"])),
-            "body_mpjpe_mm": float(np.mean(vals["body_mm"])),
-            "hand_mpjpe_mm": float(np.mean(vals["hand_mm"])),
-            "penetration_mm": float(np.mean(vals["pen_mm"])),
-            "retrieval_r1": float(np.mean([r <= 1 for r in src_ranks])),
-            "retrieval_r5": float(np.mean([r <= 5 for r in src_ranks])),
-            "median_rank": float(np.median(src_ranks)),
-        }
-
-    return {
-        "split": split,
-        "num_evaluated": len(chosen),
-        "gallery_size": len(chosen),
-        "target_faithfulness_ratio": faithfulness,
-        "faithfulness_gate_passed": bool(np.isfinite(faithfulness) and faithfulness < 0.90),
-        "retrieval_r1": float(np.mean([r <= 1 for r in ranks])),
-        "retrieval_r5": float(np.mean([r <= 5 for r in ranks])),
-        "median_rank": float(np.median(ranks)),
-        "duration_mae_frames": float(np.mean(dur_abs_errs)),
-        "body_mpjpe_mm": float(np.mean(body_mpjpes)),
-        "hand_mpjpe_mm": float(np.mean(hand_mpjpes)),
-        "penetration_mm": float(np.mean(pen_list)),
-        "rom_loss": float(np.mean(rom_list)),
-        "by_source": per_source_summary,
-    }
+    per_source = {}
+    for src, group in sorted(src_scores.items()):
+        indices = [i for i, name in enumerate(sources) if src == name]
+        per_source[src] = dict(count=len(indices), **summary(group, indices, src))
+    ratio = retrieval["oracle_duration"][1]
+    return {"split": split, "num_evaluated": len(chosen), "gallery_size": len(gt_embs), "has_3d_count": count_3d,
+            "2d_only_count": len(chosen) - count_3d, "hand_decoder_mode": mode, "latent_layout": vae.config.latent_layout,
+            "target_faithfulness_ratio": ratio, "faithfulness_gate_passed": ratio is not None and ratio < 0.90,
+            "by_source": per_source, **summary(scores, range(len(chosen)))}
 
 
 def main(argv: list[str] | None = None) -> int:
