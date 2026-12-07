@@ -163,7 +163,7 @@ private struct HeroStageCard: View {
     private enum StageMode: Equatable { case player, captionCard, guardrail }
 
     private var mode: StageMode {
-        if vm.activeMotionV3Chunk != nil || vm.isMotionV3Preview { return .player }
+        if vm.activeMotionV3 != nil || vm.isMotionV3Preview { return .player }
         if vm.selectedTier == .blockedHighStakes { return .guardrail }
         if vm.selectedTier == .captionOnly { return .captionCard }
         if vm.unrestrictedLiveMode { return .player }
@@ -211,7 +211,7 @@ private struct HeroStageCard: View {
         .overlay(alignment: .topLeading) { topLeadingBadges.padding(14) }
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 8) {
-                if vm.activeMotionV3Chunk != nil {
+                if vm.activeMotionV3 != nil {
                     Button {
                         OpenDeafHaptics.selection()
                         vm.toggleStageCameraAngle()
@@ -279,7 +279,7 @@ private struct HeroStageCard: View {
                     .padding(.vertical, 6)
                     .background(Capsule().fill(.ultraThinMaterial))
                     .overlay(Capsule().strokeBorder(theme.neural.opacity(0.5), lineWidth: 1))
-                } else if vm.activeMotionV3Chunk != nil {
+                } else if vm.activeMotionV3 != nil {
                     TagChip("Motion v3", systemImage: "cube.transparent", tint: theme.neuralInk)
                 } else {
                     TierBadgePill(tier: vm.selectedTier, compact: true)
@@ -307,18 +307,27 @@ private struct HeroStageCard: View {
     }
 
     private var playerLayer: some View {
-        ZStack(alignment: .bottom) {
-            if vm.avatarStyle == .realisticVRM || vm.activeMotionV3Chunk != nil || vm.isMotionV3Preview {
+        let generation = vm.activeMotionV3?.generation ?? vm.playbackGeneration
+        return ZStack(alignment: .bottom) {
+            if vm.avatarStyle == .realisticVRM || vm.activeMotionV3 != nil || vm.isMotionV3Preview {
                 VRMAvatarStageView(
                     clip: vm.activeClip,
-                    motionChunk: vm.activeMotionV3Chunk,
+                    motion: vm.activeMotionV3,
                     isPlaying: $vm.isPlaying,
                     speed: vm.playbackSpeed,
                     progress: $vm.playbackProgress,
                     isLightSurface: theme.isLight,
                     customVrmURL: vm.customVrmURL,
                     cameraYawDegrees: vm.stageCameraYawDegrees,
-                    loopMotionV3: vm.isMotionV3Preview
+                    loopMotionV3: vm.isMotionV3Preview,
+                    onReady: vm.playbackReady(generation:),
+                    onFinish: { generation, reason in
+                        if reason == .displayedEnd {
+                            vm.playbackDisplayedEnd(generation: generation)
+                        } else {
+                            vm.finishPlayback(generation: generation, reason: reason)
+                        }
+                    }
                 )
             } else {
                 AvatarStageView(
@@ -352,6 +361,9 @@ private struct HeroStageCard: View {
                     .contentTransition(.opacity)
                     .accessibilityLabel("Caption: \(caption)")
             }
+        }
+        .onDisappear {
+            if let generation { vm.finishPlayback(generation: generation, reason: .stageDetached) }
         }
     }
 }
@@ -485,7 +497,7 @@ private struct StageControlStrip: View {
     @Environment(\.odTheme) private var theme
 
     var body: some View {
-        let playable = vm.selectedTier.isPlayable || vm.activeMotionV3Chunk != nil
+        let playable = vm.selectedTier.isPlayable || vm.activeMotionV3 != nil
         let tint = playable ? theme.tierColor(vm.selectedTier) : theme.slate
         VStack(spacing: 12) {
             HStack(spacing: 10) {
@@ -532,8 +544,8 @@ private struct StageControlStrip: View {
 
     private var timeText: String {
         let duration: Double
-        if let chunk = vm.activeMotionV3Chunk {
-            duration = Double(chunk.frames.count) / Double(MotionWireV3.fps)
+        if let chunk = vm.activeMotionV3 {
+            duration = Double(chunk.frameCount) / Double(MotionWireV3.fps)
         } else {
             duration = vm.activeClip?.durationSeconds ?? 0
         }

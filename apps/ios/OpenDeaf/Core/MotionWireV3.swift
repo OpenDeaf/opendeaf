@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import simd
 
@@ -128,7 +129,14 @@ public enum MotionWireV3 {
     return Rotation6D(.init(half(0), half(1), half(2)), .init(half(3), half(4), half(5)))
   }
 
-  private static func readFrame(_ data: UnsafeRawBufferPointer, _ start: Int) throws -> Frame {
+  fileprivate static func readFrame(_ data: UnsafeRawBufferPointer, _ start: Int) throws -> Frame {
+    var frame: Frame? = Frame()
+    try validateFrame(data, start, output: &frame)
+    guard let frame else { throw WireError.invalidSize }
+    return frame
+  }
+
+  fileprivate static func validateFrame(_ data: UnsafeRawBufferPointer, _ start: Int, output: inout Frame?) throws {
     let boneMask = integer(UInt64.self, data, start + 784)
     let faceMask = integer(UInt64.self, data, start + 792)
     try checkMasks(boneMask, faceMask)
@@ -138,30 +146,30 @@ public enum MotionWireV3 {
       root[i] = Float(bitPattern: integer(UInt32.self, data, start + i * 4))
       guard root[i].isFinite else { throw WireError.invalidRoot }
     }
-    var rotations = [Rotation6D]()
-    rotations.reserveCapacity(boneCount)
     for i in 0..<boneCount {
       let offset = start + 12 + 12 * i
-      let rot = readRotation(data, offset)
       if observed(boneMask, i) {
-        _ = try rot.matrix()
+        let rotation = readRotation(data, offset)
+        _ = try rotation.matrix()
+        output?.rotations[i] = rotation
       } else {
         for k in 0..<6 {
           let expected: UInt16 = (k == 0 || k == 4) ? 0x3c00 : 0
           guard integer(UInt16.self, data, offset + 2*k) == expected else { throw WireError.invalidMaskedValue }
         }
       }
-      rotations.append(rot)
     }
-    let face = try (0..<faceCount).map { i -> Double in
+    for i in 0..<faceCount {
       let bits = integer(UInt16.self, data, start + 672 + 2*i)
       let v = Double(Float16(bitPattern: bits))
       guard (0...1).contains(v) else { throw WireError.invalidFace }
       guard observed(faceMask, i) || bits == 0 else { throw WireError.invalidMaskedValue }
-      return v
+      output?.face[i] = v
     }
-    return .init(root: root, rotations: rotations, face: face,
-                 contactWord: integer(UInt16.self, data, start + 776), boneMask: boneMask, faceMask: faceMask)
+    output?.root = root
+    output?.contactWord = integer(UInt16.self, data, start + 776)
+    output?.boneMask = boneMask
+    output?.faceMask = faceMask
   }
 
   private static func writeFrame(_ frame: Frame, _ data: UnsafeMutableRawBufferPointer, _ start: Int) throws {
@@ -211,22 +219,39 @@ public enum MotionWireV3 {
     }
   }
 
-  public static func decodeChunk(_ bytes: Data) throws -> Chunk {
-    guard bytes.count >= headerSize else { throw WireError.invalidSize }
-    return try bytes.withUnsafeBytes { (data: UnsafeRawBufferPointer) in
-      let flags = integer(UInt16.self, data, 6)
-      guard data[0..<4].elementsEqual("OD3M".utf8), integer(UInt16.self, data, 4) == 3, flags <= 1,
-            integer(UInt16.self, data, 30) == UInt16(frameSize), integer(UInt32.self, data, 36) == 0
-      else { throw WireError.invalidHeader }
-      let count = Int(integer(UInt16.self, data, 28))
-      let first = integer(UInt32.self, data, 24)
-      try checkRange(first, count)
-      guard bytes.count == headerSize + count * frameSize else { throw WireError.invalidSize }
-      let id = UUID(uuid: data.loadUnaligned(fromByteOffset: 8, as: uuid_t.self))
-      let frames = try (0..<count).map { try readFrame(data, headerSize + $0 * frameSize) }
-      return Chunk(streamID: id, firstFrameIndex: first, metadataRevision: integer(UInt32.self, data, 32),
-                   final: flags == 1, frames: frames)
+  public struct RawChunk: Sendable {
+    public let streamID: UUID
+    public let firstFrameIndex, metadataRevision: UInt32
+    public let frameCount: Int
+    public let final: Bool
+    fileprivate let bytes: Data
+
+    public init(_ bytes: Data) throws {
+      guard bytes.count >= headerSize else { throw WireError.invalidSize }
+      let header = try bytes.withUnsafeBytes { (data: UnsafeRawBufferPointer) in
+        let flags = integer(UInt16.self, data, 6)
+        guard data[0..<4].elementsEqual("OD3M".utf8), integer(UInt16.self, data, 4) == 3, flags <= 1,
+          integer(UInt16.self, data, 30) == UInt16(frameSize), integer(UInt32.self, data, 36) == 0
+        else { throw WireError.invalidHeader }
+        let count = Int(integer(UInt16.self, data, 28))
+        let first = integer(UInt32.self, data, 24)
+        try checkRange(first, count)
+        guard bytes.count == headerSize + count * frameSize else { throw WireError.invalidSize }
+        let id = UUID(uuid: data.loadUnaligned(fromByteOffset: 8, as: uuid_t.self))
+        return (id, first, integer(UInt32.self, data, 32), count, flags == 1)
+      }
+      (streamID, firstFrameIndex, metadataRevision, frameCount, final) = header
+      self.bytes = bytes
     }
+  }
+
+  public static func decodeChunk(_ bytes: Data) throws -> Chunk {
+    let packet = try RawChunk(bytes)
+    let frames = try bytes.withUnsafeBytes { data in
+      try (0..<packet.frameCount).map { try readFrame(data, headerSize + $0 * frameSize) }
+    }
+    return Chunk(streamID: packet.streamID, firstFrameIndex: packet.firstFrameIndex,
+                 metadataRevision: packet.metadataRevision, final: packet.final, frames: frames)
   }
 
   public static func encodeChunk(_ chunk: Chunk) throws -> Data {
@@ -325,22 +350,72 @@ public enum MotionWireV3 {
     13, 52, 53,
   ]
 
-  /// Exact 50/50 forearm pronation/supination twist distribution along canonical longitudinal axis X.
-  /// Preserves global hand orientation (`lower' * hand' == lower * hand`) and wrist/tip positions.
-  public static func splitForearmTwist(
-    lower: simd_quatf, hand: simd_quatf, alpha: Float = 0.5
+  public enum ForearmTwistOwner: String, Codable, Sendable {
+    case producer, renderer, none
+  }
+
+  /// Phase is unwrapped before confidence weighting and output limiting.
+  public struct ForearmTwistTracker {
+    public private(set) var phase: Float?
+    public private(set) var appliedTwist: Float = 0
+    private var resyncCandidate: Float?
+    private var resyncCount = 0
+    private var owner: ForearmTwistOwner?
+
+    public init() {}
+
+    private func unwrap(_ angle: Float, near reference: Float) -> Float {
+      let turn: Float = 2 * .pi
+      return angle + turn * ((reference - angle) / turn).rounded()
+    }
+
+    public mutating func observe(_ hand: simd_quatf?, owner: ForearmTwistOwner) -> Float {
+      if self.owner != owner {
+        self = Self()
+        self.owner = owner
+      }
+      guard owner == .renderer else { return 0 }
+      guard let hand else {
+        resyncCandidate = nil
+        resyncCount = 0
+        return appliedTwist
+      }
+      let wrist = simd_normalize(hand)
+      let r = hypot(wrist.imag.x, wrist.real)
+      guard r >= 0.05 else {
+        resyncCandidate = nil
+        resyncCount = 0
+        return appliedTwist
+      }
+      let rawPhase = 2 * atan2(wrist.imag.x, wrist.real)
+      var next = unwrap(rawPhase, near: phase ?? 0)
+      if let phase, abs(next - phase) > .pi / 2 {
+        if let candidate = resyncCandidate, abs(unwrap(rawPhase, near: candidate) - candidate) <= .pi / 6 {
+          next = unwrap(rawPhase, near: candidate)
+          resyncCount += 1
+        } else {
+          resyncCount = 1
+        }
+        resyncCandidate = next
+        guard resyncCount >= 4 else { return appliedTwist }
+      }
+      resyncCandidate = nil
+      resyncCount = 0
+      phase = next
+      let alpha: Float = 0.5 * r * r / (r * r + 0.05 * 0.05)
+      let limit: Float = 100 * .pi / 180
+      appliedTwist = min(limit, max(-limit, alpha * next))
+      return appliedTwist
+    }
+  }
+
+  /// Applies complementary rotations so lower' × hand' equals lower × hand.
+  public static func redistributeForearmTwist(
+    lower: simd_quatf, hand: simd_quatf, angle: Float
   ) -> (lower: simd_quatf, hand: simd_quatf) {
-    var qh = simd_normalize(hand)
-    if qh.real < 0 { qh = -qh }
-    let r = hypot(qh.imag.x, qh.real)
-    guard r > 1e-6 else { return (simd_normalize(lower), qh) }
-    let phi = 2.0 * atan2(qh.imag.x, qh.real)
-    let halfAngle = 0.5 * alpha * phi
-    let qHalf = simd_quatf(ix: sin(halfAngle), iy: 0, iz: 0, r: cos(halfAngle))
-    return (
-      simd_normalize(lower * qHalf),
-      simd_normalize(qHalf.inverse * qh)
-    )
+    guard angle != 0 else { return (lower, hand) }
+    let twist = simd_quatf(angle: angle, axis: SIMD3<Float>(1, 0, 0))
+    return (simd_normalize(lower * twist), simd_normalize(twist.inverse * hand))
   }
 
   /// Minimal-arc world-space thumb rest calibration mapping avatar's bind thumb axis onto
@@ -369,27 +444,35 @@ public enum MotionWireV3 {
     return (pre, post)
   }
 
-  /// Clamps eyeball delta rotations to physiological `±25°` yaw, `±18°` pitch, `0°` roll.
-  public static func clampEyeDelta(_ q: simd_quatf) -> simd_quatf {
-    let nq = simd_length_squared(q.vector) > 1e-8 ? simd_normalize(q) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-    let m = simd_float3x3(nq)
-    let sinPitch = min(1, max(-1, -m.columns.2.y))
-    let rawPitch = asin(sinPitch)
-    let cosPitch = cos(rawPitch)
-    let rawYaw = abs(cosPitch) > 1e-4 ? atan2(m.columns.2.x, m.columns.2.z) : atan2(-m.columns.0.z, m.columns.0.x)
-    let deg: Float = .pi / 180
-    let pitch = min(18 * deg, max(-18 * deg, rawPitch))
-    let yaw = min(25 * deg, max(-25 * deg, rawYaw))
-    let qYaw = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
-    let qPitch = simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
-    return simd_normalize(qYaw * qPitch)
+  /// Minimum swing from bind forward (+Z) to an inferred head-local gaze direction.
+  public static func listingEyeDelta(direction: SIMD3<Float>) -> simd_quatf {
+    let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    guard simd_length_squared(direction).isFinite, simd_length_squared(direction) > 1e-8 else {
+      return identity
+    }
+    let d = simd_normalize(direction)
+    let yaw = min(30 * .pi / 180, max(-30 * .pi / 180, atan2(d.x, d.z)))
+    let pitch = min(20 * .pi / 180, max(-20 * .pi / 180, asin(min(1, max(-1, d.y)))))
+    let target = SIMD3<Float>(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch))
+    return simd_normalize(simd_quatf(ix: -target.y, iy: target.x, iz: 0, r: 1 + target.z))
   }
+
+  public static func eyeDelta(observed: simd_quatf?, inferredDirection: SIMD3<Float>) -> simd_quatf {
+    observed ?? listingEyeDelta(direction: inferredDirection)
+  }
+
+  static func stageOwnsEyes(boneMask: UInt64, faceMask: UInt64) -> Bool {
+    (boneMask >> 22) & 3 != 0 || (faceMask >> 10) & 0xff != 0
+  }
+
+  static func allowsSyntheticBlink(faceMask: UInt64) -> Bool { (faceMask >> 8) & 3 == 0 }
 
   /// Projects canonical `jaw` delta quaternion `D[24]` into ARKit expression fallback weights
   /// when the loaded VRM lacks a humanoid `jaw` bone (such as `OpenDeafHuman.vrm`).
-  public static func jawFallbackWeights(from jawDelta: simd_quatf) -> (
+  public static func jawFallbackWeights(from jawDelta: simd_quatf, sourceGain: Float = 0.25) -> (
     jawOpen: Float, jawLeft: Float, jawRight: Float
   ) {
+    guard sourceGain.isFinite, sourceGain > 0 else { return (0, 0, 0) }
     let nq = simd_length_squared(jawDelta.vector) > 1e-8
       ? simd_normalize(jawDelta)
       : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
@@ -399,10 +482,47 @@ public enum MotionWireV3 {
     let cosPitch = cos(thetaX)
     let thetaY = abs(cosPitch) > 1e-4 ? atan2(m.columns.2.x, m.columns.2.z) : atan2(-m.columns.0.z, m.columns.0.x)
     return (
-      jawOpen: min(1, max(0, thetaX / 0.4887)),
+      jawOpen: min(1, max(0, thetaX / sourceGain)),
       jawLeft: min(1, max(0, thetaY / 0.2094)),
       jawRight: min(1, max(0, -thetaY / 0.2094))
     )
+  }
+
+  /// A digest-bound legacy profile can supply display corrections for certified contact poses.
+  /// Reference and corrected rotations are canonical quaternion vectors [x, y, z, w].
+  struct PinchCalibration: Decodable {
+    let side: Int
+    let reference: [[Float]]
+    let corrected: [[Float]]
+  }
+
+  static func retargetPinch(
+    frame: Frame, rotations: inout [simd_quatf], side: Int, provenance: ProvenanceMessage?,
+    calibrationVersion: String, calibration: [PinchCalibration]
+  ) {
+    guard provenance?.allowsPinch(side: side, boneMask: frame.boneMask,
+                                  destinationCalibration: calibrationVersion) == true else { return }
+    let start = side == 0 ? 25 : 40
+    let chain = start..<(start + 6)
+    guard rotations.count >= chain.upperBound else { return }
+
+    func quaternion(_ vector: [Float]) -> simd_quatf? {
+      guard vector.count == 4 else { return nil }
+      let q = SIMD4(vector[0], vector[1], vector[2], vector[3])
+      let length = simd_length(q)
+      guard length.isFinite, abs(length - 1) < 1e-3 else { return nil }
+      return simd_quatf(vector: q / length)
+    }
+
+    for entry in calibration where entry.side == side && entry.reference.count == 6 && entry.corrected.count == 6 {
+      let reference = entry.reference.compactMap(quaternion)
+      let correction = entry.corrected.compactMap(quaternion)
+      guard reference.count == 6, correction.count == 6,
+        zip(rotations[chain], reference).allSatisfy({ abs(simd_dot($0.vector, $1.vector)) >= 1 - 1e-6 })
+      else { continue }
+      rotations.replaceSubrange(chain, with: correction)
+      return
+    }
   }
 
   /// Decodes tri-state contact relation `channel ∈ 0..<8` (`nil` = unknown, `false` = observed separation, `true` = observed contact).
@@ -518,7 +638,7 @@ public enum MotionWireV3 {
       out[wireBase + 2] = canonicalFingerDelta(isLeft: isLeft, isThumb: false, flex: dipFlex)
     }
 
-    // 4. Thumb (wire indices baseWire + 0..2): chirality-invariant curl + pinch detection!
+    // Thumb curl derives from the measured thumb chain.
     let tl0 = simd_length(pts[2] - pts[1])
     let tl1 = simd_length(pts[3] - pts[2])
     let tl2 = simd_length(pts[4] - pts[3])
@@ -526,17 +646,11 @@ public enum MotionWireV3 {
     let tExt = min(1.0, max(0.0, simd_length(pts[4] - pts[1]) / tTotal))
     let tCurl = min(1.0, max(0.0, (0.94 - tExt) / 0.55))
 
-    // Detect thumb opposition/adduction toward index/middle tips (rotation & flip invariant!)
-    let palmLen = max(1e-4, simd_length(pts[9] - pts[0]))
-    let thumbToIdx = simd_length(pts[4] - pts[8]) / palmLen
-    let thumbToMidMcp = simd_length(pts[4] - pts[9]) / palmLen
-    let pinchDrive = min(1.0, max(0.0, (1.05 - min(thumbToIdx, thumbToMidMcp * 1.15)) / 0.75))
-
-    let thFlex = min(0.70, max(0.02, 0.08 + 0.42 * pinchDrive + 0.25 * tCurl))
-    let thAbd = min(0.28, max(-0.18, 0.16 * (1.0 - pinchDrive) - 0.10 * pinchDrive))
-    let thOpp = min(0.85, max(0.02, 0.10 + 0.68 * pinchDrive))
-    let thMCP = min(0.75, max(0.04, 0.08 + 0.50 * tCurl + 0.20 * pinchDrive))
-    let thIP = min(0.85, max(0.04, 0.06 + 0.58 * tCurl + 0.18 * pinchDrive))
+    let thFlex = 0.08 + 0.25 * tCurl
+    let thAbd: Float = 0.16
+    let thOpp: Float = 0.10
+    let thMCP = 0.08 + 0.50 * tCurl
+    let thIP = 0.06 + 0.58 * tCurl
 
     out[baseWire + 0] = canonicalFingerDelta(
       isLeft: isLeft, isThumb: true, flex: thFlex, abd: thAbd, opp: thOpp)
@@ -851,9 +965,143 @@ public enum MotionWireV3 {
     }
   }
 
+  public struct ProvenanceMessage: Equatable, Sendable, Codable {
+    public enum StreamKind: String, Codable, Sendable {
+      case captureGoldMultiview = "capture_gold_multiview"
+      case captureBroadcastLift = "capture_broadcast_lift"
+      case capturePhone2D = "capture_phone_2d"
+      case generatedRender = "generated_render"
+      case diagnosticSample = "diagnostic_sample"
+    }
+
+    public enum EyeSource: String, Codable, Sendable {
+      case nativeARKit = "native_arkit"
+      case derivedListing = "derived_listing"
+      case unobserved
+    }
+
+    public enum JawEncoding: String, Codable, Sendable {
+      case measuredRotation = "measured_rotation"
+      case scalarDerived = "scalar_derived"
+    }
+
+    public enum ThumbIndexRelation: String, Codable, Sendable {
+      case unknown, contact
+      case observedSeparation = "observed_separation"
+    }
+
+    public static let schema = "opendeaf.provenance.v1"
+    private let type: String
+    public let schemaID: String
+    public let streamID: UUID
+    public let metadataRevision: UInt32
+    public let streamKind: StreamKind
+    public let sampleFallback: Bool
+    public let rootAxisSupport: [Bool]
+    public let perEyeSource: [EyeSource]
+    public let forearmTwistOwner: [ForearmTwistOwner]
+    public let sourceJawEncoding: JawEncoding
+    public let sourceJawGainRad: Float
+    public let calibrationVersion: String
+    public let controlsApplied: [String]
+    public let pinchIntentActive: [Bool]
+    public let thumbIndexRelation: [ThumbIndexRelation]
+    public let sourceID: String?
+    public let lineage: String?
+    public let measurementSupport: SourceMeasurement?
+
+    public enum SourceMeasurement: String, Codable, Sendable {
+      case measured, derived, generated, unknown
+    }
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+      case type
+      case schemaID = "schema_id"
+      case streamID = "stream_id"
+      case metadataRevision = "metadata_revision"
+      case streamKind = "stream_kind"
+      case sampleFallback = "sample_fallback"
+      case rootAxisSupport = "root_axis_support"
+      case perEyeSource = "per_eye_source"
+      case forearmTwistOwner = "forearm_twist_owner"
+      case sourceJawEncoding = "source_jaw_encoding"
+      case sourceJawGainRad = "source_jaw_gain_rad"
+      case calibrationVersion = "calibration_version"
+      case controlsApplied = "controls_applied"
+      case pinchIntentActive = "pinch_intent_active"
+      case thumbIndexRelation = "thumb_index_relation"
+      case sourceID = "source_id"
+      case lineage
+      case measurementSupport = "measurement_support"
+    }
+
+    public init(from decoder: Decoder) throws {
+      let raw = try decoder.container(keyedBy: DynamicKey.self)
+      let keys = Set(CodingKeys.allCases.map(\.rawValue))
+      guard raw.allKeys.allSatisfy({ keys.contains($0.stringValue) }) else { throw WireError.invalidControlMessage }
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      type = try c.decode(String.self, forKey: .type)
+      schemaID = try c.decode(String.self, forKey: .schemaID)
+      streamID = try decodeLowercaseUUID(from: c, forKey: .streamID)
+      metadataRevision = UInt32(try decodeStrictUInt64(from: c, forKey: .metadataRevision, max: UInt64(UInt32.max)))
+      streamKind = try c.decode(StreamKind.self, forKey: .streamKind)
+      sampleFallback = try c.decode(Bool.self, forKey: .sampleFallback)
+      rootAxisSupport = try c.decode([Bool].self, forKey: .rootAxisSupport)
+      perEyeSource = try c.decode([EyeSource].self, forKey: .perEyeSource)
+      forearmTwistOwner = try c.decode([ForearmTwistOwner].self, forKey: .forearmTwistOwner)
+      sourceJawEncoding = try c.decode(JawEncoding.self, forKey: .sourceJawEncoding)
+      sourceJawGainRad = try c.decode(Float.self, forKey: .sourceJawGainRad)
+      calibrationVersion = try c.decode(String.self, forKey: .calibrationVersion)
+      controlsApplied = try c.decode([String].self, forKey: .controlsApplied)
+      pinchIntentActive = try c.decode([Bool].self, forKey: .pinchIntentActive)
+      thumbIndexRelation = try c.decode([ThumbIndexRelation].self, forKey: .thumbIndexRelation)
+      sourceID = try c.decodeIfPresent(String.self, forKey: .sourceID)
+      lineage = try c.decodeIfPresent(String.self, forKey: .lineage)
+      measurementSupport = try c.decodeIfPresent(SourceMeasurement.self, forKey: .measurementSupport)
+      guard type == "provenance", schemaID == Self.schema,
+        sourceJawGainRad.isFinite, sourceJawGainRad >= 0, !calibrationVersion.isEmpty,
+        sourceID?.isEmpty != true, lineage?.isEmpty != true, controlsApplied.allSatisfy({ !$0.isEmpty }),
+        rootAxisSupport.count == 3, perEyeSource.count == 2, forearmTwistOwner.count == 2,
+        pinchIntentActive.count == 2, thumbIndexRelation.count == 2
+      else { throw WireError.invalidControlMessage }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var c = encoder.container(keyedBy: CodingKeys.self)
+      try c.encode(type, forKey: .type)
+      try c.encode(schemaID, forKey: .schemaID)
+      try c.encode(streamID.uuidString.lowercased(), forKey: .streamID)
+      try c.encode(metadataRevision, forKey: .metadataRevision)
+      try c.encode(streamKind, forKey: .streamKind)
+      try c.encode(sampleFallback, forKey: .sampleFallback)
+      try c.encode(rootAxisSupport, forKey: .rootAxisSupport)
+      try c.encode(perEyeSource, forKey: .perEyeSource)
+      try c.encode(forearmTwistOwner, forKey: .forearmTwistOwner)
+      try c.encode(sourceJawEncoding, forKey: .sourceJawEncoding)
+      try c.encode(sourceJawGainRad, forKey: .sourceJawGainRad)
+      try c.encode(calibrationVersion, forKey: .calibrationVersion)
+      try c.encode(controlsApplied, forKey: .controlsApplied)
+      try c.encode(pinchIntentActive, forKey: .pinchIntentActive)
+      try c.encode(thumbIndexRelation, forKey: .thumbIndexRelation)
+      try c.encodeIfPresent(sourceID, forKey: .sourceID)
+      try c.encodeIfPresent(lineage, forKey: .lineage)
+      try c.encodeIfPresent(measurementSupport, forKey: .measurementSupport)
+    }
+
+    func allowsPinch(side: Int, boneMask: UInt64, destinationCalibration: String?) -> Bool {
+      guard (0..<2).contains(side), destinationCalibration == "legacy_valid_v1",
+        pinchIntentActive[side], thumbIndexRelation[side] != .observedSeparation
+      else { return false }
+      let fingerStart = side == 0 ? 25 : 40
+      let wrist = side == 0 ? 9 : 13
+      return (boneMask >> fingerStart) & 0x3f == 0x3f && observed(boneMask, wrist)
+    }
+  }
+
   public enum ControlMessage: Equatable, Sendable, Codable {
     case start(StartMessage)
     case loci(LociMessage)
+    case provenance(ProvenanceMessage)
 
     private enum DiscriminatorKeys: String, CodingKey { case type }
 
@@ -863,6 +1111,7 @@ public enum MotionWireV3 {
       switch type {
       case "start": self = .start(try StartMessage(from: decoder))
       case "loci": self = .loci(try LociMessage(from: decoder))
+      case "provenance": self = .provenance(try ProvenanceMessage(from: decoder))
       default: throw WireError.invalidControlMessage
       }
     }
@@ -871,6 +1120,7 @@ public enum MotionWireV3 {
       switch self {
       case .start(let m): try m.encode(to: encoder)
       case .loci(let m): try m.encode(to: encoder)
+      case .provenance(let m): try m.encode(to: encoder)
       }
     }
   }
@@ -896,4 +1146,166 @@ public enum MotionWireV3 {
       throw WireError.invalidControlMessage
     }
   }
+}
+
+/// The producer and renderer use this ledger on the main actor. Only the requested playback
+/// window is decoded to pose arrays. Frame bytes stay in the same allocation for the stream.
+@MainActor
+public final class MotionStreamLedger {
+  public nonisolated static let maxFrames = 9_000
+
+  public enum LedgerError: Error, Equatable {
+    case wrongStream, outOfBounds, unknownRevision, metadataConflict, replayConflict, finalConflict
+  }
+
+  public let start: MotionWireV3.StartMessage
+  public let capacity: Int
+  public private(set) var finalEnd: Int?
+  public private(set) var contiguousCount = 0
+  public private(set) var provenance = [UInt32: MotionWireV3.ProvenanceMessage]()
+  public private(set) var loci = [UInt32: MotionWireV3.LociMessage]()
+  private var slab: Data
+  private var revisions: [UInt32]
+  private var occupied: [UInt64]
+  private var fingerprints: Data
+  private var evictedBefore = 0
+  private var highestEnd = 0
+  private var latestMetadataRevision: UInt32
+  private var usedRevisions = Set<UInt32>()
+  private let requiresProvenance: Bool
+
+  public var isComplete: Bool { finalEnd == contiguousCount }
+
+  public init(start: MotionWireV3.StartMessage, maxFrames: Int = MotionStreamLedger.maxFrames,
+              requiresProvenance: Bool = false) throws {
+    guard (1...Self.maxFrames).contains(maxFrames) else { throw LedgerError.outOfBounds }
+    self.start = start
+    latestMetadataRevision = start.metadataRevision
+    capacity = maxFrames
+    self.requiresProvenance = requiresProvenance
+    slab = Data(count: maxFrames * MotionWireV3.frameSize)
+    revisions = .init(repeating: 0, count: maxFrames)
+    occupied = .init(repeating: 0, count: (maxFrames + 63) / 64)
+    fingerprints = Data(count: maxFrames * SHA256.Digest.byteCount)
+  }
+
+  public func register(_ snapshot: MotionWireV3.ProvenanceMessage) throws {
+    try register(snapshot, streamID: snapshot.streamID, revision: snapshot.metadataRevision, in: &provenance)
+  }
+
+  public func register(_ snapshot: MotionWireV3.LociMessage) throws {
+    try register(snapshot, streamID: snapshot.streamID, revision: snapshot.metadataRevision, in: &loci)
+  }
+
+  private func register<T: Equatable>(_ snapshot: T, streamID: UUID, revision: UInt32,
+                                      in snapshots: inout [UInt32: T]) throws {
+    guard streamID == start.streamID else { throw LedgerError.wrongStream }
+    if let previous = snapshots[revision] {
+      guard previous == snapshot else { throw LedgerError.metadataConflict }
+      return
+    }
+    guard revision >= latestMetadataRevision, !usedRevisions.contains(revision), snapshots.count <= capacity
+    else { throw LedgerError.metadataConflict }
+    snapshots[revision] = snapshot
+    latestMetadataRevision = revision
+  }
+
+  private func contains(_ index: Int) -> Bool {
+    occupied[index >> 6] & (UInt64(1) << (index & 63)) != 0
+  }
+
+  public func commit(_ packet: MotionWireV3.RawChunk) throws {
+    guard packet.streamID == start.streamID else { throw LedgerError.wrongStream }
+    let first = Int(packet.firstFrameIndex)
+    let end = first + packet.frameCount
+    guard end <= capacity, packet.frameCount > 0 || packet.final else { throw LedgerError.outOfBounds }
+    let revision = packet.metadataRevision
+    guard provenance[revision] != nil || (!requiresProvenance &&
+        (loci[revision] != nil || revision == start.metadataRevision)) else { throw LedgerError.unknownRevision }
+    if let finalEnd, end > finalEnd || (packet.final && end != finalEnd) { throw LedgerError.finalConflict }
+    if packet.final, end < highestEnd { throw LedgerError.finalConflict }
+
+    let stride = MotionWireV3.frameSize
+    try packet.bytes.withUnsafeBytes { (incoming: UnsafeRawBufferPointer) in
+      try slab.withUnsafeBytes { (resident: UnsafeRawBufferPointer) in
+        try fingerprints.withUnsafeBytes { (digests: UnsafeRawBufferPointer) in
+          for index in first..<end {
+            let offset = MotionWireV3.headerSize + (index - first) * stride
+            let raw = UnsafeRawBufferPointer(rebasing: incoming[offset..<(offset + stride)])
+            if contains(index) {
+              guard revisions[index] == revision else { throw LedgerError.replayConflict }
+              let equal = index < evictedBefore
+                ? Self.digest(raw).withUnsafeBytes { $0.elementsEqual(Self.fingerprint(digests, index: index)) }
+                : raw.elementsEqual(resident[(index * stride)..<((index + 1) * stride)])
+              guard equal else { throw LedgerError.replayConflict }
+            } else {
+              var output: MotionWireV3.Frame?
+              try MotionWireV3.validateFrame(raw, 0, output: &output)
+            }
+          }
+        }
+      }
+
+      slab.withUnsafeMutableBytes { (resident: UnsafeMutableRawBufferPointer) in
+        for index in first..<end where !contains(index) {
+          let offset = MotionWireV3.headerSize + (index - first) * stride
+          let target = index * stride
+          UnsafeMutableRawBufferPointer(rebasing: resident[target..<(target + stride)])
+            .copyMemory(from: UnsafeRawBufferPointer(rebasing: incoming[offset..<(offset + stride)]))
+          revisions[index] = revision
+          occupied[index >> 6] |= UInt64(1) << (index & 63)
+        }
+      }
+    }
+
+    usedRevisions.insert(revision)
+    if packet.frameCount > 0 { highestEnd = max(highestEnd, end) }
+    if packet.final { finalEnd = end }
+    while contiguousCount < highestEnd && contains(contiguousCount) { contiguousCount += 1 }
+  }
+
+  public func revision(at index: Int) -> UInt32? {
+    guard (0..<capacity).contains(index), contains(index) else { return nil }
+    return revisions[index]
+  }
+
+  public func frame(at index: Int) -> MotionWireV3.Frame? {
+    guard index >= evictedBefore, revision(at: index) != nil else { return nil }
+    return try? slab.withUnsafeBytes { try MotionWireV3.readFrame($0, index * MotionWireV3.frameSize) }
+  }
+
+  public func evict(before index: Int) {
+    let end = min(index, contiguousCount)
+    guard end > evictedBefore else { return }
+    let stride = MotionWireV3.frameSize
+    slab.withUnsafeMutableBytes { (frames: UnsafeMutableRawBufferPointer) in
+      fingerprints.withUnsafeMutableBytes { (digests: UnsafeMutableRawBufferPointer) in
+        for index in evictedBefore..<end {
+          let offset = index * stride
+          let frame = UnsafeMutableRawBufferPointer(rebasing: frames[offset..<(offset + stride)])
+          let digest = Self.digest(UnsafeRawBufferPointer(frame))
+          let fingerprintOffset = index * SHA256.Digest.byteCount
+          digest.withUnsafeBytes {
+            UnsafeMutableRawBufferPointer(rebasing: digests[fingerprintOffset..<(fingerprintOffset + $0.count)])
+              .copyMemory(from: $0)
+          }
+          frame.initializeMemory(as: UInt8.self, repeating: 0)
+        }
+      }
+    }
+    evictedBefore = end
+  }
+
+  private static func digest(_ bytes: UnsafeRawBufferPointer) -> SHA256.Digest {
+    var hasher = SHA256()
+    hasher.update(bufferPointer: bytes)
+    return hasher.finalize()
+  }
+
+  private static func fingerprint(_ digests: UnsafeRawBufferPointer, index: Int) -> UnsafeRawBufferPointer {
+    let offset = index * SHA256.Digest.byteCount
+    return UnsafeRawBufferPointer(rebasing: digests[offset..<(offset + SHA256.Digest.byteCount)])
+  }
+
+  var slabAddress: UInt { slab.withUnsafeBytes { UInt(bitPattern: $0.baseAddress) } }
 }

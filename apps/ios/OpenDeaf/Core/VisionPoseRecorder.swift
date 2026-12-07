@@ -23,13 +23,39 @@ public struct CameraPreviewView: UIViewRepresentable {
   }
 }
 
+enum VisionPoseCaptureMath {
+  static func shoulderBasis(left: PosePoint, right: PosePoint) -> simd_float3x3? {
+    let axis = right - left
+    let width = hypot(axis.x, axis.y)
+    guard width.isFinite, width > 0.02 else { return nil }
+    let x = PosePoint(axis.x / width, axis.y / width, 0)
+    let y = PosePoint(-x.y, x.x, 0)
+    return simd_float3x3(columns: (x, y, simd_cross(x, y)))
+  }
+
+  static func resample(_ a: PoseFrame, _ b: PoseFrame, at time: Double) -> PoseFrame {
+    guard let start = a.timestampSeconds, let end = b.timestampSeconds, end > start else { return b }
+    if abs(time - start) < 1e-8 { return a }
+    if abs(time - end) < 1e-8 { return b }
+    let fraction = Float((time - start) / (end - start))
+    var frame = CanonicalPoseMath.blend(a, b, fraction: fraction)
+    frame.timestampSeconds = time
+    if end - start > 0.25 {
+      frame.measurementSupport = .init()
+      frame.hasLeftHand = false
+      frame.hasRightHand = false
+    }
+    return frame
+  }
+}
+
 private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
   @unchecked Sendable
 {
   let session = AVCaptureSession()
   private let queue = DispatchQueue(label: "org.opendeaf.camera")
   private let body = VNDetectHumanBodyPoseRequest(), hands = VNDetectHumanHandPoseRequest()
-  var deliver: (@Sendable (PoseFrame, LivePoseOverlay, Double) -> Void)?
+  var deliver: (@Sendable (PoseFrame, LivePoseOverlay) -> Void)?
   private var previous: PoseFrame?
   func start(_ device: AVCaptureDevice, ready: @escaping @Sendable (Bool) -> Void) {
     queue.async { [self] in
@@ -90,86 +116,85 @@ private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBuffe
     func overlay(_ p: VNRecognizedPoint) -> SkeletonOverlayPoint {
       .init(x: 1 - p.x, y: 1 - p.y, confidence: p.confidence)
     }
-    let origin = (vector(l) + vector(r)) / 2
-    let axis = vector(r) - vector(l)
-    let width = simd_length(axis)
-    guard width > 0.02 else { return }
-    let x = axis / width
-    var y = PosePoint(-x.y, x.x, 0)
-    if y.y < 0 { y = -y }
-    func torso(_ p: VNRecognizedPoint) -> PosePoint {
-      let d = (vector(p) - origin) / width
-      return .init(simd_dot(x, d), simd_dot(y, d), 0)
-    }
+    let left = vector(l), right = vector(r)
+    guard let basis = VisionPoseCaptureMath.shoulderBasis(left: left, right: right) else { return }
+    let origin = (left + right) * 0.5
+    let width = simd_length(right - left)
+    func torso(_ p: VNRecognizedPoint) -> PosePoint { basis.transpose * ((vector(p) - origin) / width) }
+    let timestamp = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+    guard timestamp.isFinite else { return }
     var f = [Float](repeating: 0, count: 356)
     var bodyOverlay = [SkeletonOverlayPoint]()
+    var bodySupport = [MeasurementSupport](repeating: .unknown, count: order.count)
     for (j, key) in order.enumerated() {
       if let p = joints[key], p.confidence > 0.1 {
         CanonicalPoseMath.put(torso(p), &f, 3 * j)
+        bodySupport[j] = .measured
         bodyOverlay.append(overlay(p))
       } else if let previous {
         CanonicalPoseMath.put(CanonicalPoseMath.point(previous.features, 3 * j), &f, 3 * j)
       }
     }
     var handOverlays = [[SkeletonOverlayPoint]](repeating: [], count: 2)
+    var handSupport = [[MeasurementSupport]](repeating: [], count: 2)
     for observation in hands.results ?? [] {
       guard let points = try? observation.recognizedPoints(.all) else { continue }
-      let ordered = Self.handOrder.compactMap { points[$0] }
-      guard ordered.count == 21, ordered[0].confidence > 0.15 else { continue }
-      let wrist = torso(ordered[0])
+      let ordered = Self.handOrder.map { points[$0] }
+      guard let wristPoint = ordered[0], wristPoint.confidence > 0.15,
+            let middle = ordered[9], middle.confidence > 0.1 else { continue }
+      let wrist = torso(wristPoint)
       let side: Int
       switch observation.chirality {
       case .left: side = 0
       case .right: side = 1
       default:
+        guard bodySupport[10].isSupported, bodySupport[11].isSupported else { continue }
         side =
           simd_distance(wrist, CanonicalPoseMath.point(f, 30))
             < simd_distance(wrist, CanonicalPoseMath.point(f, 33)) ? 0 : 1
       }
       let start = side == 0 ? 78 : 180
       let mirror = PosePoint(side == 0 ? -1 : 1, 1, 1)
-      let rel = ordered.map { (torso($0) - wrist) * mirror / 0.22 }
-      guard simd_length(rel[9]) > 0.02 else { continue }
-      let ey = simd_normalize(rel[9])
+      let forward = (torso(middle) - wrist) * mirror / 0.22
+      guard simd_length(forward) > 0.02 else { continue }
+      let ey = simd_normalize(forward)
       let ex = PosePoint(ey.y, -ey.x, 0)
-      let local: [PosePoint] = rel.map { .init(simd_dot($0, ex), simd_dot($0, ey), 0) }
+      let local: [PosePoint?] = ordered.map { point in
+        guard let point, point.confidence > 0.1 else { return nil }
+        let relative = (torso(point) - wrist) * mirror / 0.22
+        return .init(simd_dot(relative, ex), simd_dot(relative, ey), 0)
+      }
       CanonicalPoseMath.put(wrist, &f, 30 + 3 * side)
+      bodySupport[10 + side] = .measured
       CanonicalPoseMath.put(ex, &f, start)
       CanonicalPoseMath.put(ey, &f, start + 3)
-      for j in 1...20 { CanonicalPoseMath.put(local[j], &f, start + 6 + 3 * (j - 1)) }
-      let tips = [4, 8, 12, 16, 20]
-      let center = (local[5] + local[17]) / 3
-      var k = start + 66
-      for (i, a) in tips.enumerated() {
-        for b in tips.dropFirst(i + 1) {
-          f[k] = simd_distance(local[a], local[b])
-          k += 1
+      for j in 1...20 {
+        if let p = local[j] { CanonicalPoseMath.put(p, &f, start + 6 + 3 * (j - 1)) }
+      }
+      for (index, pair) in CanonicalPoseMath.handDistancePairs.enumerated() {
+        if let a = local[pair.0], let b = local[pair.1] { f[start + 66 + index] = simd_distance(a, b) }
+      }
+      if let index = local[5], let pinky = local[17] {
+        let center = (index + pinky) / 3
+        for (offset, j) in CanonicalPoseMath.handVelocityJoints[1...5].enumerated() {
+          if let tip = local[j] { f[start + 76 + offset] = simd_distance(tip, center) }
         }
       }
-      for a in tips {
-        f[k] = simd_distance(local[a], center)
-        k += 1
+      handSupport[side] = local.map { $0 == nil ? .unknown : .measured }
+      handOverlays[side] = ordered.map { point in
+        point.map(overlay) ?? .init(x: 0, y: 0, confidence: 0)
       }
-      if let previous, side == 0 ? previous.hasLeftHand : previous.hasRightHand {
-        for (i, j) in ([0] + tips + [9]).enumerated() {
-          let pos = j == 0 ? 30 + 3 * side : start + 6 + 3 * (j - 1)
-          CanonicalPoseMath.put(
-            CanonicalPoseMath.point(f, pos) - CanonicalPoseMath.point(previous.features, pos), &f,
-            start + 81 + 3 * i)
-        }
-      }
-      handOverlays[side] = ordered.map(overlay)
     }
     let eyes = CanonicalPoseMath.point(f, 9) - CanonicalPoseMath.point(f, 6)
-    let ex = simd_length(eyes) > 0.01 ? simd_normalize(eyes) : PosePoint(1, 0, 0)
+    let hasHead = bodySupport[2].isSupported && bodySupport[3].isSupported && simd_length(eyes) > 0.01
+    let ex = hasHead ? simd_normalize(eyes) : PosePoint(1, 0, 0)
     CanonicalPoseMath.put(ex, &f, 282)
     CanonicalPoseMath.put(.init(-ex.y, ex.x, 0), &f, 285)
-    if let prev = previous {
-      for i in 0..<39 { f[39 + i] = f[i] - prev.features[i] }
-      for i in 0..<6 { f[288 + i] = f[282 + i] - prev.features[282 + i] }
-    }
     let frame = PoseFrame(
-      features: f, hasLeftHand: !handOverlays[0].isEmpty, hasRightHand: !handOverlays[1].isEmpty)
+      features: f, hasLeftHand: !handOverlays[0].isEmpty, hasRightHand: !handOverlays[1].isEmpty,
+      measurementSupport: .init(bodyJoints: bodySupport, leftHandJoints: handSupport[0],
+                                rightHandJoints: handSupport[1], head: hasHead ? .derived : .unknown),
+      timestampSeconds: timestamp)
     previous = frame
     let detected = handOverlays.flatMap { $0 }
     let confidence =
@@ -178,8 +203,7 @@ private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBuffe
       frame,
       .init(
         bodyPoints: bodyOverlay, leftHandPoints: handOverlays[0], rightHandPoints: handOverlays[1],
-        handConfidence: confidence),
-      CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+        handConfidence: confidence))
   }
 }
 
@@ -190,13 +214,21 @@ private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBuffe
   @Published public private(set) var isSimulatorFallback = false
   private var generation = 0, frames = [PoseFrame]()
   private var worker: CaptureWorker?, firstTime: Double?
+  private var lastObservation: PoseFrame?
+  private var completedClip: CanonicalClip?
+  var onLimitReached: (() -> Void)?
+  private static let maxFrames = 600
+  private static let captureFPS = 24.0
   private var demoTask: Task<Void, Never>?
   public func startRecording() {
     guard !isRecording else { return }
     generation += 1
     let gen = generation
     frames = []
+    frames.reserveCapacity(Self.maxFrames)
     firstTime = nil
+    lastObservation = nil
+    completedClip = nil
     liveOverlay = .init()
     isRecording = true
     isSimulatorFallback = false
@@ -216,18 +248,10 @@ private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBuffe
       }
       let w = CaptureWorker()
       worker = w
-      w.deliver = { [weak self] frame, overlay, time in
+      w.deliver = { [weak self] frame, overlay in
         Task { @MainActor in
-          guard let self, self.generation == gen, self.isRecording, time.isFinite else { return }
-          self.firstTime = self.firstTime ?? time
-          let elapsed = max(0, min(25, time - (self.firstTime ?? time)))
-          let target = min(600, Int((elapsed * 24).rounded()) + 1)
-          guard target > self.frames.count else { return }
-          let fill = self.frames.last ?? frame
-          self.frames.append(contentsOf: repeatElement(fill, count: target - self.frames.count - 1))
-          self.frames.append(frame)
-          self.liveOverlay = overlay
-          self.liveOverlay.frameCount = target
+          guard let self, self.generation == gen, self.isRecording else { return }
+          self.ingest(frame, overlay: overlay)
         }
       }
       w.start(device) { [weak self] ok in
@@ -239,10 +263,38 @@ private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBuffe
       }
     }
   }
+  private func ingest(_ frame: PoseFrame, overlay: LivePoseOverlay) {
+    guard let time = frame.timestampSeconds else { return }
+    let origin = firstTime ?? time
+    if let last = lastObservation?.timestampSeconds, time - origin <= last { return }
+    firstTime = origin
+    var observation = frame
+    observation.timestampSeconds = time - origin
+    let currentTime = time - origin
+    while frames.count < Self.maxFrames {
+      let target = Double(frames.count) / Self.captureFPS
+      guard target <= currentTime + 1e-8 else { break }
+      var sample = lastObservation.map {
+        VisionPoseCaptureMath.resample($0, observation, at: target)
+      } ?? observation
+      sample.timestampSeconds = target
+      frames.append(MotionRefiner.recomputeVelocities(sample, previous: frames.last, fps: Self.captureFPS))
+    }
+    lastObservation = observation
+    liveOverlay = overlay
+    liveOverlay.frameCount = frames.count
+    if frames.count == Self.maxFrames { completeAtLimit() }
+  }
+
+  private func completeAtLimit() {
+    completedClip = finishRecording()
+    onLimitReached?()
+  }
+
   private func startDemoStream(generation gen: Int) {
     let clip = StarterClips.hello
     demoTask = Task { [weak self] in
-      for i in 0..<600 {
+      for i in 0..<Self.maxFrames {
         guard let self, self.generation == gen, !Task.isCancelled else { return }
         let frame = clip.frames[i % clip.frames.count]
         guard let pose = CanonicalPoseMath.rigPose(frame: frame, clip: clip) else { return }
@@ -253,11 +305,23 @@ private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBuffe
         self.liveOverlay = .init(
           bodyPoints: pose.body.map(project), leftHandPoints: (pose.left ?? []).map(project),
           rightHandPoints: (pose.right ?? []).map(project), frameCount: i + 1, handConfidence: 1)
-        do { try await Task.sleep(for: .milliseconds(1000.0 / 24)) } catch { return }
+        if self.frames.count == Self.maxFrames {
+          self.completeAtLimit()
+          return
+        }
+        do { try await Task.sleep(for: .milliseconds(1000.0 / Self.captureFPS)) } catch { return }
       }
     }
   }
   public func stopRecording() -> CanonicalClip? {
+    if let completedClip {
+      self.completedClip = nil
+      return completedClip
+    }
+    return finishRecording()
+  }
+
+  private func finishRecording() -> CanonicalClip? {
     guard isRecording else { return nil }
     generation += 1
     isRecording = false
@@ -277,7 +341,7 @@ private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBuffe
     guard !frames.isEmpty else { return nil }
     return .init(
       id: UUID().uuidString, signLanguage: "hksl", writtenScript: "zh-Hant-HK", frames: frames,
-      source: "vision-camera")
+      source: "vision-camera", origin: .capture)
   }
   public func captureDemoClip(signLanguage: SignLanguage, writtenScript: WrittenScript)
     -> CanonicalClip
@@ -285,6 +349,7 @@ private final class CaptureWorker: NSObject, AVCaptureVideoDataOutputSampleBuffe
     var clip = StarterClips.hello
     clip.id = UUID().uuidString
     clip.source = "simulated-capture"
+    clip.origin = .diagnostic
     clip.signLanguage = signLanguage.rawValue
     clip.writtenScript = writtenScript.rawValue
     return clip

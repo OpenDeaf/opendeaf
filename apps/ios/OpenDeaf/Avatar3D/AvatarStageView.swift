@@ -3,18 +3,27 @@ import SwiftUI
 
 public struct AvatarStageView: UIViewRepresentable {
   let clip: CanonicalClip?, speed: PlaybackSpeed, isLightSurface: Bool
+  let rendererReady: Bool
+  let unavailableMotionGeneration: UUID?
+  let onMotionUnavailable: @MainActor (UUID, PlaybackFinishReason) -> Void
   @Binding var isPlaying: Bool
   @Binding var progress: Double
 
   public init(
     clip: CanonicalClip?, isPlaying: Binding<Bool>, speed: PlaybackSpeed, progress: Binding<Double>,
-    isLightSurface: Bool = false
+    isLightSurface: Bool = false,
+    rendererReady: Bool = true,
+    unavailableMotionGeneration: UUID? = nil,
+    onMotionUnavailable: @escaping @MainActor (UUID, PlaybackFinishReason) -> Void = { _, _ in }
   ) {
     self.clip = clip
     self._isPlaying = isPlaying
     self.speed = speed
     self._progress = progress
     self.isLightSurface = isLightSurface
+    self.rendererReady = rendererReady
+    self.unavailableMotionGeneration = unavailableMotionGeneration
+    self.onMotionUnavailable = onMotionUnavailable
   }
   public func makeCoordinator() -> Coordinator { Coordinator(self) }
   public func makeUIView(context: Context) -> SCNView {
@@ -37,6 +46,8 @@ public struct AvatarStageView: UIViewRepresentable {
     private var eyes = [SCNNode](), brows = [SCNNode](), mouth = SCNNode()
     private var arms = [Arm]()
     private var previous: CFTimeInterval?
+    private var ready = false
+    private var reportedUnavailable: UUID?
     private var lastRender: Double = -1
     private var renderedID: String?
     private let shirt = UIColor(red: 0.12, green: 0.31, blue: 0.33, alpha: 1)
@@ -146,16 +157,22 @@ public struct AvatarStageView: UIViewRepresentable {
       l.preferredFramesPerSecond = 60
       l.add(to: .main, forMode: .common)
       link = l
+      ready = true
       update(owner, v)
     }
     func update(_ new: AvatarStageView, _ view: SCNView) {
       owner = new
-      link?.isPaused = !new.isPlaying || new.clip == nil
+      if new.rendererReady, let generation = new.unavailableMotionGeneration, reportedUnavailable != generation {
+        reportedUnavailable = generation
+        Task { @MainActor in new.onMotionUnavailable(generation, .vrmFailure) }
+      }
+      link?.isPaused = !ready || !new.rendererReady || !new.isPlaying || new.clip == nil || new.unavailableMotionGeneration != nil
       if link?.isPaused == true { previous = nil }
       draw()
     }
     @objc private func tick(_ link: CADisplayLink) {
-      guard owner.isPlaying, let clip = owner.clip, clip.durationSeconds > 0 else { return }
+      guard ready, owner.rendererReady, owner.unavailableMotionGeneration == nil,
+            owner.isPlaying, let clip = owner.clip, clip.durationSeconds > 0 else { return }
       let dt = max(0, link.timestamp - (previous ?? link.timestamp))
       previous = link.timestamp
       owner.progress = min(1, owner.progress + dt * owner.speed.rawValue / clip.durationSeconds)

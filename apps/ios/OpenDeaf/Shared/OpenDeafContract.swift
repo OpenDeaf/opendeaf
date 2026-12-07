@@ -148,22 +148,89 @@ public let arkitBlendshapeNames: [String] = [
     "mouthUpperUpLeft", "mouthUpperUpRight", "noseSneerLeft", "noseSneerRight", "tongueOut",
 ]
 
+public enum PoseOrigin: String, Codable, Sendable {
+    case capture, generated, diagnostic, unknown
+}
+
+public enum MeasurementSupport: String, Codable, Sendable {
+    case measured, derived, unknown
+
+    var isSupported: Bool { self != .unknown }
+}
+
+/// Support describes the measurements at the named joints, independently of their numeric values.
+public struct PoseMeasurementSupport: Codable, Equatable, Sendable {
+    public var bodyJoints: [MeasurementSupport]
+    public var leftHandJoints: [MeasurementSupport]
+    public var rightHandJoints: [MeasurementSupport]
+    public var head: MeasurementSupport
+    public var arkitFace: [MeasurementSupport]
+    public var geometricFace: [MeasurementSupport]
+    public var depth: MeasurementSupport
+
+    public init(
+        bodyJoints: [MeasurementSupport] = [], leftHandJoints: [MeasurementSupport] = [],
+        rightHandJoints: [MeasurementSupport] = [], head: MeasurementSupport = .unknown,
+        arkitFace: [MeasurementSupport] = [], geometricFace: [MeasurementSupport] = [],
+        depth: MeasurementSupport = .unknown
+    ) {
+        self.bodyJoints = bodyJoints
+        self.leftHandJoints = leftHandJoints
+        self.rightHandJoints = rightHandJoints
+        self.head = head
+        self.arkitFace = arkitFace
+        self.geometricFace = geometricFace
+        self.depth = depth
+    }
+
+    func derived() -> Self {
+        func derived(_ channels: [MeasurementSupport]) -> [MeasurementSupport] {
+            channels.map { $0.isSupported ? .derived : .unknown }
+        }
+        return .init(
+            bodyJoints: derived(bodyJoints), leftHandJoints: derived(leftHandJoints),
+            rightHandJoints: derived(rightHandJoints), head: head.isSupported ? .derived : .unknown,
+            arkitFace: derived(arkitFace), geometricFace: derived(geometricFace),
+            depth: depth.isSupported ? .derived : .unknown)
+    }
+}
+
 public struct PoseFrame: Codable, Equatable, Sendable {
     public var features: [Float]
     public var hasLeftHand: Bool
     public var hasRightHand: Bool
     public var hasArkitFace: Bool
+    public var measurementSupport: PoseMeasurementSupport?
+    public var timestampSeconds: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case features, hasLeftHand, hasRightHand, hasArkitFace, measurementSupport, timestampSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        features = try c.decode([Float].self, forKey: .features)
+        hasLeftHand = try c.decodeIfPresent(Bool.self, forKey: .hasLeftHand) ?? false
+        hasRightHand = try c.decodeIfPresent(Bool.self, forKey: .hasRightHand) ?? false
+        hasArkitFace = try c.decodeIfPresent(Bool.self, forKey: .hasArkitFace) ?? false
+        measurementSupport = try c.decodeIfPresent(PoseMeasurementSupport.self, forKey: .measurementSupport)
+        timestampSeconds = try c.decodeIfPresent(Double.self, forKey: .timestampSeconds)
+    }
 
     public init(
         features: [Float],
         hasLeftHand: Bool = true,
         hasRightHand: Bool = true,
-        hasArkitFace: Bool = false
+        hasArkitFace: Bool = false,
+        measurementSupport: PoseMeasurementSupport? = nil,
+        timestampSeconds: Double? = nil
     ) {
         self.features = features
         self.hasLeftHand = hasLeftHand
         self.hasRightHand = hasRightHand
         self.hasArkitFace = hasArkitFace
+        self.measurementSupport = measurementSupport
+        self.timestampSeconds = timestampSeconds
     }
 }
 
@@ -177,6 +244,16 @@ public struct CanonicalClip: Codable, Equatable, Identifiable, Sendable {
     public var frames: [PoseFrame]
     public var source: String
     public var durationSeconds: Double
+    private var originMetadata: PoseOrigin?
+    public var origin: PoseOrigin {
+        get { originMetadata ?? .unknown }
+        set { originMetadata = newValue }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, fps, signLanguage, writtenScript, leftPalmScale, rightPalmScale, frames, source, durationSeconds
+        case originMetadata = "origin"
+    }
 
     public init(
         id: String,
@@ -187,7 +264,8 @@ public struct CanonicalClip: Codable, Equatable, Identifiable, Sendable {
         rightPalmScale: Float = 0.22,
         frames: [PoseFrame],
         source: String = "opendeaf-bilm",
-        durationSeconds: Double? = nil
+        durationSeconds: Double? = nil,
+        origin: PoseOrigin = .unknown
     ) {
         self.id = id
         self.fps = fps > 0 ? fps : 24.0
@@ -198,6 +276,7 @@ public struct CanonicalClip: Codable, Equatable, Identifiable, Sendable {
         self.frames = frames
         self.source = source
         self.durationSeconds = durationSeconds ?? (Double(frames.count) / max(1.0, self.fps))
+        originMetadata = origin == .unknown ? nil : origin
     }
 }
 

@@ -91,6 +91,33 @@ public struct ReadyClauseClip: Equatable, Sendable {
   public let clip: CanonicalClip
 }
 
+public enum PlaybackFinishReason: Equatable, Sendable {
+  case displayedEnd, vrmFailure, stageDetached, initialEntityUnavailable, cleared, cancelled, interrupted
+}
+
+public struct MotionPlayback: Equatable {
+  public let generation: UUID
+  public let ledger: MotionStreamLedger
+  public let frameCount: Int
+  public let final: Bool
+
+  @MainActor init(generation: UUID, ledger: MotionStreamLedger) {
+    self.generation = generation
+    self.ledger = ledger
+    frameCount = ledger.contiguousCount
+    final = ledger.isComplete
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.generation == rhs.generation && lhs.frameCount == rhs.frameCount && lhs.final == rhs.final
+  }
+}
+
+private struct MotionPlaybackInterrupted: LocalizedError {
+  let underlying: Error
+  var errorDescription: String? { underlying.localizedDescription }
+}
+
 @MainActor public final class AppViewModel: ObservableObject {
   public static let maxReadyQueueCapacity = 8
   public static let maxBiLMTicks = 120
@@ -108,13 +135,15 @@ public struct ReadyClauseClip: Equatable, Sendable {
   @Published public private(set) var activeClip: CanonicalClip?
   @Published public private(set) var activeDiagnosticFixture: DiagnosticFixture3D?
   @Published public private(set) var activeBridgeSampleName: String?
-  @Published public private(set) var activeMotionV3Chunk: MotionWireV3.Chunk?
+  @Published public private(set) var activeMotionV3: MotionPlayback?
   @Published public var stageCameraYawDegrees: Float = 0
   @Published public var isPlaying = false {
     didSet {
       if oldValue && !isPlaying && playbackProgress >= 0.999 {
-        if activeMotionV3Chunk == nil { advanceLiveQueueIfNeeded() }
-        if !isPlaying { resumeLivePlaybackWaiter() }
+        if activeMotionV3 == nil {
+          if let playbackGeneration { finishPlayback(generation: playbackGeneration, reason: .displayedEnd) }
+          advanceLiveQueueIfNeeded()
+        }
       }
     }
   }
@@ -161,7 +190,18 @@ public struct ReadyClauseClip: Equatable, Sendable {
   }
   @Published public private(set) var customVrmURL: URL?
   @Published public private(set) var customVrmName: String?
-  @Published public var selectedTab: AppTab = .signStage
+  @Published public var selectedTab: AppTab = .signStage {
+    didSet {
+      guard selectedTab != oldValue else { return }
+      if selectedTab == .signStage {
+        ensureLiveConsumerRunning()
+      } else if oldValue == .signStage {
+        if let playbackGeneration { finishPlayback(generation: playbackGeneration, reason: .stageDetached) }
+        motionConnection?.cancel()
+        motionConnection = nil
+      }
+    }
+  }
   public var previewSession: AVCaptureSession? { recorder.captureSession }
   public static let quickFamilyPhrases:
     [(title: String, phrase: String, lang: SignLanguage, script: WrittenScript)] = [
@@ -187,6 +227,10 @@ public struct ReadyClauseClip: Equatable, Sendable {
   private var pendingClauses = [PendingClause]()
   private var readyClips = [ReadyClauseClip]()
   private var livePlaybackWaiter: CheckedContinuation<Void, Never>?
+  @Published private(set) var playbackGeneration: UUID?
+  private(set) var playbackFinishReason: PlaybackFinishReason?
+  private var motionConnection: MotionStream?
+  private var rendererReadyGeneration: UUID?
   private var liveSessionID: UInt64 = 0
   private var nextClauseSequence = 0
   private var committedTranscript = ""
@@ -205,6 +249,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
     phrases = store.phrases
     serverURL =
       UserDefaults.standard.string(forKey: "OpenDeaf.bridge") ?? BridgeClient.defaultServerURL
+    recorder.onLimitReached = { [weak self] in self?.stopSignCapture() }
     recorder.$isRecording.assign(to: &$isRecordingSign)
     recorder.$liveOverlay.assign(to: &$liveOverlay)
     recorder.$captureSession.sink { [weak self] _ in self?.objectWillChange.send() }.store(
@@ -237,7 +282,11 @@ public struct ReadyClauseClip: Equatable, Sendable {
       let chunk = try fixture.loadChunk()
       avatarStyle = .realisticVRM
       activeDiagnosticFixture = fixture
-      activeMotionV3Chunk = chunk
+      let ledger = try MotionStreamLedger(start: .init(
+        streamID: chunk.streamID, metadataRevision: chunk.metadataRevision, t0Us: 0),
+        maxFrames: max(1, chunk.frames.count))
+      try ledger.commit(MotionWireV3.RawChunk(MotionWireV3.encodeChunk(chunk)))
+      activeMotionV3 = MotionPlayback(generation: beginPlayback(), ledger: ledger)
       selectedTier = .neuralBiLM
       displayCaption = "3D Proof · \(fixture.title)"
       safetyReason = ""
@@ -270,8 +319,11 @@ public struct ReadyClauseClip: Equatable, Sendable {
       defer { if !Task.isCancelled { self.isGeneratingNeural = false } }
       do {
         try await self.playMotionV3(.sample(name: name))
+      } catch is CancellationError {
+        if !Task.isCancelled, self.activeBridgeSampleName == name { self.activeBridgeSampleName = nil }
       } catch {
         guard !Task.isCancelled else { return }
+        if self.activeBridgeSampleName == name { self.activeBridgeSampleName = nil }
         self.statusBanner = "Could not play \(name): \(error.localizedDescription)"
       }
     }
@@ -282,7 +334,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
   }
 
   private func clearMotionStage() {
-    guard isMotionV3Preview || activeMotionV3Chunk != nil else { return }
+    guard isMotionV3Preview || activeMotionV3 != nil || motionConnection != nil else { return }
     activeDiagnosticFixture = nil
     activeBridgeSampleName = nil
     stageCameraYawDegrees = 0
@@ -290,54 +342,164 @@ public struct ReadyClauseClip: Equatable, Sendable {
   }
 
   private func clearActiveMotionV3() {
-    guard activeMotionV3Chunk != nil else { return }
-    activeMotionV3Chunk = nil
+    motionConnection?.cancel()
+    motionConnection = nil
+    guard let generation = activeMotionV3?.generation else { return }
+    finishPlayback(generation: generation, reason: .cleared)
+    activeMotionV3 = nil
     playbackProgress = 0
     isPlaying = false
   }
 
-  private func playMotionV3(_ request: MotionV3StreamRequest, onStart: () -> Void = {}) async throws {
-    var started = false
-    do {
-      for try await chunk in bridge.streamMotionV3(serverURL: serverURL, request: request) {
-        try Task.checkCancellation()
-        if var buffered = activeMotionV3Chunk, started {
-          buffered.frames.append(contentsOf: chunk.frames)
-          buffered.final = chunk.final
-          activeMotionV3Chunk = buffered
-        } else if !chunk.frames.isEmpty {
-          started = true
-          onStart()
-          activeMotionV3Chunk = chunk
-          activeClip = nil
-          selectedTier = .neuralBiLM
-          safetyReason = ""
-          playbackProgress = 0
-          isPlaying = true
-          isGeneratingNeural = false
+  @discardableResult
+  func beginPlayback() -> UUID {
+    if let playbackGeneration, playbackFinishReason == nil {
+      finishPlayback(generation: playbackGeneration, reason: .cleared)
+    }
+    let next = UUID()
+    playbackGeneration = next
+    playbackFinishReason = nil
+    rendererReadyGeneration = nil
+    return next
+  }
+
+  func playbackReady(generation: UUID) {
+    guard playbackGeneration == generation, playbackFinishReason == nil else { return }
+    rendererReadyGeneration = generation
+  }
+
+  func playbackDisplayedEnd(generation: UUID) {
+    guard rendererReadyGeneration == generation else { return }
+    finishPlayback(generation: generation, reason: .displayedEnd)
+  }
+
+  public func finishPlayback(generation: UUID, reason: PlaybackFinishReason) {
+    guard playbackGeneration == generation, playbackFinishReason == nil else { return }
+    playbackFinishReason = reason
+    let waiter = livePlaybackWaiter
+    livePlaybackWaiter = nil
+
+    if activeMotionV3?.generation == generation {
+      if reason == .displayedEnd {
+        playbackProgress = 1
+        isPlaying = false
+      } else {
+        motionConnection?.cancel()
+        motionConnection = nil
+        playbackProgress = 0
+        isPlaying = false
+        activeMotionV3 = nil
+        activeDiagnosticFixture = nil
+        activeBridgeSampleName = nil
+        if reason == .vrmFailure || reason == .initialEntityUnavailable || reason == .interrupted {
+          selectedTier = .captionOnly
+          safetyReason = "3D motion could not be displayed."
         }
       }
+    }
+
+    waiter?.resume()
+  }
+
+  private func playMotionV3(_ request: MotionV3StreamRequest, onStart: () -> Void = {}) async throws {
+    let requestID = UUID()
+    let supported = ["provenance_v1", "clause_plan_v1", "incremental_commits_v1"]
+    let capabilities = supported.filter { motionV3Status?.capabilities.contains($0) == true }
+    let retryDelays = [150, 300, 600]
+    for attempt in 0...retryDelays.count {
       try Task.checkCancellation()
-      guard started else { throw URLError(.zeroByteResource) }
-    } catch {
-      if started && !Task.isCancelled { clearActiveMotionV3() }
-      throw error
+      let connection = try bridge.streamMotionV3(serverURL: serverURL, request: request,
+                                                capabilities: capabilities, requestID: requestID)
+      motionConnection?.cancel()
+      motionConnection = connection
+      defer {
+        connection.cancel()
+        if motionConnection === connection { motionConnection = nil }
+      }
+
+      var accepted: UUID?
+      do {
+        for try await event in connection {
+          try Task.checkCancellation()
+          guard motionConnection === connection else { throw CancellationError() }
+          switch event {
+          case .start(let message):
+            guard accepted == nil else { throw MotionWireV3.WireError.invalidControlMessage }
+            let ledger = try MotionStreamLedger(start: message, requiresProvenance: capabilities.contains("provenance_v1"))
+            // Begin the new generation without closing the socket carrying its accepted start.
+            if let playbackGeneration, playbackFinishReason == nil {
+              motionConnection = nil
+              finishPlayback(generation: playbackGeneration, reason: .cleared)
+              motionConnection = connection
+            }
+            let generation = beginPlayback()
+            accepted = generation
+            onStart()
+            activeClip = nil
+            activeMotionV3 = MotionPlayback(generation: generation, ledger: ledger)
+            selectedTier = .neuralBiLM
+            safetyReason = ""
+            playbackProgress = 0
+            isPlaying = true
+          case .terminalError(let error):
+            throw error
+          case .loci(let message):
+            guard let activeMotionV3, accepted == activeMotionV3.generation else {
+              throw MotionWireV3.WireError.invalidControlMessage
+            }
+            try activeMotionV3.ledger.register(message)
+          case .provenance(let message):
+            guard let activeMotionV3, accepted == activeMotionV3.generation,
+                  capabilities.contains("provenance_v1") else {
+              throw MotionWireV3.WireError.invalidControlMessage
+            }
+            try activeMotionV3.ledger.register(message)
+          case .chunk(let chunk):
+            guard let playback = activeMotionV3, accepted == playback.generation else {
+              throw MotionWireV3.WireError.invalidControlMessage
+            }
+            try playback.ledger.commit(chunk)
+            activeMotionV3 = MotionPlayback(generation: playback.generation, ledger: playback.ledger)
+            if playback.ledger.contiguousCount > 0 { isGeneratingNeural = false }
+            if playback.ledger.isComplete {
+              guard playback.ledger.contiguousCount > 0 else { throw URLError(.zeroByteResource) }
+              return
+            }
+          }
+        }
+        throw URLError(.networkConnectionLost)
+      } catch {
+        if let accepted {
+          if playbackGeneration == accepted, playbackFinishReason != nil { return }
+          finishPlayback(generation: accepted, reason: Task.isCancelled ? .cancelled : .interrupted)
+          try Task.checkCancellation()
+          throw MotionPlaybackInterrupted(underlying: error)
+        }
+        guard motionConnection === connection else { throw CancellationError() }
+        try Task.checkCancellation()
+        guard let failure = error as? MotionV3StreamError, failure.code == "v3_model_busy",
+              attempt < retryDelays.count else { throw error }
+        connection.cancel()
+        let delay = retryDelays[attempt]
+        try await Task.sleep(for: .milliseconds(delay + Int.random(in: -(delay / 10)...(delay / 10))))
+        guard motionConnection === connection else { throw CancellationError() }
+      }
     }
   }
 
   private var canStreamV3: Bool {
-    preferV3MotionStream && motionV3Status?.v3ModelReady == true
+    preferV3MotionStream && (motionV3Status?.canSynthesize == true || motionV3Status?.v3ModelReady == true)
   }
 
   private func tryMotionV3Synthesis(
-    _ text: String, signLanguage: SignLanguage, nmmTags: [String] = [], unrestricted: Bool = false,
+    _ text: String, signLanguage: SignLanguage, nmmTags: [String] = [],
     onStart: () -> Void = {}
   ) async throws -> Bool {
     guard canStreamV3 else { return false }
     do {
       try await playMotionV3(
         .synthesize(
-          text: text, signLanguage: signLanguage, nmmTags: nmmTags, unrestricted: unrestricted),
+          text: text, signLanguage: signLanguage, nmmTags: nmmTags),
         onStart: onStart)
       return true
     } catch let error as MotionV3StreamError {
@@ -346,19 +508,22 @@ public struct ReadyClauseClip: Equatable, Sendable {
       case "v3_model_unavailable":
         motionV3Status = nil
         return false
-      case "safety_blocked", "caption_only", "input_too_long", "unsupported_language":
+      case "safety_blocked", "blocked_high_stakes", "caption_only", "input_too_long", "unsupported_language":
         clearActiveMotionV3()
         activeClip = nil
         playbackProgress = 0
         isPlaying = false
-        selectedTier = error.code == "safety_blocked" ? .blockedHighStakes : .captionOnly
+        let blocked = error.code == "safety_blocked" || error.code == "blocked_high_stakes"
+        selectedTier = blocked ? .blockedHighStakes : .captionOnly
         safetyReason = error.message
-        if error.code == "safety_blocked" { blockedSources.insert(sourceKey) }
+        if blocked { blockedSources.insert(sourceKey) }
         return true
       default:
         statusBanner = error.message
         throw error
       }
+    } catch is CancellationError {
+      throw CancellationError()
     } catch {
       if !Task.isCancelled { statusBanner = "Could not stream 3D motion: \(error.localizedDescription)" }
       throw error
@@ -413,17 +578,25 @@ public struct ReadyClauseClip: Equatable, Sendable {
     schedulePlan()
   }
   public func replayCurrentClip() {
-    guard activeClip != nil || activeMotionV3Chunk != nil else { return }
+    guard activeClip != nil || activeMotionV3 != nil else { return }
+    if let motion = activeMotionV3, playbackFinishReason != nil {
+      activeMotionV3 = MotionPlayback(generation: beginPlayback(), ledger: motion.ledger)
+    }
     playbackProgress = 0
     isPlaying = true
   }
   public func togglePlayback() {
-    guard activeClip != nil || activeMotionV3Chunk != nil else { return }
+    guard activeClip != nil || activeMotionV3 != nil else { return }
     if playbackProgress >= 1 { replayCurrentClip() } else { isPlaying.toggle() }
   }
 
   /// Explicitly completes the current clip (mirrors natural playback completion at `progress == 1.0`).
   public func completeCurrentClipPlayback() {
+    if let motion = activeMotionV3 {
+      guard motion.final else { return }
+      playbackProgress = 1
+      return
+    }
     playbackProgress = 1.0
     isPlaying = false
   }
@@ -450,12 +623,21 @@ public struct ReadyClauseClip: Equatable, Sendable {
       maxTextTokens: min(47, health.maxTextTokens))
   }
   private func render() {
-    if isMotionV3Preview || activeMotionV3Chunk != nil {
+    if isMotionV3Preview || activeMotionV3 != nil {
       selectedTier = .neuralBiLM
       safetyReason = ""
       return
     }
     if unrestrictedLiveMode {
+      let preflight = eligibility()
+      if preflight.isHighStakes {
+        blockedSources.insert(sourceKey)
+        selectedTier = .blockedHighStakes
+        safetyReason = preflight.reason
+        activeClip = nil
+        isPlaying = false
+        return
+      }
       if !safetyReason.isEmpty && (selectedTier == .blockedHighStakes || selectedTier == .captionOnly) {
         return
       }
@@ -695,8 +877,9 @@ public struct ReadyClauseClip: Equatable, Sendable {
       writtenScript: incoming.writtenScript,
       leftPalmScale: incoming.leftPalmScale,
       rightPalmScale: incoming.rightPalmScale,
-      frames: [anchor],
-      source: incoming.source)
+      frames: [MotionRefiner.rebaseHands(anchor, from: cur, leftScale: incoming.leftPalmScale,
+                                        rightScale: incoming.rightPalmScale)],
+      source: incoming.source, origin: incoming.origin)
     return MotionRefiner.composeWithCoArticulation(
       [lead, incoming],
       bridgeFrames: bridgeFrames,
@@ -733,6 +916,15 @@ public struct ReadyClauseClip: Equatable, Sendable {
         activeClip = nil
         selectedTier = .neuralBiLM
         playbackProgress = 0
+        isPlaying = false
+        return
+      }
+      let preflight = eligibility()
+      if preflight.isHighStakes {
+        blockedSources.insert(sourceKey)
+        selectedTier = .blockedHighStakes
+        safetyReason = preflight.reason
+        activeClip = nil
         isPlaying = false
         return
       }
@@ -803,17 +995,20 @@ public struct ReadyClauseClip: Equatable, Sendable {
     defer { if generation == ticket && !Task.isCancelled { isGeneratingNeural = false } }
     do {
       if try await tryMotionV3Synthesis(
-        clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage, unrestricted: true)
+        clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage)
       {
         settled = .init(generation: ticket, offline: false)
         return
       }
       let steps = Self.adaptiveSignSteps(for: clauses[0])
       let r = try await bridge.generateNeuralSlg(
-        serverURL: serverURL, text: clauses[0], signLanguage: signLanguage,
-        writtenScript: writtenScript, nmmTags: [], unrestricted: true, maxSignSteps: steps)
+        serverURL: serverURL, text: clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage,
+        writtenScript: writtenScript, nmmTags: [], maxSignSteps: steps)
       guard generation == ticket, !Task.isCancelled else { return }
-      if let clip = r.clip {
+      if r.isHighStakes || r.status == "blocked_high_stakes" {
+        blockedSources.insert(sourceKey)
+        render()
+      } else if let clip = r.clip {
         let smoothed = MotionRefiner.smoothClip(clip)
         neural = .init(generation: ticket, clip: smoothed)
         settled = .init(generation: ticket, offline: false)
@@ -842,7 +1037,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
       guard generation == ticket, !Task.isCancelled else { return }
       plan = result
       llmSuggestion = result.llmSuggestion
-      nmmTags = result.nmmTags
+      nmmTags = result.nmmTags.map(SafetyGuardrail.normalizeTag)
       fingerspellingSpans = result.fingerspellingSpans
       // Keep the server's decision even when an editor supplied a different display caption.
       let raw = SafetyGuardrail.evaluateSourceAndCaptionEligibility(
@@ -894,7 +1089,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
     let wasAvailable = canStreamV3
     motionV3Status = result
     if UserDefaults.standard.object(forKey: "OpenDeaf.preferV3MotionStream") == nil {
-      preferV3MotionStream = result?.v3ModelReady == true
+      preferV3MotionStream = result?.canSynthesize == true || result?.v3ModelReady == true
     }
     return !wasAvailable && canStreamV3 && !isRecordingMic && liveWorkerTask == nil
       && activeClauseSequence == nil && !isMotionV3Preview
@@ -974,7 +1169,9 @@ public struct ReadyClauseClip: Equatable, Sendable {
     liveFlushTask = nil
     liveWorkerTask?.cancel()
     liveWorkerTask = nil
-    resumeLivePlaybackWaiter()
+    if let playbackGeneration {
+      finishPlayback(generation: playbackGeneration, reason: .cancelled)
+    }
     pendingClauses.removeAll()
     readyClips.removeAll()
     committedTranscript = ""
@@ -1116,7 +1313,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
   }
 
   private func ensureLiveConsumerRunning() {
-    if liveWorkerTask != nil { return }
+    guard liveWorkerTask == nil, selectedTab == .signStage else { return }
     guard !pendingClauses.isEmpty else {
       if readyClips.isEmpty && !isGeneratingNeural {
         if case .failed = liveQueueState { return }
@@ -1145,7 +1342,7 @@ public struct ReadyClauseClip: Equatable, Sendable {
           self.liveWorkerTask = nil
         }
       }
-      while !Task.isCancelled && self.liveSessionID == session {
+      while !Task.isCancelled && self.liveSessionID == session && self.selectedTab == .signStage {
         if self.readyClips.count >= Self.maxReadyQueueCapacity {
           self.liveQueueState = .pausedAtCapacity
           self.isGeneratingNeural = false
@@ -1155,32 +1352,48 @@ public struct ReadyClauseClip: Equatable, Sendable {
           if case .failed = self.liveQueueState {} else { self.liveQueueState = .idle }
           return
         }
-        let clause = self.pendingClauses.removeFirst()
-        guard clause.sessionID == self.liveSessionID else { continue }
+        let clause = self.pendingClauses[0]
+        guard clause.sessionID == self.liveSessionID else {
+          self.pendingClauses.removeFirst()
+          continue
+        }
         if !self.replaceActiveOnNextLiveClip,
-          self.canStreamV3 || self.activeMotionV3Chunk != nil
+          self.canStreamV3 || self.activeMotionV3 != nil
         {
           await self.waitForLivePlayback()
-          guard !Task.isCancelled, self.liveSessionID == session else { return }
+          guard !Task.isCancelled, self.liveSessionID == session, self.selectedTab == .signStage else { return }
+        }
+        let preflight = SafetyGuardrail.evaluateNeuralSlgEligibility(text: clause.text, signLanguage: lang)
+        if preflight.isHighStakes {
+          self.removePendingClause(clause)
+          self.clearActiveMotionV3()
+          self.activeClip = nil
+          self.isPlaying = false
+          self.selectedTier = .blockedHighStakes
+          self.safetyReason = preflight.reason
+          continue
         }
         self.isGeneratingNeural = true
         self.liveQueueState = .running
         do {
           let handled = try await self.tryMotionV3Synthesis(
-            clause.text, signLanguage: lang == .family ? .hksl : lang, unrestricted: true
+            clause.text, signLanguage: lang == .family ? .hksl : lang
           ) {
+            self.removePendingClause(clause)
             self.replaceActiveOnNextLiveClip = false
             self.activeClauseSequence = clause.sequence
           }
           if handled {
+            self.removePendingClause(clause)
             self.isGeneratingNeural = false
             continue
           }
           let steps = Self.adaptiveSignSteps(for: clause.text)
           let r = try await self.bridge.generateNeuralSlg(
-            serverURL: server, text: clause.text, signLanguage: lang,
-            writtenScript: script, nmmTags: [], unrestricted: true, maxSignSteps: steps)
+            serverURL: server, text: clause.text, signLanguage: lang == .family ? .hksl : lang,
+            writtenScript: script, nmmTags: [], maxSignSteps: steps)
           guard !Task.isCancelled, clause.sessionID == self.liveSessionID else { return }
+          self.removePendingClause(clause)
           guard let rawClip = r.clip else {
             let msg = r.message ?? "Empty neural clip"
             self.liveQueueState = .failed(sequence: clause.sequence, message: msg)
@@ -1191,10 +1404,15 @@ public struct ReadyClauseClip: Equatable, Sendable {
           let item = ReadyClauseClip(
             sessionID: clause.sessionID, sequence: clause.sequence, text: clause.text, clip: smoothed)
           self.deliverReadyClauseClip(item)
+        } catch is CancellationError {
+          return
         } catch {
           guard !Task.isCancelled, clause.sessionID == self.liveSessionID else { return }
           self.liveQueueState = .failed(sequence: clause.sequence, message: error.localizedDescription)
           self.statusBanner = "Clause #\(clause.sequence) failed: \(error.localizedDescription)"
+          // A pre-acceptance failure parks the FIFO head. An accepted clause has already
+          // been removed and may not be synthesized again under a new stream UUID.
+          if self.pendingClauses.first == clause { return }
         }
       }
     }
@@ -1242,16 +1460,31 @@ public struct ReadyClauseClip: Equatable, Sendable {
     await liveWorkerTask?.value
   }
 
-  private func waitForLivePlayback() async {
-    guard activeClauseSequence != nil, activeMotionV3Chunk != nil || activeClip != nil,
-      isPlaying || playbackProgress < 0.999
-    else { return }
-    await withCheckedContinuation { livePlaybackWaiter = $0 }
+  private func removePendingClause(_ clause: PendingClause) {
+    if pendingClauses.first == clause { pendingClauses.removeFirst() }
   }
 
-  private func resumeLivePlaybackWaiter() {
-    livePlaybackWaiter?.resume()
-    livePlaybackWaiter = nil
+  private func waitForLivePlayback() async {
+    guard activeClauseSequence != nil, activeMotionV3 != nil || activeClip != nil,
+      isPlaying || playbackProgress < 0.999
+    else { return }
+    let generation = activeMotionV3?.generation ?? beginPlayback()
+    await waitForPlayback(generation: generation)
+  }
+
+  func waitForPlayback(generation: UUID) async {
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        guard playbackGeneration == generation, playbackFinishReason == nil, !Task.isCancelled else {
+          continuation.resume()
+          return
+        }
+        precondition(livePlaybackWaiter == nil)
+        livePlaybackWaiter = continuation
+      }
+    } onCancel: {
+      Task { @MainActor in self.finishPlayback(generation: generation, reason: .cancelled) }
+    }
   }
 
   private func advanceLiveQueueIfNeeded() {

@@ -32,41 +32,94 @@ public enum MotionRefiner {
       return .init(
         id: id, fps: first.fps, signLanguage: signLanguage, writtenScript: writtenScript,
         leftPalmScale: first.leftPalmScale, rightPalmScale: first.rightPalmScale,
-        frames: first.frames, source: source)
+        frames: first.frames, source: source, origin: first.origin)
     }
 
     var merged = [PoseFrame]()
     let count = max(0, bridgeFrames)
 
     for (idx, clip) in nonEmpty.enumerated() {
-      if idx > 0, let a = merged.last, let b = clip.frames.first,
+      let frames = clip.frames.map { rebaseHands($0, from: clip, leftScale: first.leftPalmScale, rightScale: first.rightPalmScale) }
+      if idx > 0, let a = merged.last, let b = frames.first,
         a.features.count == 356, b.features.count == 356, count > 0
       {
         for step in 1...count {
           let t = Float(step) / Float(count + 1)
           let s = minimumJerk(t)
-          merged.append(blendFrames(a: a, b: b, t: s))
+          merged.append(CanonicalPoseMath.blend(a, b, fraction: s))
         }
       }
-      merged.append(contentsOf: clip.frames)
+      merged.append(contentsOf: frames)
     }
 
+    for index in merged.indices {
+      merged[index].timestampSeconds = Double(index) / first.fps
+      let previous = index > 0 ? merged[index - 1] : nil
+      merged[index] = recomputeVelocities(merged[index], previous: previous, fps: first.fps)
+    }
     return .init(
       id: id, fps: first.fps, signLanguage: signLanguage, writtenScript: writtenScript,
       leftPalmScale: first.leftPalmScale, rightPalmScale: first.rightPalmScale,
-      frames: merged, source: source)
+      frames: merged, source: source, origin: source == "illustrative-starter" ? .diagnostic : .generated)
+  }
+
+  static func rebaseHands(_ frame: PoseFrame, from clip: CanonicalClip,
+                          leftScale: Float, rightScale: Float) -> PoseFrame {
+    guard frame.features.count == 356 else { return frame }
+    var result = frame
+    for (start, oldScale, newScale) in [(78, clip.leftPalmScale, leftScale), (180, clip.rightPalmScale, rightScale)] {
+      guard oldScale.isFinite, newScale.isFinite, oldScale > 0, newScale > 0, oldScale != newScale else { continue }
+      let factor = oldScale / newScale
+      for offset in (start + 6)..<(start + 81) { result.features[offset] *= factor }
+      for offset in (start + 84)..<(start + 102) { result.features[offset] *= factor }
+    }
+    return result
+  }
+
+  /// Pose v1 velocities are deltas per canonical tick. Normalize elapsed time to the clip tick.
+  static func recomputeVelocities(_ frame: PoseFrame, previous: PoseFrame?, fps: Double) -> PoseFrame {
+    guard frame.features.count == 356 else { return frame }
+    let before = previous?.features.count == 356 ? previous : nil
+    var result = frame
+    let tickDelta: Float
+    if let timestamp = frame.timestampSeconds, let previousTimestamp = before?.timestampSeconds {
+      tickDelta = Float((timestamp - previousTimestamp) * fps)
+    } else {
+      tickDelta = 1
+    }
+    func delta(position: Int, target: Int, supported: Bool = true) {
+      guard let before, supported, tickDelta.isFinite, tickDelta > 0,
+        CanonicalPoseMath.supports(position, in: frame), CanonicalPoseMath.supports(position, in: before) else {
+        result.features[target] = 0
+        return
+      }
+      result.features[target] = (frame.features[position] - before.features[position]) / tickDelta
+    }
+    for index in 0..<39 { delta(position: index, target: 39 + index) }
+    for side in 0..<2 {
+      let start = 78 + 102 * side
+      for (index, joint) in CanonicalPoseMath.handVelocityJoints.enumerated() {
+        let position = joint == 0 ? 30 + 3 * side : start + 6 + 3 * (joint - 1)
+        let target = start + 81 + 3 * index
+        let supported = before.map {
+          CanonicalPoseMath.supports(target, in: frame) && CanonicalPoseMath.supports(target, in: $0)
+        } ?? false
+        for axis in 0..<3 { delta(position: position + axis, target: target + axis, supported: supported) }
+      }
+    }
+    for index in 0..<6 { delta(position: 282 + index, target: 288 + index) }
+    return result
   }
 
   /// Applies a 1-Euro velocity-adaptive low-pass filter over body joints and head/palm rotations
   /// so neural predictions hold steadily without damping crisp signing strokes.
   public static func smoothClip(_ clip: CanonicalClip) -> CanonicalClip {
-    guard clip.frames.count >= 3, clip.fps.isFinite, clip.fps > 0 else { return clip }
-    let dt = Float(1.0 / clip.fps)
+    guard !clip.frames.isEmpty, clip.fps.isFinite, clip.fps > 0 else { return clip }
     let minCutoff: Float = 2.6
     let beta: Float = 0.045
     let dCutoff: Float = 1.0
 
-    func alpha(_ cutoff: Float) -> Float {
+    func alpha(_ cutoff: Float, dt: Float) -> Float {
       let tau = 1.0 / (2.0 * Float.pi * max(0.01, cutoff))
       return 1.0 / (1.0 + tau / max(1e-4, dt))
     }
@@ -76,32 +129,30 @@ public enum MotionRefiner {
       return clip
     }
     var prevDeriv = [Float](repeating: 0, count: 39)
-    let aDeriv = alpha(dCutoff)
-
     for idx in 1..<out.count {
       var cur = out[idx]
       guard cur.features.count == 356, cur.features.allSatisfy(\.isFinite) else { continue }
       var next = cur.features
+      let dt = Float((cur.timestampSeconds ?? Double(idx) / clip.fps)
+        - (prev.timestampSeconds ?? Double(idx - 1) / clip.fps))
+      let aDeriv = alpha(dCutoff, dt: dt)
 
       // 1-Euro filter on the 13 body xyz coordinates (indices 0..<39).
       for j in 0..<39 {
+        guard dt.isFinite, dt > 0, CanonicalPoseMath.supports(j, in: cur),
+          CanonicalPoseMath.supports(j, in: prev) else { prevDeriv[j] = 0; continue }
         let raw = cur.features[j]
         let dx = (raw - prev.features[j]) / dt
         prevDeriv[j] = prevDeriv[j] + (dx - prevDeriv[j]) * aDeriv
         let cutoff = minCutoff + beta * abs(prevDeriv[j])
-        let a = alpha(cutoff)
+        let a = alpha(cutoff, dt: dt)
         next[j] = prev.features[j] + (raw - prev.features[j]) * a
       }
 
       // Smooth rot6d frames on head & active hands via quaternion slerp.
       for start in [78, 180, 282] {
-        let active: Bool
-        switch start {
-        case 78: active = prev.hasLeftHand && cur.hasLeftHand
-        case 180: active = prev.hasRightHand && cur.hasRightHand
-        default: active = true
-        }
-        guard active else { continue }
+        guard CanonicalPoseMath.supports(start, in: prev), CanonicalPoseMath.supports(start, in: cur)
+        else { continue }
         let qa = simd_quatf(CanonicalPoseMath.basis(features: prev.features, offset: start))
         let qb = simd_quatf(CanonicalPoseMath.basis(features: cur.features, offset: start))
         // Guard against sudden >110° single-frame palm/head flip noise by damping large jumps.
@@ -118,7 +169,9 @@ public enum MotionRefiner {
     }
 
     var updated = clip
-    updated.frames = out
+    updated.frames = out.enumerated().map { index, frame in
+      recomputeVelocities(frame, previous: index > 0 ? out[index - 1] : nil, fps: clip.fps)
+    }
     return updated
   }
 
@@ -434,7 +487,7 @@ public enum MotionRefiner {
     result.reserveCapacity(arkitBlendshapeNames.count)
     for (i, name) in arkitBlendshapeNames.enumerated() {
       let v = frame.features[294 + i]
-      if v.isFinite && v > 0.001 {
+      if v.isFinite && CanonicalPoseMath.supports(294 + i, in: frame) {
         result[name] = min(1, max(0, v))
       }
     }
@@ -466,24 +519,4 @@ public enum MotionRefiner {
     return [wrist] + (1..<21).map { wrist + (joints[$0] - wrist) * gain }
   }
 
-  private static func blendFrames(a: PoseFrame, b: PoseFrame, t: Float) -> PoseFrame {
-    var base = t < 0.5 ? a : b
-    var f = zip(a.features, b.features).map { $0 + ($1 - $0) * t }
-    for start in [78, 180, 282] {
-      if (start == 78 && !(a.hasLeftHand && b.hasLeftHand))
-        || (start == 180 && !(a.hasRightHand && b.hasRightHand))
-      {
-        let r = start..<start + 102
-        f.replaceSubrange(r, with: base.features[r])
-      } else {
-        let qa = simd_quatf(CanonicalPoseMath.basis(features: a.features, offset: start))
-        let qb = simd_quatf(CanonicalPoseMath.basis(features: b.features, offset: start))
-        let m = simd_float3x3(simd_slerp(qa, qb, t))
-        CanonicalPoseMath.put(m.columns.0, &f, start)
-        CanonicalPoseMath.put(m.columns.1, &f, start + 3)
-      }
-    }
-    base.features = f
-    return base
-  }
 }

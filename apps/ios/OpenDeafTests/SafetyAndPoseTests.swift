@@ -52,10 +52,35 @@ final class SafetyAndPoseTests: XCTestCase {
         SafetyGuardrail.evaluateNeuralSlgEligibility(text: text, signLanguage: .hksl).isHighStakes,
         text)
     }
-    XCTAssertTrue(
-      SafetyGuardrail.evaluateNeuralSlgEligibility(
-        text: "hello", signLanguage: .asl, nmmTags: ["[HEADSHAKE_NEG]"]
-      ).isHighStakes)
+    for tag in ["[HEADSHAKE_NEG]", "[NEG_HEADSHAKE]"] {
+      XCTAssertEqual(SafetyGuardrail.normalizeTag(tag), "[HEADSHAKE_NEG]")
+      for (text, language) in [
+        ("hello", SignLanguage.asl),
+        ("I don't drink water", .asl),
+        ("I don't drink water. Hello!", .asl),
+        ("我唔飲水", .hksl),
+        ("爸爸唔飲水", .hksl),
+      ] {
+        XCTAssertTrue(SafetyGuardrail.evaluateNeuralSlgEligibility(
+          text: text, signLanguage: language, nmmTags: [tag]).eligible, text)
+      }
+      for (text, language) in [
+        ("Don't drink water", SignLanguage.asl),
+        ("You don't drink water", .asl),
+        ("唔好飲水", .hksl),
+      ] {
+        XCTAssertTrue(SafetyGuardrail.evaluateNeuralSlgEligibility(
+          text: text, signLanguage: language, nmmTags: [tag]).isHighStakes, text)
+      }
+      let secondPersonCjk = SafetyGuardrail.evaluateNeuralSlgEligibility(
+        text: "你唔飲水", signLanguage: .hksl, nmmTags: [tag])
+      XCTAssertFalse(secondPersonCjk.eligible)
+      XCTAssertEqual(secondPersonCjk.status, "caption_only")
+    }
+    XCTAssertTrue(SafetyGuardrail.evaluateSourceAndCaptionEligibility(
+      text: "I don't drink water", caption: "Don't drink water", signLanguage: .asl).isHighStakes)
+    XCTAssertTrue(SafetyGuardrail.evaluateNeuralSlgEligibility(
+      text: "I don't take five milligrams", signLanguage: .asl).isHighStakes)
     XCTAssertEqual(
       SafetyGuardrail.evaluateNeuralSlgEligibility(text: "hello", signLanguage: .family).status,
       "unsupported_language")
@@ -127,6 +152,7 @@ private final class BridgeFixture: URLProtocol {
   static var recordedSlgTexts: [String] = []
   static var recordedSlgMaxSteps: [Int] = []
   static var slgDelayNs: UInt64 = 0
+  static var advertisesColdMotion = false
 
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -146,6 +172,13 @@ private final class BridgeFixture: URLProtocol {
         "status": "ok", "neural_backend": "opendeaf-bilm",
         "neural_supported_sign_languages": ["asl", "hksl"],
         "neural_max_text_tokens": 47, "neural_max_slt_frames": 600,
+      ]
+    case "/api/v3/status" where Self.advertisesColdMotion:
+      response = [
+        "schema_id": MotionWireV3.schemaID, "rig_id": MotionWireV3.rigID,
+        "rig_hash": MotionWireV3.rigHash, "fps": 30, "v3_model_ready": false,
+        "model_state": "configured_cold", "can_synthesize": true, "available_samples": [],
+        "capabilities": ["incremental_commits_v1"],
       ]
     case "/api/plan-sign": response = plan
     case "/api/neural-slg":
@@ -413,16 +446,17 @@ extension SafetyAndPoseTests {
     let upperUUID = #"{"type":"start","schema_id":"opendeaf.motion.v3","stream_id":"00112233-4455-4677-8899-AABBCCDDEEFF","metadata_revision":0,"rig_id":"opensign.vrm55.v1","rig_hash":"b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de","fps":30,"t0_us":0}"#
     XCTAssertThrowsError(try MotionWireV3.decodeControlMessage(Data(upperUUID.utf8)))
 
-    // 50/50 forearm twist split exact invariance: lower' * hand' == lower * hand
+    // Redistributing the tracked twist preserves lower' × hand' == lower × hand.
     let qLower = simd_quatf(angle: 1.1, axis: simd_normalize(SIMD3<Float>(0.2, -0.9, 0.3)))
     let qHand = simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(1, 0, 0))
-    let split = MotionWireV3.splitForearmTwist(lower: qLower, hand: qHand, alpha: 0.5)
+    var tracker = MotionWireV3.ForearmTwistTracker()
+    let angle = tracker.observe(qHand, owner: .renderer)
+    let split = MotionWireV3.redistributeForearmTwist(lower: qLower, hand: qHand, angle: angle)
     let orig = simd_normalize(qLower * qHand)
     let composed = simd_normalize(split.lower * split.hand)
     XCTAssertEqual(abs(simd_dot(orig.vector, composed.vector)), 1.0, accuracy: 1e-5)
-    // Hand carries half the 90 deg twist (45 deg)
-    let handAngleDeg = 2 * acos(min(1, abs(split.hand.real))) * 180 / .pi
-    XCTAssertEqual(handAngleDeg, 45.0, accuracy: 0.05)
+    let handAngle: Float = 2 * acos(min(1, abs(split.hand.real)))
+    XCTAssertEqual(handAngle * 180 / Float.pi, 45.1122, accuracy: 0.01)
 
     // Dynamic 45° -> 36.87° thumb calibration (+8.1301°)
     let thumbCal = MotionWireV3.thumbCalibrationQuaternion(
@@ -431,7 +465,7 @@ extension SafetyAndPoseTests {
     XCTAssertEqual(calDeg, 8.1301, accuracy: 0.02)
 
     // Missing jaw fallback + tri-state contact decoding
-    let jawQ = simd_quatf(angle: 0.24435, axis: SIMD3<Float>(1, 0, 0))
+    let jawQ = simd_quatf(angle: 0.125, axis: SIMD3<Float>(1, 0, 0))
     let jawW = MotionWireV3.jawFallbackWeights(from: jawQ)
     XCTAssertEqual(jawW.jawOpen, 0.5, accuracy: 0.01)
     XCTAssertEqual(MotionWireV3.contactState(word: 0x2501, channel: 0), true)
@@ -533,14 +567,26 @@ extension SafetyAndPoseTests {
       CanonicalPoseMath.interpolatePose(clip: cur, timeMs: 0.4 * cur.durationSeconds * 1000))
     let bridgedMid = AppViewModel.bridgeClip(
       from: cur, atProgress: 0.4, naturalCompletion: false, to: incoming, bridgeFrames: 6)
-    XCTAssertEqual(bridgedMid.frames.first?.features, expectedMid.features)
+    let bridgedMidPose = try XCTUnwrap(bridgedMid.frames.first.flatMap {
+      CanonicalPoseMath.rigPose(frame: $0, clip: bridgedMid)
+    })
+    let expectedMidPose = try XCTUnwrap(CanonicalPoseMath.rigPose(frame: expectedMid, clip: cur))
+    XCTAssertLessThan(simd_distance(try XCTUnwrap(bridgedMidPose.left?[8]),
+                                    try XCTUnwrap(expectedMidPose.left?[8])), 1e-6)
     XCTAssertEqual(bridgedMid.fps, 30)
     XCTAssertEqual(bridgedMid.leftPalmScale, 0.29, accuracy: 1e-6)
     XCTAssertEqual(bridgedMid.rightPalmScale, 0.31, accuracy: 1e-6)
 
     let bridgedTail = AppViewModel.bridgeClip(
       from: cur, atProgress: 1.0, naturalCompletion: true, to: incoming, bridgeFrames: 6)
-    XCTAssertEqual(bridgedTail.frames.first?.features, cur.frames.last?.features)
+    let bridgedTailPose = try XCTUnwrap(bridgedTail.frames.first.flatMap {
+      CanonicalPoseMath.rigPose(frame: $0, clip: bridgedTail)
+    })
+    let expectedTailPose = try XCTUnwrap(cur.frames.last.flatMap {
+      CanonicalPoseMath.rigPose(frame: $0, clip: cur)
+    })
+    XCTAssertLessThan(simd_distance(try XCTUnwrap(bridgedTailPose.right?[8]),
+                                    try XCTUnwrap(expectedTailPose.right?[8])), 1e-6)
 
     // 3. Lossless FIFO queue with fake bridge: 10 clauses play in order 1..10, backpressure pauses at 8,
     //    never skips at 92-99% progress, pause != completion, same-length ASR revision & double-stop safe!
@@ -646,5 +692,387 @@ extension SafetyAndPoseTests {
       XCTAssertLessThan(abs(q.imag.x), 1e-4, "PIP/DIP wire index \(hingeIdx) leaked axial twist")
       XCTAssertLessThan(abs(q.imag.y), 1e-4, "PIP/DIP wire index \(hingeIdx) leaked lateral splay")
     }
+  }
+}
+
+extension SafetyAndPoseTests {
+  private func provenance(stream: UUID, revision: UInt32 = 0, intent: Bool = true,
+                          relation: String = "contact", lineage: String = "sample") throws -> MotionWireV3.ProvenanceMessage {
+    let json = """
+      {"type":"provenance","schema_id":"opendeaf.provenance.v1",
+       "stream_id":"\(stream.uuidString.lowercased())","metadata_revision":\(revision),
+       "stream_kind":"diagnostic_sample","sample_fallback":false,"root_axis_support":[true,true,false],
+       "per_eye_source":["native_arkit","unobserved"],"forearm_twist_owner":["producer","renderer"],
+       "source_jaw_encoding":"scalar_derived","source_jaw_gain_rad":0.25,"calibration_version":"legacy_valid_v1",
+       "controls_applied":[],"pinch_intent_active":[\(intent),false],"thumb_index_relation":["\(relation)","unknown"],
+       "lineage":"\(lineage)","source_id":"fixture","measurement_support":"derived"}
+      """
+    guard case .provenance(let snapshot) = try MotionWireV3.decodeControlMessage(Data(json.utf8)) else {
+      throw MotionWireV3.WireError.invalidControlMessage
+    }
+    return snapshot
+  }
+
+  private func packet(stream: UUID, first: UInt32, revision: UInt32 = 0, count: Int,
+                      final: Bool = false, frame: MotionWireV3.Frame = .init()) throws -> MotionWireV3.RawChunk {
+    let bytes = try MotionWireV3.encodeChunk(.init(
+      streamID: stream, firstFrameIndex: first, metadataRevision: revision, final: final,
+      frames: .init(repeating: frame, count: count)))
+    return try MotionWireV3.RawChunk(bytes)
+  }
+
+  @MainActor
+  func testMotionLedgerSlabReplayAndFinalBoundary() throws {
+    let id = UUID()
+    let ledger = try MotionStreamLedger(start: .init(streamID: id, t0Us: 1_700_000_000_012_345),
+                                        requiresProvenance: true)
+    let first = try packet(stream: id, first: 0, count: 1)
+    XCTAssertThrowsError(try ledger.commit(first))
+    let revision0 = try provenance(stream: id)
+    let revision1 = try provenance(stream: id, revision: 1)
+    XCTAssertEqual(try MotionWireV3.decodeControlMessage(
+      MotionWireV3.encodeControlMessage(.provenance(revision0))), .provenance(revision0))
+    try ledger.register(revision0)
+    try ledger.register(revision1)
+    try ledger.register(.init(streamID: id, metadataRevision: 1, anchors: .init()))
+    let address = ledger.slabAddress
+    let final = try packet(stream: id, first: 8_998, revision: 1, count: 2, final: true)
+    try ledger.commit(final)
+    XCTAssertFalse(ledger.isComplete)
+    XCTAssertEqual(ledger.contiguousCount, 0)
+    for index in stride(from: 0, to: 8_998, by: 127) {
+      try ledger.commit(packet(stream: id, first: UInt32(index), count: min(127, 8_998 - index)))
+      XCTAssertEqual(ledger.slabAddress, address)
+    }
+    XCTAssertTrue(ledger.isComplete)
+    XCTAssertEqual(ledger.finalEnd, 9_000)
+    XCTAssertEqual(ledger.revision(at: 8_997), 0)
+    XCTAssertEqual(ledger.revision(at: 8_998), 1)
+    XCTAssertEqual(try MotionWireV3.frameTimeUs(t0Us: ledger.start.t0Us, frameIndex: 2),
+                   1_700_000_000_079_011)
+    XCTAssertNoThrow(try ledger.commit(final))
+    XCTAssertNoThrow(try ledger.commit(packet(stream: id, first: 9_000, revision: 1, count: 0, final: true)))
+    XCTAssertThrowsError(try ledger.commit(packet(stream: id, first: 8_999, revision: 1, count: 0, final: true)))
+    XCTAssertThrowsError(try ledger.commit(packet(stream: id, first: UInt32.max, count: 1)))
+    XCTAssertThrowsError(try ledger.commit(packet(stream: UUID(), first: 0, count: 1)))
+    XCTAssertThrowsError(try ledger.commit(packet(stream: id, first: 0, revision: 1, count: 1)))
+    XCTAssertThrowsError(try ledger.register(provenance(stream: id, lineage: "replaced")))
+    XCTAssertThrowsError(try ledger.register(MotionWireV3.LociMessage(
+      streamID: id, metadataRevision: 1, anchors: .init(locL: SIMD3(1, 0, 0)))))
+    let byteChanged = try packet(stream: id, first: 0, count: 1, frame: .init(root: SIMD3(-0.0, 0, 0)))
+    XCTAssertThrowsError(try ledger.commit(byteChanged))
+    ledger.evict(before: 9_000)
+    XCTAssertNil(ledger.frame(at: 0))
+    XCTAssertEqual(ledger.slabAddress, address)
+    XCTAssertNoThrow(try ledger.commit(first))
+    XCTAssertNoThrow(try ledger.commit(final))
+    XCTAssertThrowsError(try ledger.commit(byteChanged))
+    XCTAssertEqual(ledger.revision(at: 8_998), 1)
+  }
+
+  @MainActor
+  func testFourPlaybackWaiterExitsAndObsoleteGeneration() async throws {
+    let vm = AppViewModel(autoScheduleInitialPlan: false)
+    for reason: PlaybackFinishReason in [.vrmFailure, .stageDetached, .initialEntityUnavailable, .cleared,
+                                          .displayedEnd, .cancelled] {
+      vm.selectDiagnosticFixture(.openHands)
+      let generation = try XCTUnwrap(vm.activeMotionV3?.generation)
+      let done = expectation(description: "Waiter exits for \(reason)")
+      let waiter = Task { @MainActor in
+        await vm.waitForPlayback(generation: generation)
+        done.fulfill()
+      }
+      await Task.yield()
+      switch reason {
+      case .cleared:
+        vm.selectSignLanguage(.asl)
+      case .stageDetached:
+        vm.selectedTab = .settings
+      case .displayedEnd:
+        vm.playbackReady(generation: generation)
+        vm.playbackDisplayedEnd(generation: generation)
+      default:
+        vm.finishPlayback(generation: generation, reason: reason)
+      }
+      await fulfillment(of: [done], timeout: 2)
+      XCTAssertEqual(vm.playbackFinishReason, reason)
+      await vm.waitForPlayback(generation: generation)
+      let newer = vm.beginPlayback()
+      vm.finishPlayback(generation: generation, reason: .stageDetached)
+      XCTAssertEqual(vm.playbackGeneration, newer)
+      XCTAssertNil(vm.playbackFinishReason)
+      waiter.cancel()
+    }
+  }
+
+  func testForearmUnwrapSingularityAndFourFrameResync() {
+    func wrist(_ deg: Float, confidence r: Float = 1) -> simd_quatf {
+      let angle = deg * .pi / 360
+      return simd_quatf(ix: r * sin(angle), iy: sqrt(1 - r * r), iz: 0, r: r * cos(angle))
+    }
+    var tracker = MotionWireV3.ForearmTwistTracker()
+    let before = tracker.observe(wrist(179), owner: .renderer)
+    let after = tracker.observe(-wrist(181), owner: .renderer)
+    XCTAssertGreaterThan(after, before)
+    XCTAssertLessThan(after - before, 0.02)
+    XCTAssertEqual(tracker.observe(wrist(20, confidence: 0.01), owner: .renderer), after)
+    for angle: Float in [201, 221, 241, 261, 281] { _ = tracker.observe(wrist(angle), owner: .renderer) }
+    XCTAssertEqual(tracker.phase ?? 0, 281 * .pi / 180, accuracy: 1e-5)
+    XCTAssertEqual(tracker.appliedTwist, 100 * .pi / 180, accuracy: 1e-5)
+    XCTAssertEqual(tracker.observe(wrist(179), owner: .producer), 0)
+    XCTAssertNil(tracker.phase)
+    XCTAssertEqual(tracker.observe(wrist(0), owner: .renderer), 0)
+    for _ in 0..<2 { XCTAssertEqual(tracker.observe(wrist(175), owner: .renderer), 0) }
+    XCTAssertEqual(tracker.observe(wrist(0), owner: .renderer), 0)
+    for _ in 0..<3 { XCTAssertEqual(tracker.observe(wrist(175), owner: .renderer), 0) }
+    XCTAssertGreaterThan(tracker.observe(wrist(176), owner: .renderer), 1)
+    XCTAssertEqual(tracker.observe(wrist(176), owner: .none), 0)
+  }
+
+  @MainActor
+  func testListingEyesUnilateralBlinkSmileAndJawProfile() {
+    let torsion = simd_quatf(angle: 8 * .pi / 180, axis: SIMD3<Float>(0, 0, 1))
+    let direction = simd_normalize(SIMD3<Float>(0.40, 0.29, 0.86))
+    let inferred = MotionWireV3.eyeDelta(observed: nil, inferredDirection: direction)
+    XCTAssertEqual(inferred.imag.z, 0)
+    XCTAssertLessThan(simd_distance(inferred.act(SIMD3(0, 0, 1)), direction), 1e-6)
+    XCTAssertEqual(MotionWireV3.eyeDelta(observed: torsion, inferredDirection: direction).vector, torsion.vector)
+    for flags: UInt64 in 0...3 {
+      XCTAssertEqual(MotionWireV3.stageOwnsEyes(boneMask: flags << 22, faceMask: 0), flags != 0)
+      XCTAssertEqual(MotionWireV3.allowsSyntheticBlink(faceMask: flags << 8), flags == 0)
+    }
+    XCTAssertTrue(MotionWireV3.stageOwnsEyes(boneMask: 0, faceMask: 1 << 11))
+    XCTAssertEqual(VRMAvatarStageView.averageSmile(left: 0, right: 1), 0.5)
+    let rig = RigCapabilityManifest.bundled
+    XCTAssertFalse(rig.supportsTongueOut)
+    XCTAssertNotNil(RigCapabilityManifest.verified(digest: rig.assetSHA256, boundCount: 54, hasJaw: false))
+    XCTAssertNil(RigCapabilityManifest.verified(digest: rig.assetSHA256, boundCount: 55, hasJaw: true))
+    XCTAssertNil(RigCapabilityManifest.verified(digest: "teeth-only", boundCount: 55, hasJaw: true))
+  }
+
+  func testUnqualifiedASFistsAndLegacyPinchIntentGate() throws {
+    let wrist = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    let reference = MotionWireV3.canonicalFingerDelta(isLeft: true, isThumb: true, flex: 0.08, abd: 0.16, opp: 0.10)
+    for indexTip: SIMD3<Float> in [SIMD3(0.07, -0.006, 0.04), SIMD3(0.066, 0.004, 0.044)] {
+      var points = [SIMD3<Float>](repeating: .zero, count: 21)
+      for joint in 1...4 { points[joint] = SIMD3(Float(joint) * 0.016, 0, Float(joint) * 0.01) }
+      points[8] = indexTip
+      points[9] = SIMD3(0.08, 0, 0)
+      points[17] = SIMD3(0.07, 0, -0.03)
+      let result = MotionWireV3.extractAnatomicalFingerDeltas(points: points, isLeft: true, handDelta: wrist)
+      XCTAssertEqual(abs(simd_dot(try XCTUnwrap(result[25]).vector, reference.vector)), 1, accuracy: 1e-6)
+    }
+
+    let id = UUID()
+    let observed = UInt64(0x3f) << 25 | (1 << 9)
+    let neutral = [Float(0), 0, 0, 1]
+    let adjusted = simd_quatf(angle: 0.1, axis: SIMD3<Float>(1, 0, 0))
+    let entry = MotionWireV3.PinchCalibration(side: 0, reference: .init(repeating: neutral, count: 6),
+      corrected: [[adjusted.vector.x, 0, 0, adjusted.vector.w]] + .init(repeating: neutral, count: 5))
+    let supported = try provenance(stream: id)
+    for (mask, metadata, profile) in [
+      (observed, try provenance(stream: id, intent: false), "legacy_valid_v1"),
+      (observed, try provenance(stream: id, relation: "observed_separation"), "legacy_valid_v1"),
+      (observed & ~(1 << 29), supported, "legacy_valid_v1"),
+      (observed, supported, "openDeaf-rig-v2.0"),
+      (observed, supported, "legacy_valid_v1"),
+    ] {
+      var rotations = [simd_quatf](repeating: wrist, count: 55)
+      let frame = MotionWireV3.Frame(boneMask: mask)
+      MotionWireV3.retargetPinch(frame: frame, rotations: &rotations, side: 0, provenance: metadata,
+                               calibrationVersion: profile, calibration: [entry])
+      let enabled = metadata.allowsPinch(side: 0, boneMask: mask, destinationCalibration: profile)
+      XCTAssertEqual(rotations[25].imag.x, enabled ? adjusted.imag.x : 0, accuracy: 1e-6)
+      XCTAssertEqual(rotations[40].vector, wrist.vector)
+    }
+  }
+
+  func testRecorderProperBasisTimestampedSupportAndFilteredVelocity() throws {
+    for shoulder: PosePoint in [SIMD3(1, 0.1, 0), SIMD3(1, -1, 0), SIMD3(-1, 1, 0), SIMD3(-1, -1, 0)] {
+      let basis = try XCTUnwrap(VisionPoseCaptureMath.shoulderBasis(left: .zero, right: shoulder))
+      XCTAssertEqual(simd_determinant(basis), 1, accuracy: 1e-6)
+    }
+    let body = [MeasurementSupport](repeating: .measured, count: 13)
+    let hand = [MeasurementSupport](repeating: .measured, count: 21)
+    var a = PoseFrame(features: .init(repeating: 0, count: 356), hasRightHand: false, hasArkitFace: true,
+                      measurementSupport: .init(bodyJoints: body, leftHandJoints: hand,
+                        arkitFace: .init(repeating: .measured, count: 52)), timestampSeconds: 0)
+    let jaw = 294 + 24
+    XCTAssertEqual(MotionRefiner.arkitWeights(from: a)["jawOpen"], 0)
+    a.features[84] = 10
+    a.measurementSupport?.leftHandJoints[1] = .unknown
+    var b = a
+    b.timestampSeconds = 0.125
+    b.features[0] = 3
+    b.features[84] = 0
+    b.measurementSupport?.leftHandJoints[1] = .measured
+    let early = VisionPoseCaptureMath.resample(a, b, at: 1.0 / 24)
+    let late = VisionPoseCaptureMath.resample(a, b, at: 2.0 / 24)
+    XCTAssertEqual(early.features[84], 10)
+    XCTAssertEqual(late.features[84], 0)
+    XCTAssertEqual(late.measurementSupport?.leftHandJoints[1], .derived)
+    XCTAssertEqual(late.features[jaw], 0)
+    let refined = MotionRefiner.smoothClip(.init(id: "capture", signLanguage: "hksl", writtenScript: "zh-Hant-HK",
+                                                 frames: [a, early, late, b], origin: .capture))
+    XCTAssertEqual(refined.frames[2].features[39],
+                   refined.frames[2].features[0] - refined.frames[1].features[0], accuracy: 1e-5)
+    XCTAssertEqual(refined.origin, .capture)
+    let legacy = try JSONDecoder().decode(PoseFrame.self, from: Data(#"{"features":[0]}"#.utf8))
+    XCTAssertFalse(legacy.hasLeftHand)
+    XCTAssertNil(legacy.measurementSupport)
+  }
+}
+
+private actor ScriptedMotionSocket {
+  typealias Message = URLSessionWebSocketTask.Message
+  private var messages: [Message]
+  private(set) var reads = 0
+
+  init(_ messages: [Message]) { self.messages = messages }
+
+  func receive() throws -> Message {
+    reads += 1
+    guard !messages.isEmpty else { throw URLError(.networkConnectionLost) }
+    return messages.removeFirst()
+  }
+}
+
+private final class MotionSocketRequests: @unchecked Sendable {
+  private let lock = NSLock()
+  private var commands = [[String: String]]()
+  private var closeCount = 0
+
+  func recordCommand(_ command: String) -> Int {
+    let object = (try? JSONSerialization.jsonObject(with: Data(command.utf8))) as? [String: Any] ?? [:]
+    return lock.withLock {
+      commands.append(object.mapValues { String(describing: $0) })
+      return commands.count
+    }
+  }
+
+  func recordClose() { lock.withLock { closeCount += 1 } }
+
+  var snapshot: (commands: [[String: String]], closes: Int) {
+    lock.withLock { (commands, closeCount) }
+  }
+}
+
+extension SafetyAndPoseTests {
+  func testConsumerPacedMotionStreamAndCancellation() async throws {
+    let id = UUID()
+    let start = MotionWireV3.StartMessage(streamID: id, metadataRevision: 2, t0Us: 330_001)
+    let startBytes = try MotionWireV3.encodeControlMessage(.start(start))
+    let busy = #"{"type":"error","code":"v3_model_busy","message":"Retry shortly"}"#
+    let input = ScriptedMotionSocket([.string(String(decoding: startBytes, as: UTF8.self)), .string(busy)])
+    let observations = MotionSocketRequests()
+    let stream = MotionStream(command: #"{"type":"sample"}"#, send: { _ = observations.recordCommand($0) },
+                              receive: { try await input.receive() }, close: { observations.recordClose() })
+    var iterator = stream.makeAsyncIterator()
+    let beforePull = await input.reads
+    XCTAssertEqual(beforePull, 0)
+    guard case .start(let decoded) = try await iterator.next() else {
+      return XCTFail("Missing start event")
+    }
+    XCTAssertEqual(decoded, start)
+    try await Task.sleep(for: .milliseconds(25))
+    let afterPull = await input.reads
+    XCTAssertEqual(afterPull, 1)
+    XCTAssertEqual(observations.snapshot.commands.count, 1)
+    guard case .terminalError(let error) = try await iterator.next() else {
+      return XCTFail("Missing busy terminal event")
+    }
+    XCTAssertEqual(error.code, "v3_model_busy")
+    let end = try await iterator.next()
+    XCTAssertNil(end)
+    XCTAssertGreaterThanOrEqual(observations.snapshot.closes, 1)
+
+    let beganReceive = expectation(description: "Pending socket read")
+    let cancelled = MotionSocketRequests()
+    let waitingStream = MotionStream(command: "", send: { _ in }, receive: {
+      beganReceive.fulfill()
+      try await Task.sleep(for: .seconds(10))
+      throw URLError(.timedOut)
+    }, close: { cancelled.recordClose() })
+    let consumer = Task {
+      var iterator = waitingStream.makeAsyncIterator()
+      return try await iterator.next()
+    }
+    await fulfillment(of: [beganReceive], timeout: 2)
+    consumer.cancel()
+    do {
+      _ = try await consumer.value
+      XCTFail("Cancelled socket read produced an event")
+    } catch {
+      XCTAssertTrue(error is CancellationError)
+    }
+    XCTAssertGreaterThanOrEqual(cancelled.snapshot.closes, 1)
+  }
+
+  @MainActor
+  func testConfiguredColdAndPreStartBusyPreserveLiveFIFO() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [BridgeFixture.self]
+    let session = URLSession(configuration: config)
+    let requested = MotionSocketRequests()
+    let oldPreference = UserDefaults.standard.object(forKey: "OpenDeaf.preferV3MotionStream")
+    BridgeFixture.advertisesColdMotion = true
+    defer {
+      BridgeFixture.advertisesColdMotion = false
+      UserDefaults.standard.set(oldPreference, forKey: "OpenDeaf.preferV3MotionStream")
+      session.invalidateAndCancel()
+    }
+    let id = UUID()
+    let bytes = try MotionWireV3.encodeChunk(.init(streamID: id, firstFrameIndex: 0, metadataRevision: 0,
+                                                 final: true, frames: [.init()]))
+    let start = try MotionWireV3.encodeControlMessage(.start(.init(streamID: id, t0Us: 17)))
+    let bridge = BridgeClient(session: session) { _, command in
+      let attempt = requested.recordCommand(command)
+      let busy = #"{"type":"error","code":"v3_model_busy","message":"Retry shortly"}"#
+      let messages: [ScriptedMotionSocket.Message] = attempt == 1
+        ? [.string(busy)] : [.string(String(decoding: start, as: UTF8.self)), .data(bytes)]
+      let socket = ScriptedMotionSocket(messages)
+      return MotionStream(command: command, send: { _ in }, receive: { try await socket.receive() },
+                          close: { requested.recordClose() })
+    }
+    let vm = AppViewModel(bridge: bridge, autoScheduleInitialPlan: false)
+    vm.updateText("")
+    vm.setPreferV3MotionStream(true)
+    vm.updateServerURL("http://bridge.invalid")
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(3))
+    while vm.motionV3Status == nil && clock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(vm.motionV3Status?.v3ModelReady, false)
+    XCTAssertEqual(vm.motionV3Status?.configuredCold, true)
+    XCTAssertEqual(vm.motionV3Status?.canSynthesize, true)
+
+    let clauses = ["hello", "drink water", "eat dinner"]
+    for clause in clauses { vm.enqueueCommittedClause(clause) }
+    var played = [Int]()
+    for sequence in 1...3 {
+      let deadline = clock.now.advanced(by: .seconds(3))
+      while vm.activeClauseSequence != sequence || vm.activeMotionV3?.final != true {
+        guard clock.now < deadline else {
+          vm.selectSignLanguage(.asl)
+          return XCTFail("Clause \(sequence) did not finish committing")
+        }
+        if requested.snapshot.commands.count == 1 { XCTAssertEqual(vm.pendingClauseCount, 3) }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      let playback = try XCTUnwrap(vm.activeMotionV3)
+      XCTAssertEqual(playback.ledger.start.t0Us, 17)
+      played.append(sequence)
+      vm.playbackReady(generation: playback.generation)
+      vm.playbackDisplayedEnd(generation: playback.generation)
+    }
+    await vm.waitForLiveWorkerTurn()
+    let commands = requested.snapshot.commands
+    XCTAssertEqual(played, [1, 2, 3])
+    XCTAssertEqual(commands.compactMap { $0["text"] }, ["hello"] + clauses)
+    XCTAssertEqual(commands.first?["request_id"], commands.dropFirst().first?["request_id"])
+    XCTAssertNotNil(commands.first?["request_id"])
+    XCTAssertTrue(commands.allSatisfy { $0["unrestricted"] == nil })
+    XCTAssertEqual(vm.pendingClauseCount, 0)
   }
 }

@@ -31,34 +31,73 @@ public enum CanonicalPoseMath {
     let y = simd_normalize(residual)
     return simd_float3x3(columns: (x, y, simd_cross(x, y)))
   }
+  static let handVelocityJoints = [0, 4, 8, 12, 16, 20, 9]
+  static let handDistancePairs: [(Int, Int)] = {
+    let tips = Array(handVelocityJoints[1...5])
+    return tips.enumerated().flatMap { index, tip in tips.dropFirst(index + 1).map { (tip, $0) } }
+  }()
+
+  static func supports(_ feature: Int, in frame: PoseFrame) -> Bool {
+    let metadata = frame.measurementSupport
+    func joint(_ entries: [MeasurementSupport]?, _ index: Int) -> Bool {
+      guard let entries else { return metadata == nil }
+      return entries.indices.contains(index) && entries[index].isSupported
+    }
+    switch feature {
+    case 0..<78: return joint(metadata?.bodyJoints, (feature % 39) / 3)
+    case 78..<282:
+      let left = feature < 180
+      guard left ? frame.hasLeftHand : frame.hasRightHand else { return false }
+      let hand = left ? metadata?.leftHandJoints : metadata?.rightHandJoints
+      let offset = feature - (left ? 78 : 180)
+      if offset < 6 { return joint(hand, 0) && joint(hand, 9) }
+      if offset < 66 { return joint(hand, 1 + (offset - 6) / 3) }
+      if offset < 76 {
+        let pair = handDistancePairs[offset - 66]
+        return joint(hand, pair.0) && joint(hand, pair.1)
+      }
+      if offset < 81 {
+        return joint(hand, 5) && joint(hand, 17) && joint(hand, handVelocityJoints[offset - 75])
+      }
+      return joint(hand, handVelocityJoints[(offset - 81) / 3])
+    case 282..<294: return metadata?.head.isSupported ?? true
+    case 294..<346: return frame.hasArkitFace && joint(metadata?.arkitFace, feature - 294)
+    case 346..<356: return joint(metadata?.geometricFace, feature - 346)
+    default: return false
+    }
+  }
+
+  static func blend(_ a: PoseFrame, _ b: PoseFrame, fraction t: Float) -> PoseFrame {
+    if t <= 0 { return a }
+    if t >= 1 { return b }
+    var frame = t < 0.5 ? a : b
+    for index in frame.features.indices where supports(index, in: a) && supports(index, in: b) {
+      frame.features[index] = a.features[index] + (b.features[index] - a.features[index]) * t
+    }
+    for start in [78, 180, 282] where supports(start, in: a) && supports(start, in: b) {
+      let qa = simd_quatf(basis(features: a.features, offset: start))
+      let qb = simd_quatf(basis(features: b.features, offset: start))
+      let m = simd_float3x3(simd_slerp(qa, qb, t))
+      put(m.columns.0, &frame.features, start)
+      put(m.columns.1, &frame.features, start + 3)
+    }
+    if let start = a.timestampSeconds, let end = b.timestampSeconds {
+      frame.timestampSeconds = start + (end - start) * Double(t)
+    }
+    frame.measurementSupport = frame.measurementSupport?.derived()
+    return frame
+  }
+
   public static func interpolatePose(clip: CanonicalClip, timeMs: Double) -> PoseFrame? {
     guard !clip.frames.isEmpty, timeMs.isFinite, clip.fps.isFinite, clip.fps > 0 else { return nil }
     let pos = min(Double(clip.frames.count - 1), max(0, timeMs * clip.fps / 1000))
     let i = Int(pos)
-    let t = Float(pos - floor(pos))
     let a = clip.frames[i]
     let b = clip.frames[min(i + 1, clip.frames.count - 1)]
     guard a.features.count == 356, b.features.count == 356 else { return nil }
-    if t == 0 { return a }
-    var frame = t < 0.5 ? a : b
-    var f = zip(a.features, b.features).map { $0 + ($1 - $0) * t }
-    for start in [78, 180, 282] {
-      if (start == 78 && !(a.hasLeftHand && b.hasLeftHand))
-        || (start == 180 && !(a.hasRightHand && b.hasRightHand))
-      {
-        let r = start..<start + 102
-        f.replaceSubrange(r, with: frame.features[r])
-      } else {
-        let qa = simd_quatf(basis(features: a.features, offset: start))
-        let qb = simd_quatf(basis(features: b.features, offset: start))
-        let m = simd_float3x3(simd_slerp(qa, qb, t))
-        put(m.columns.0, &f, start)
-        put(m.columns.1, &f, start + 3)
-      }
-    }
-    frame.features = f
-    return frame
+    return blend(a, b, fraction: Float(pos - Double(i)))
   }
+
   public static func rigPose(frame: PoseFrame, clip: CanonicalClip) -> RigPoseSwift? {
     let f = frame.features
     guard f.count == 356, f.allSatisfy(\.isFinite) else { return nil }
@@ -77,7 +116,7 @@ public enum CanonicalPoseMath {
         }
     }
     func unit(_ n: Float) -> Float { min(1, max(0, n)) }
-    func ar(_ i: Int) -> Float { unit(f[294 + i]) }
+    func ar(_ i: Int) -> Float { supports(294 + i, in: frame) ? unit(f[294 + i]) : 0 }
     func g(_ i: Int) -> Float { unit(f[346 + i]) }
     let geo = f[346..<356].contains { abs($0) > 0.00001 }
     func brow(_ side: Int) -> Float {
@@ -184,6 +223,6 @@ public enum StarterClips {
     }
     return .init(
       id: "starter-" + name, signLanguage: "hksl", writtenScript: "zh-Hant-HK", frames: frames,
-      source: "illustrative-starter")
+      source: "illustrative-starter", origin: .diagnostic)
   }
 }
