@@ -2,10 +2,13 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
-  ARKIT_BLENDSHAPE_NAMES, MOTION_RIG_HASH, decodeMotionChunk, decodeMotionFrame,
+  ARKIT_BLENDSHAPE_NAMES, MOTION_RIG_HASH, PROVENANCE_SCHEMA_ID,
+  MotionRevisionRegistry, decodeMotionChunk, decodeMotionFrame,
   encodeMotionChunk, encodeMotionFrame, motionFrameTimeUs, motionQuaternionSlerp,
   decodeMotionControl, encodeMotionControl,
-  motionRotationMatrix, type MotionChunk, type MotionFrame,
+  decodeNegotiatedMotionControl, encodeNegotiatedMotionControl,
+  decodeProvenanceMessage, encodeProvenanceMessage,
+  motionRotationMatrix, type MotionChunk, type MotionFrame, type ProvenanceMessage,
 } from "../src/index.js";
 
 const spec = new URL("../../spec/motion-v3/", import.meta.url);
@@ -135,6 +138,8 @@ describe("motion control JSON", () => {
     { index: 0, changes: { stream_id: "00112233-4455-4677-8899-AABBCCDDEEFF" } },
     { index: 0, changes: { rig_hash: "0".repeat(64) } },
     { index: 0, changes: { fps: "30" } },
+    { index: 0, changes: { fps: 30.5 } },
+    { index: 0, changes: { fps: true } },
     { index: 0, changes: { t0_us: Number.MAX_SAFE_INTEGER + 1 } },
     { index: 1, changes: { metadata_revision: -1 } },
     { index: 1, changes: { source_span_ids: [""] } },
@@ -145,5 +150,76 @@ describe("motion control JSON", () => {
     const invalid = { ...controls[index], ...changes };
     expect(() => decodeMotionControl(JSON.stringify(invalid))).toThrow();
     expect(() => encodeMotionControl(invalid)).toThrow();
+  });
+
+  it("decodesNegotiatedProvenanceAndPreservesGoldenBytes", () => {
+    const prov0: ProvenanceMessage = {
+      type: "provenance",
+      schema_id: PROVENANCE_SCHEMA_ID,
+      stream_id: controls[0].stream_id,
+      metadata_revision: 0,
+      stream_kind: "generated_render",
+      sample_fallback: false,
+      root_axis_support: [true, true, true],
+      per_eye_source: ["derived_listing", "derived_listing"],
+      forearm_twist_owner: ["renderer", "renderer"],
+      source_jaw_encoding: "scalar_derived",
+      source_jaw_gain_rad: 0.25,
+      calibration_version: "opensign.vrm55.v1",
+      controls_applied: [],
+      pinch_intent_active: [false, false],
+      thumb_index_relation: ["unknown", "unknown"],
+    };
+    const encoded = encodeProvenanceMessage(prov0);
+    // Legacy discriminator rejects provenance_v1; negotiated discriminator accepts it.
+    expect(() => decodeMotionControl(encoded)).toThrow();
+    expect(decodeProvenanceMessage(encoded)).toEqual(prov0);
+    expect(decodeNegotiatedMotionControl(encoded)).toEqual(prov0);
+    expect(JSON.parse(encodeNegotiatedMotionControl(prov0))).toEqual(prov0);
+
+    // Rejects extra keys, non-boolean tuple values, negative gain, or invalid enums.
+    for (const bad of [
+      { ...prov0, extra: 1 },
+      { ...prov0, root_axis_support: [true, false] },
+      { ...prov0, pinch_intent_active: [1, 0] },
+      { ...prov0, source_jaw_gain_rad: -0.25 },
+      { ...prov0, stream_kind: "bogus" },
+      { ...prov0, thumb_index_relation: ["contact", "bogus"] },
+    ]) {
+      expect(() => decodeNegotiatedMotionControl(JSON.stringify(bad))).toThrow();
+    }
+
+    // Immutable revision registry preserves historical revision 0 alongside revision 1 and rejects conflicts.
+    const registry = new MotionRevisionRegistry();
+    const start = decodeNegotiatedMotionControl(JSON.stringify(controls[0]));
+    const loci0 = decodeNegotiatedMotionControl(JSON.stringify({ ...controls[1], metadata_revision: 0 }));
+    const loci1 = decodeNegotiatedMotionControl(JSON.stringify({ ...controls[2], metadata_revision: 1 }));
+    const prov1: ProvenanceMessage = {
+      ...prov0,
+      metadata_revision: 1,
+      stream_kind: "diagnostic_sample",
+      sample_fallback: true,
+      pinch_intent_active: [true, true],
+      thumb_index_relation: ["contact", "contact"],
+    };
+    registry.record(start);
+    registry.record(loci0);
+    registry.record(prov0);
+    registry.record(loci1);
+    registry.record(prov1);
+    // Idempotent replay passes.
+    registry.record(prov0);
+    expect(registry.getProvenance(controls[0].stream_id, 0)?.sample_fallback).toBe(false);
+    expect(registry.getProvenance(controls[0].stream_id, 1)?.sample_fallback).toBe(true);
+    expect(registry.getLoci(controls[0].stream_id, 0)).toEqual(loci0);
+    expect(registry.getLoci(controls[0].stream_id, 1)).toEqual(loci1);
+    // Conflicting replay fails closed.
+    expect(() => registry.record({ ...prov0, sample_fallback: true })).toThrow();
+
+    // All valid golden OD3M chunks remain 100% byte-identical.
+    for (const name of validNames) {
+      const raw = read(name + ".od3m");
+      expect(encodeMotionChunk(decodeMotionChunk(raw))).toEqual(raw);
+    }
   });
 });

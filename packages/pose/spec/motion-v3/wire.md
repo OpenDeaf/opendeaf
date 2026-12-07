@@ -158,12 +158,34 @@ or re-encoding a frame. Producers can write zero for an unknown value bit.
 For example, `0x2501` marks left face contact, observed separation from the
 opposite palm on the left and from the torso on the right, and five unknowns.
 
+The 16-bit v3 contact word does **not** encode thumb–index pinch contact or
+separation. Do not overload `L_own_palm` (`bit 3 / 11`) or `R_own_palm`
+(`bit 7 / 15`) to carry thumb–index pinch intent. Explicit per-side pinch
+intent and thumb–index relation live in the negotiated `opendeaf.provenance.v1`
+control message below.
+
+## Capability discovery and negotiated controls
+
+Clients discover server capabilities without triggering a cold checkpoint load
+via `GET /api/v3/status`, which advertises `capabilities` (for example
+`["provenance_v1", "clause_plan_v1"]`), `supported_controls`, `model_state`,
+and `can_synthesize` separately from `v3_model_ready`.
+
+A client opts into negotiated extensions by passing a `capabilities` array on
+its `/api/v3/motion/stream` command. Negotiated stream configuration parameters
+such as `first_chunk_frames` and `steady_chunk_frames` live on the negotiated
+request/stream configuration and MUST NOT be added to the closed `start`
+control message. A legacy peer that omits `capabilities` receives only the
+existing closed `start`/`loci` control grammar and OD3M binary chunks.
+
 ## Control messages and replay
 
-The schemas below use JSON objects with required members and closed field sets.
-The Python `CONTROL_MESSAGES.validate_json` entry point validates both message
-types. `CONTROL_MESSAGES.json_schema()` returns their discriminated JSON Schema.
-The [control fixtures](golden/golden_control_messages.json) give complete examples.
+The core schemas below use JSON objects with required members and closed field
+sets (`extra="forbid"`). The Python `CONTROL_MESSAGES.validate_json` entry point
+validates both legacy control types (`start` and `loci`), and
+`CONTROL_MESSAGES.json_schema()` returns their discriminated JSON Schema.
+The [control fixtures](golden/golden_control_messages.json) give complete
+examples.
 
 | Field | start | loci |
 | --- | --- | --- |
@@ -175,17 +197,75 @@ The [control fixtures](golden/golden_control_messages.json) give complete exampl
 | `rig_hash` | Exact v1 digest above | — |
 | `fps` | Integer 30 | — |
 | `t0_us` | Integer in [0, 2⁵³ − 1], timestamp of frame zero in microseconds | — |
-| `anchors` | — | Object with both `LOC_L` and `LOC_R` |
+| `anchors` | — | Object with required `LOC_L`, `LOC_R` and optional `LOC_CENTER`, `LOC_TOP` |
 | `source_span_ids` | — | Array of nonempty opaque strings identifying PDF clauses, video intervals, or other source spans |
 
+### Integer JSON policy
+
+Producers MUST emit canonical integer JSON tokens (for example `30`, `0`,
+`1700000000012345`) with no decimal point or exponent for integer-typed fields
+(`fps`, `t0_us`, `metadata_revision`). Across Python, TypeScript, and Swift,
+decoders accept bounded integral JSON numbers in the field's exact closed range
+(including JSON numbers whose mathematical value is an exact safe integer such
+as `30.0`), and MUST reject booleans, strings, non-finite values, fractional
+numbers (such as `30.5`), negative values, and values exceeding the field bound
+(`2³² − 1` for `u32`, `2⁵³ − 1` for `t0_us`).
+
+### Loci anchors
+
 Each anchor is either a finite numeric `[x,y,z]` in signer-space meters or
-JSON null for unassigned. An empty source-span list means no attached source.
-Treat each loci message as a complete replacement snapshot. Initial metadata
-has both loci unassigned and an empty source-span list. On an ordered WebSocket,
-send start before any chunks, then send each changed loci snapshot before the
-first chunk referencing its revision. New snapshots use increasing revision
-numbers. A chunk cannot straddle a revision change. A consumer must resolve
-the stream and revision before committing frames.
+JSON null for unassigned. `LOC_L` and `LOC_R` are always required. Optional
+`LOC_CENTER` and `LOC_TOP` may be omitted when unused and MUST NOT be injected
+during round-trip serialization when absent. An empty `source_span_ids` list
+means no attached source. Treat each `loci` message as a complete replacement
+snapshot. Initial metadata has both required loci unassigned and an empty
+source-span list.
+
+### Negotiated provenance control (`opendeaf.provenance.v1`)
+
+When a client negotiates `"provenance_v1"`, the server emits a separately
+discriminated closed control object with `type: "provenance"` and
+`schema_id: "opendeaf.provenance.v1"` without altering the 40-byte OD3M header,
+the 800-byte frame, or the closed `start` and `loci` schemas. Python exposes
+`ProvenanceMessage` and `NEGOTIATED_CONTROL_MESSAGES`; TypeScript exposes
+`decodeNegotiatedMotionControl` and `encodeNegotiatedMotionControl`.
+
+| Field | Type / Values | Required |
+| --- | --- | --- |
+| `type` | Literal `"provenance"` | Yes |
+| `schema_id` | Literal `"opendeaf.provenance.v1"` | Yes |
+| `stream_id` | Lowercase UUID matching `start.stream_id` | Yes |
+| `metadata_revision` | u32 snapshot revision | Yes |
+| `stream_kind` | `"capture_gold_multiview" \| "capture_broadcast_lift" \| "capture_phone_2d" \| "generated_render" \| "diagnostic_sample"` | Yes |
+| `sample_fallback` | Boolean (`true` when a synthesis request fell back to a sample; keeps the sample's actual `stream_kind`) | Yes |
+| `root_axis_support` | 3-element boolean tuple `[x, y, z]` | Yes |
+| `per_eye_source` | 2-element `[left, right]` tuple of `"native_arkit" \| "derived_listing" \| "unobserved"` | Yes |
+| `forearm_twist_owner` | 2-element `[left, right]` tuple of `"producer" \| "renderer" \| "none"` | Yes |
+| `source_jaw_encoding` | `"measured_rotation" \| "scalar_derived"` | Yes |
+| `source_jaw_gain_rad` | Finite non-negative number (radians per unit scalar, e.g. `0.25`) | Yes |
+| `calibration_version` | Nonempty string (e.g. `"opensign.vrm55.v1"`, `"openDeaf-rig-v2.0"`, `"legacy_valid_v1"`) | Yes |
+| `controls_applied` | Array of nonempty canonical control strings applied by the checkpoint (empty `[]` when unsupported) | Yes |
+| `pinch_intent_active` | 2-element `[left, right]` boolean tuple | Yes |
+| `thumb_index_relation` | 2-element `[left, right]` tuple of `"unknown" \| "contact" \| "observed_separation"` | Yes |
+| `source_id` | Nonempty string identifying the source clip, sample, or checkpoint | No |
+| `lineage` | Nonempty string identifying the data/model lineage | No |
+| `measurement_support` | `"measured" \| "derived" \| "generated" \| "unknown"` | No |
+
+### Envelope ordering, historical revisions, gaps, and exclusive final end
+
+On an ordered WebSocket:
+
+1. Send `start` before any chunks or revision snapshots.
+2. For each `metadata_revision` referenced by upcoming chunks, send the complete
+   applicable `provenance` snapshot (when negotiated) and `loci` snapshot (when
+   changed) **before** the first binary chunk referencing that revision.
+3. New snapshots use monotonically increasing revision numbers. A binary chunk
+   MUST NOT straddle a revision change.
+4. Receivers store immutable snapshots keyed by `(stream_id, metadata_revision)`
+   and retain historical revisions so playback, seeking, and replay resolve the
+   exact revision originally committed with each frame rather than overwriting
+   earlier frames with the latest revision.
+5. A consumer must resolve the stream and revision before committing frames.
 
 Frame `k` in a chunk has absolute index `i = first_frame_index + k`. Its timestamp
 in microseconds is `t0_us + floor(i * 1_000_000 / 30)`. Use integer arithmetic
@@ -193,13 +273,19 @@ on the absolute index. Relative to frame zero the first four times are 0, 33333,
 66666 and 100000 microseconds. Carry results in a type wider than JavaScript's
 safe integer range when necessary.
 
-A receiver identifies a committed frame by (stream UUID, absolute frame index).
-On reconnect, replay the same start and needed metadata revisions. A repeated
-revision must have identical metadata. Discard an overlapping frame only when
-its 800 bytes and metadata revision match the prior commitment. A conflicting
-repeat is a protocol error. A gap remains missing until filled. The final flag
-fixes the exclusive end index at `first_frame_index + frame_count`. Retransmitting
-the same final boundary is idempotent. These rules apply across chunk boundaries.
+A receiver identifies a committed frame by `(stream UUID, absolute frame index)`.
+On reconnect or replay, replay the same `start` and needed metadata revisions.
+A repeated snapshot for an existing `(stream_id, metadata_revision)` MUST be
+field-for-field identical; any difference is a protocol error. Discard an
+overlapping frame only when both its 800 bytes and its `metadata_revision` match
+the prior commitment. A conflicting repeat is a protocol error. Missing indices
+remain unfilled **gaps** until a later chunk supplies them; contiguous playback
+MUST NOT skip past an unfilled gap or signal natural completion while any index
+below the final boundary is missing. The final flag fixes the **exclusive final
+end** index at `first_frame_index + frame_count`. Committing frames at or beyond
+that exclusive end, or announcing a contradictory final end, is a protocol error.
+Retransmitting the same final boundary is idempotent. These rules apply across
+chunk boundaries.
 
 ## Conformance corpus
 

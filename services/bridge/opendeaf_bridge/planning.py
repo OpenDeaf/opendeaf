@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import math
 import re
@@ -9,7 +10,7 @@ import unicodedata
 from pathlib import Path
 from typing import Annotated, Any, Literal, Sequence
 
-from pydantic import BaseModel, Field, StrictBool, StringConstraints
+from pydantic import BaseModel, BeforeValidator, Field, StrictBool, StringConstraints
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)]
 Code = Annotated[
@@ -19,6 +20,53 @@ Text = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)
 ]
 Tag = Literal["[BROW_UP_YN_Q]", "[BROW_FURROW_WH_Q]", "[HEADSHAKE_NEG]"]
+
+_NMM_TAG_ALIASES: dict[str, Tag] = {
+    "[NEG_HEADSHAKE]": "[HEADSHAKE_NEG]",
+}
+
+
+def normalize_nmm_tag(value: Any) -> Any:
+    """Normalize legacy NMM tag aliases (e.g. [NEG_HEADSHAKE] -> [HEADSHAKE_NEG]) before validation."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        return _NMM_TAG_ALIASES.get(stripped, stripped)
+    return value
+
+
+def normalize_nmm_tags(tags: Sequence[str]) -> list[str]:
+    """Normalize NMM tag aliases across a sequence while preserving order."""
+    return [str(normalize_nmm_tag(tag)) for tag in tags]
+
+
+NormalizedTag = Annotated[Tag, BeforeValidator(normalize_nmm_tag)]
+
+Polarity = Literal["affirmative", "negative"]
+SentenceType = Literal["declarative", "yn_question", "wh_question", "prohibitive"]
+NegationRealization = Literal[
+    "none",
+    "hksl_lexical_with_optional_backward_tilt",
+    "asl_headshake",
+    "csl_lexical_or_headshake",
+]
+
+
+@dataclass(frozen=True)
+class ClausePlan:
+    """Shared clause-scoped plan separating polarity, language NMM policy, and safety."""
+
+    clause_index: int
+    text: str
+    char_start: int
+    char_end: int
+    sign_language: str
+    polarity: Polarity = "affirmative"
+    sentence_type: SentenceType = "declarative"
+    nmm_tags: tuple[Tag, ...] = ()
+    negation_realization: NegationRealization = "none"
+    controls_requested: tuple[Tag, ...] = ()
+    is_high_stakes: bool = False
+    source_span_id: str | None = None
 
 
 class KnownPhrase(BaseModel):
@@ -55,7 +103,7 @@ class SignPlan(BaseModel):
     sign_language: str
     written_script: str
     gloss_sequence: list[str]
-    nmm_tags: list[Tag]
+    nmm_tags: list[NormalizedTag]
     matched_phrase_ids: list[str]
     fingerspelling_spans: list[Span]
     is_high_stakes: bool
@@ -108,12 +156,50 @@ def is_high_stakes_text(text: str) -> bool:
     return bool(DANGER.search(norm) or _DOSAGE_OR_FINANCIAL_RE.search(norm))
 
 
-_PROHIBITIVE_NEGATION_RE = re.compile(
+_UNCONDITIONAL_PROHIBITIVE_RE = re.compile(
     r"唔好|咪|不要|別|别|不可|禁止|切勿|唔准|不准|"
-    r"(?<![A-Za-z])(?:do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|"
-    r"must\s+not|mustn't|never|cannot|can't|will\s+not|won't|refuse|stop|avoid|prohibit|forbid)(?![A-Za-z])",
+    r"(?<![A-Za-z])(?:must\s+not|mustn't|never|cannot|can't|will\s+not|won't|"
+    r"refuse|stop|avoid|prohibit|forbid)(?![A-Za-z])",
     re.IGNORECASE,
 )
+
+_EN_DO_NEG_RE = re.compile(
+    r"(?<![A-Za-z])(?:do\s+not|don't|does\s+not|doesn't|did\s+not|didn't)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+_EN_DECLARATIVE_SUBJECT = (
+    r"(?:i|we|he|she|they|mom|mum|mother|dad|father|grandma|grandpa|"
+    r"brother|sister|son|daughter|wife|husband|family|friend|friends)"
+)
+_EN_DECLARATIVE_TIME_PREFIX = (
+    r"(?:(?:today|tonight|tomorrow|yesterday|now|well|also)\s*,?\s*)?"
+)
+_EN_DECLARATIVE_NEG_CLAUSE_RE = re.compile(
+    rf"^{_EN_DECLARATIVE_TIME_PREFIX}{_EN_DECLARATIVE_SUBJECT}\s+"
+    r"(?:do\s+not|don't|does\s+not|doesn't|did\s+not|didn't)\s+([A-Za-z]+)(.*)$",
+    re.IGNORECASE,
+)
+_EN_SAFE_DECLARATIVE_VERBS = frozenset(
+    {
+        "eat", "drink", "cook", "go", "come", "meet", "see", "sleep", "rest",
+        "walk", "read", "play", "wait", "chat", "love", "miss", "say", "have",
+    }
+)
+
+_CJK_DECLARATIVE_NEG_CLAUSE_RE = re.compile(
+    r"^(?:(?:今日|今天|今晚|聽日|明天|週末|周末|一陣|一会儿)[，,]?\s*)?"
+    r"(?:我哋|我們|我们|佢哋|他們|他们|她們|她们|我|佢|他|她|"
+    r"爸爸|媽媽|妈妈|阿爸|阿媽|阿妈|婆婆|公公|爺爺|爷爷|嫲嫲|奶奶|"
+    r"哥哥|姐姐|細佬|弟弟|妹妹|家人|朋友)"
+    r"(?:都|仲|還|还)?"
+    r"(?:唔|不|冇|沒|没|未|還未|还未)"
+    r"(?:食|吃|飲|喝|去|來|来|返|見|见|瞓|睡|休息|睇|看|聽|听|影|拍|坐|煮|做|想|要|愛|爱|餓|饿|渴|攰|累|開心|开心)"
+    r"([\u3400-\u9fff]*)$"
+)
+
+_CLAUSE_SPLIT_RE = re.compile(r"[^.!?。！？;；]+[.!?。！？;；]*")
+_STRIP_CLAUSE_EDGE_RE = re.compile(r"^[\s,.!?;:\-()、。，！？；：（）]+|[\s,.!?;:\-()、。，！？；：（）]+$")
 
 _HIGH_CONSEQUENCE_DIRECTIVE_RE = re.compile(
     r"必須|必须|一定要|危險|危险|小心|立即|馬上|马上|立刻|"
@@ -149,44 +235,118 @@ def estimate_neural_text_tokens(text: str, nmm_tags: Sequence[str] = ()) -> int:
     norm = _norm_apostrophes(unicodedata.normalize("NFKC", text)).strip()
     if not norm:
         return 0
-    tag_tokens = len(list(nmm_tags)) * 5
+    tag_tokens = len(normalize_nmm_tags(nmm_tags)) * 5
     cjk_chars = len(re.findall(r"[\u3400-\u9fff]", norm))
     latin_or_num_words = re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?", norm)
     word_tokens = sum(max(1, math.ceil(len(w) / 6.0)) for w in latin_or_num_words)
     return tag_tokens + math.ceil(cjk_chars * 1.5) + word_tokens
 
 
-def _is_verified_everyday_family_phrase(norm: str) -> bool:
-    if not norm or re.search(r"\d", norm) or not _SAFE_CHARS_RE.match(norm):
+def _clean_for_negation_scan(text: str) -> str:
+    return (
+        CLAUSE_FINAL_MEI.sub("", A_NOT_A.sub("", text))
+        .replace("唔該", "")
+        .replace("唔该", "")
+        .replace("唔好意思", "")
+    )
+
+
+def _is_prohibitive_clause(clause: str) -> bool:
+    cleaned = _clean_for_negation_scan(clause)
+    if _UNCONDITIONAL_PROHIBITIVE_RE.search(cleaned):
+        return True
+    do_neg_matches = _EN_DO_NEG_RE.findall(cleaned)
+    if not do_neg_matches:
         return False
-    latin_words = _LATIN_WORD_RE.findall(norm)
-    cjk_runs = _CJK_RUN_RE.findall(norm)
+    stripped = _STRIP_CLAUSE_EDGE_RE.sub("", cleaned)
+    # Only a single declarative 1st/3rd-person subject + do-support negation is non-prohibitive.
+    if len(do_neg_matches) > 1:
+        return True
+    return _EN_DECLARATIVE_NEG_CLAUSE_RE.fullmatch(stripped) is None
+
+
+def is_prohibitive_text(text: str) -> bool:
+    norm = _norm_apostrophes(unicodedata.normalize("NFKC", text)).strip()
+    if not norm:
+        return False
+    clauses = _CLAUSE_SPLIT_RE.findall(norm) or [norm]
+    return any(_is_prohibitive_clause(clause) for clause in clauses)
+
+
+def _cjk_run_is_safe(run: str) -> bool:
+    i = 0
+    n = len(run)
+    while i < n:
+        matched = False
+        for k in range(min(_SAFE_CJK_MAX_LEN, n - i), 0, -1):
+            if run[i : i + k] in _SAFE_CJK_TERMS:
+                i += k
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
+def _is_verified_everyday_clause(clause: str) -> bool:
+    stripped = _STRIP_CLAUSE_EDGE_RE.sub("", clause)
+    if not stripped:
+        return False
+
+    latin_words = _LATIN_WORD_RE.findall(stripped)
+    cjk_runs = _CJK_RUN_RE.findall(stripped)
     if not latin_words and not cjk_runs:
         return False
 
+    # Fast path: standard everyday family vocabulary without negation.
+    standard_ok = True
     has_content = False
     for w in latin_words:
         wl = w.lower()
         if wl not in _SAFE_EN_ALL:
-            return False
+            standard_ok = False
+            break
         if wl in _SAFE_EN_FAMILY:
             has_content = True
+    if standard_ok:
+        for run in cjk_runs:
+            if not _cjk_run_is_safe(run):
+                standard_ok = False
+                break
+            has_content = True
+    if standard_ok and has_content:
+        return True
 
-    for run in cjk_runs:
-        i = 0
-        n = len(run)
-        while i < n:
-            matched = False
-            for k in range(min(_SAFE_CJK_MAX_LEN, n - i), 0, -1):
-                if run[i : i + k] in _SAFE_CJK_TERMS:
-                    i += k
-                    matched = True
-                    has_content = True
-                    break
-            if not matched:
-                return False
+    # Narrowly allow bounded everyday declarative subject-negative-verb constructions.
+    if latin_words and not cjk_runs:
+        m = _EN_DECLARATIVE_NEG_CLAUSE_RE.fullmatch(stripped)
+        if m is not None:
+            verb = m.group(1).lower()
+            rest = m.group(2)
+            if verb in _EN_SAFE_DECLARATIVE_VERBS:
+                rest_words = _LATIN_WORD_RE.findall(rest)
+                if all(w.lower() in _SAFE_EN_ALL for w in rest_words):
+                    if verb in _SAFE_EN_FAMILY or any(w.lower() in _SAFE_EN_FAMILY for w in rest_words):
+                        return True
 
-    return has_content
+    if cjk_runs and not latin_words:
+        m_cjk = _CJK_DECLARATIVE_NEG_CLAUSE_RE.fullmatch(stripped)
+        if m_cjk is not None:
+            tail = m_cjk.group(1)
+            if not tail or _cjk_run_is_safe(tail):
+                return True
+
+    return False
+
+
+def _is_verified_everyday_family_phrase(norm: str) -> bool:
+    if not norm or re.search(r"\d", norm) or not _SAFE_CHARS_RE.match(norm):
+        return False
+    clauses = _CLAUSE_SPLIT_RE.findall(norm) or [norm]
+    non_empty = [c for c in clauses if _STRIP_CLAUSE_EDGE_RE.sub("", c)]
+    if not non_empty:
+        return False
+    return all(_is_verified_everyday_clause(c) for c in non_empty)
 
 
 def evaluate_neural_slg_eligibility(
@@ -197,28 +357,31 @@ def evaluate_neural_slg_eligibility(
     supported_sign_languages: Sequence[str] = ("hksl", "csl", "asl"),
     max_chars: int = 240,
     max_tokens: int = 47,
+    force_high_stakes: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for approximate neural sign generation.
 
-    Blocks any medical/legal/financial/emergency/prohibitive turn first, then allows
-    approximate neural preview ONLY for verified everyday family phrases within limits.
+    Blocks any medical/legal/financial/emergency/prohibitive turn first on the full original
+    text, keeping grammatical polarity/NMM tags separate from high-stakes danger, then
+    allows approximate neural preview ONLY for verified everyday family phrases (including
+    narrowly bounded declarative negation) within limits.
     """
     norm = _norm_apostrophes(unicodedata.normalize("NFKC", text)).strip()
     if not norm:
-        return {"eligible": False, "status": "caption_only", "is_high_stakes": False, "reason": "Empty caption."}
+        return {
+            "eligible": False,
+            "status": "blocked_high_stakes" if force_high_stakes else "caption_only",
+            "is_high_stakes": bool(force_high_stakes),
+            "reason": "Empty caption.",
+        }
 
-    joined_tags = " ".join(nmm_tags)
-    cleaned_for_neg = (
-        CLAUSE_FINAL_MEI.sub("", A_NOT_A.sub("", norm))
-        .replace("唔該", "")
-        .replace("唔该", "")
-        .replace("唔好意思", "")
-    )
+    normalized_tags = normalize_nmm_tags(nmm_tags)
+    joined_tags = " ".join(normalized_tags)
     if (
-        is_high_stakes_text(norm)
+        force_high_stakes
+        or is_high_stakes_text(norm)
         or is_high_stakes_text(joined_tags)
-        or "[HEADSHAKE_NEG]" in nmm_tags
-        or _PROHIBITIVE_NEGATION_RE.search(cleaned_for_neg)
+        or is_prohibitive_text(norm)
         or _HIGH_CONSEQUENCE_DIRECTIVE_RE.search(norm)
     ):
         return {
@@ -237,7 +400,7 @@ def evaluate_neural_slg_eligibility(
             "reason": f"Unsupported neural sign language {sign_language!r}; supported: {list(supported_sign_languages)}.",
         }
 
-    est_tokens = estimate_neural_text_tokens(norm, nmm_tags)
+    est_tokens = estimate_neural_text_tokens(norm, normalized_tags)
     if len(norm) > max_chars or est_tokens > max_tokens:
         return {
             "eligible": False,
@@ -257,11 +420,124 @@ def evaluate_neural_slg_eligibility(
     return {"eligible": True, "status": "ok", "is_high_stakes": False, "reason": ""}
 
 
-def merge_nmm_tags(base_tags: Sequence[Tag], extra_tags: Sequence[Tag] = ()) -> list[Tag]:
-    merged = list(dict.fromkeys([*base_tags, *extra_tags]))
+def merge_nmm_tags(base_tags: Sequence[str], extra_tags: Sequence[str] = ()) -> list[Tag]:
+    normalized = [*normalize_nmm_tags(base_tags), *normalize_nmm_tags(extra_tags)]
+    merged: list[Tag] = []
+    valid: set[str] = {"[BROW_UP_YN_Q]", "[BROW_FURROW_WH_Q]", "[HEADSHAKE_NEG]"}
+    for tag in dict.fromkeys(normalized):
+        if tag in valid:
+            merged.append(tag)  # type: ignore[arg-type]
     if "[BROW_FURROW_WH_Q]" in merged and "[BROW_UP_YN_Q]" in merged:
         merged = [tag for tag in merged if tag != "[BROW_UP_YN_Q]"]
     return merged
+
+
+def _negation_realization_for_language(sign_language: str, negated: bool) -> NegationRealization:
+    if not negated:
+        return "none"
+    lang = sign_language.strip().lower()
+    if lang == "hksl":
+        # CUHK Sze (2022): HKSL uses lexical negation with optional backward head tilt, never forced headshake.
+        return "hksl_lexical_with_optional_backward_tilt"
+    if lang == "asl":
+        return "asl_headshake"
+    if lang == "csl":
+        return "csl_lexical_or_headshake"
+    return "none"
+
+
+def build_clause_plans(
+    text: str,
+    *,
+    sign_language: str = "hksl",
+    nmm_tags: Sequence[str] = (),
+    force_high_stakes: bool = False,
+    source_span_prefix: str | None = None,
+) -> tuple[ClausePlan, ...]:
+    """Split text into clause plans with exact source spans, WH-over-YN precedence, and language NMM policy."""
+    lang = sign_language.strip().lower() or "hksl"
+    incoming_tags = merge_nmm_tags(nmm_tags)
+    whole_high_stakes = bool(
+        force_high_stakes
+        or is_high_stakes_text(text)
+        or is_prohibitive_text(text)
+        or _HIGH_CONSEQUENCE_DIRECTIVE_RE.search(_norm_apostrophes(unicodedata.normalize("NFKC", text)))
+    )
+
+    matches = list(_CLAUSE_SPLIT_RE.finditer(text))
+    if not matches:
+        stripped = text.strip()
+        if not stripped:
+            return ()
+        start = text.find(stripped)
+        spans = [(start, start + len(stripped), stripped)]
+    else:
+        spans = []
+        for m in matches:
+            raw_clause = m.group()
+            trimmed = raw_clause.strip()
+            if not trimmed:
+                continue
+            lead = raw_clause.find(trimmed)
+            spans.append((m.start() + lead, m.start() + lead + len(trimmed), trimmed))
+
+    plans: list[ClausePlan] = []
+    for idx, (char_start, char_end, clause_text) in enumerate(spans):
+        norm_clause = _norm_apostrophes(unicodedata.normalize("NFKC", clause_text))
+        polarity_text = _clean_for_negation_scan(norm_clause)
+        clause_tags: list[str] = []
+        has_text_neg = bool(NEG.search(polarity_text))
+        if has_text_neg:
+            clause_tags.append("[HEADSHAKE_NEG]")
+        if WH.search(clause_text):
+            clause_tags.append("[BROW_FURROW_WH_Q]")
+        elif YN.search(clause_text) or A_NOT_A.search(clause_text):
+            clause_tags.append("[BROW_UP_YN_Q]")
+
+        # Apply incoming utterance-level tags to single-clause inputs or question/polarity carry-over.
+        merged_tags = merge_nmm_tags(clause_tags, incoming_tags if len(spans) == 1 else ())
+        negated = has_text_neg or ("[HEADSHAKE_NEG]" in merged_tags)
+        prohibitive = _is_prohibitive_clause(norm_clause)
+        if prohibitive:
+            sentence_type: SentenceType = "prohibitive"
+        elif "[BROW_FURROW_WH_Q]" in merged_tags:
+            sentence_type = "wh_question"
+        elif "[BROW_UP_YN_Q]" in merged_tags:
+            sentence_type = "yn_question"
+        else:
+            sentence_type = "declarative"
+
+        realization = _negation_realization_for_language(lang, negated)
+        # Language-appropriate physical NMM controls: HKSL does not force headshake for lexical negation.
+        controls_requested = tuple(
+            tag
+            for tag in merged_tags
+            if not (lang == "hksl" and tag == "[HEADSHAKE_NEG]")
+        )
+        clause_high_stakes = bool(
+            whole_high_stakes
+            or is_high_stakes_text(norm_clause)
+            or prohibitive
+            or _HIGH_CONSEQUENCE_DIRECTIVE_RE.search(norm_clause)
+        )
+        span_id = f"{source_span_prefix}:clause-{idx}" if source_span_prefix else None
+        plans.append(
+            ClausePlan(
+                clause_index=idx,
+                text=clause_text,
+                char_start=char_start,
+                char_end=char_end,
+                sign_language=lang,
+                polarity="negative" if negated else "affirmative",
+                sentence_type=sentence_type,
+                nmm_tags=tuple(merged_tags),
+                negation_realization=realization,
+                controls_requested=controls_requested,
+                is_high_stakes=clause_high_stakes,
+                source_span_id=span_id,
+            )
+        )
+    return tuple(plans)
 
 
 CLAUSE_FINAL_MEI = re.compile(r"未[呀啊呢啦]?(?=$|[?？!！。，,、\s])")

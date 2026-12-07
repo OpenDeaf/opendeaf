@@ -151,3 +151,233 @@ def test_four_locus_control_round_trip():
     model = wire.CONTROL_MESSAGES.validate_json(json.dumps(control))
     assert json.loads(model.model_dump_json()) == control
     assert wire.CONTROL_MESSAGES.validate_python(model.model_dump()) == model
+
+
+def _sample_provenance(stream_id: str, revision: int = 0, **overrides):
+    base = {
+        "type": "provenance",
+        "schema_id": wire.PROVENANCE_SCHEMA_ID,
+        "stream_id": stream_id,
+        "metadata_revision": revision,
+        "stream_kind": "generated_render",
+        "sample_fallback": False,
+        "root_axis_support": [True, True, True],
+        "per_eye_source": ["derived_listing", "derived_listing"],
+        "forearm_twist_owner": ["renderer", "renderer"],
+        "source_jaw_encoding": "scalar_derived",
+        "source_jaw_gain_rad": 0.25,
+        "calibration_version": wire.RIG_ID,
+        "controls_applied": [],
+        "pinch_intent_active": [False, False],
+        "thumb_index_relation": ["unknown", "unknown"],
+    }
+    return base | overrides
+
+
+def test_closed_v3_and_negotiated_provenance_transcript():
+    # Closed legacy start/loci reject streaming config or provenance fields.
+    with pytest.raises(ValidationError):
+        wire.CONTROL_MESSAGES.validate_json(json.dumps(CONTROLS[0] | {"first_chunk_frames": 3}))
+    with pytest.raises(ValidationError):
+        wire.CONTROL_MESSAGES.validate_json(json.dumps(CONTROLS[1] | {"stream_kind": "generated_render"}))
+
+    # Cross-runtime JSON integer policy: bounded integral JSON floats normalize to canonical int tokens.
+    float_start_json = json.dumps(CONTROLS[0] | {"fps": 30.0, "metadata_revision": 0.0, "t0_us": 1700000000012345.0})
+    parsed_start = wire.CONTROL_MESSAGES.validate_json(float_start_json)
+    assert parsed_start.fps == 30 and type(parsed_start.fps) is int
+    assert '"fps":30' in parsed_start.model_dump_json()
+    for bad in ({"fps": 30.5}, {"fps": True}, {"metadata_revision": 1.5}, {"t0_us": float(2**53)}):
+        with pytest.raises(ValidationError):
+            wire.CONTROL_MESSAGES.validate_json(json.dumps(CONTROLS[0] | bad))
+
+    # Provenance uses separate schema_id and discriminator; legacy CONTROL_MESSAGES rejects it.
+    prov_dict = _sample_provenance(CONTROLS[0]["stream_id"], revision=0)
+    with pytest.raises(ValidationError):
+        wire.CONTROL_MESSAGES.validate_json(json.dumps(prov_dict))
+    prov = wire.NEGOTIATED_CONTROL_MESSAGES.validate_json(json.dumps(prov_dict))
+    assert isinstance(prov, wire.ProvenanceMessage)
+    dumped = prov.model_dump(mode="json")
+    assert dumped == prov_dict
+    assert "source_id" not in dumped and "lineage" not in dumped
+
+    # Optional fields serialize when provided; extra fields and invalid types fail closed.
+    rich = wire.NEGOTIATED_CONTROL_MESSAGES.validate_json(json.dumps(
+        prov_dict | {"source_id": "diag_thumb_index_pinch", "lineage": "test", "measurement_support": "generated"}
+    ))
+    assert rich.model_dump(mode="json")["source_id"] == "diag_thumb_index_pinch"
+    for invalid in (
+        {"unexpected": 1},
+        {"schema_id": wire.SCHEMA_ID},
+        {"sample_fallback": 1},
+        {"root_axis_support": [True, False]},
+        {"root_axis_support": [1, 1, 1]},
+        {"per_eye_source": ["unknown_source", "unobserved"]},
+        {"forearm_twist_owner": ["producer", "invalid"]},
+        {"source_jaw_gain_rad": -0.1},
+        {"source_jaw_gain_rad": True},
+        {"controls_applied": [""]},
+        {"pinch_intent_active": [True]},
+        {"thumb_index_relation": ["contact", "invalid"]},
+    ):
+        with pytest.raises(ValidationError):
+            wire.NEGOTIATED_CONTROL_MESSAGES.validate_json(json.dumps(prov_dict | invalid))
+
+
+def test_provenance_revision_and_strict_anchor_parity():
+    # Strict Python construction accepts list anchors and normalizes them to tuples.
+    anchors = wire.LociAnchors(
+        LOC_L=[0.25, 1.24, 0.4],
+        LOC_R=None,
+        LOC_CENTER=[0.0, 1.15, 0.45],
+        LOC_TOP=[0.0, 1.38, 0.42],
+    )
+    assert anchors.LOC_L == (0.25, 1.24, 0.4)
+    assert anchors.LOC_CENTER == (0.0, 1.15, 0.45)
+    with pytest.raises(ValidationError):
+        wire.LociAnchors(LOC_L=[True, 0.0, 0.0], LOC_R=None)
+
+    sid = CONTROLS[0]["stream_id"]
+    registry = wire.RevisionControlRegistry()
+    start = wire.CONTROL_MESSAGES.validate_json(json.dumps(CONTROLS[0]))
+    loci0 = wire.CONTROL_MESSAGES.validate_json(json.dumps(CONTROLS[1] | {"metadata_revision": 0}))
+    loci1 = wire.CONTROL_MESSAGES.validate_json(json.dumps(CONTROLS[2] | {"metadata_revision": 1}))
+    prov0 = wire.PROVENANCE_MESSAGE.validate_python(_sample_provenance(sid, revision=0, sample_fallback=False))
+    prov1 = wire.PROVENANCE_MESSAGE.validate_python(_sample_provenance(sid, revision=1, sample_fallback=True, stream_kind="diagnostic_sample"))
+
+    registry.record(start)
+    registry.record(loci0)
+    registry.record(prov0)
+    registry.record(loci1)
+    registry.record(prov1)
+
+    # Idempotent replay succeeds and preserves historical revision 0 alongside revision 1.
+    registry.record(start)
+    registry.record(loci0)
+    registry.record(prov0)
+    assert registry.get_loci(sid, 0) == loci0
+    assert registry.get_loci(sid, 1) == loci1
+    assert registry.get_provenance(sid, 0).sample_fallback is False
+    assert registry.get_provenance(sid, 1).sample_fallback is True
+
+    # Conflicting replay at an existing revision raises ValueError.
+    with pytest.raises(ValueError):
+        registry.record(wire.PROVENANCE_MESSAGE.validate_python(_sample_provenance(sid, revision=0, sample_fallback=True)))
+    with pytest.raises(ValueError):
+        registry.record(wire.CONTROL_MESSAGES.validate_json(json.dumps(CONTROLS[2] | {"metadata_revision": 0})))
+
+
+def test_pinch_fixture_relation_and_closed_fist_negatives():
+    from opendeaf_pose import diagnostic_fixtures_v3 as diag
+
+    # 1. diag_thumb_index_pinch has observed NO own-palm contact (0x8800, never 0x8888)
+    #    and publishes thumb-index pinch intent separately in DIAGNOSTIC_FIXTURE_METADATA.
+    pinch = diag.build_diag_thumb_index_pinch()
+    assert len(pinch.frames) == diag.FRAME_COUNT
+    assert all(frame.contact_word == 0x8800 for frame in pinch.frames)
+    pinch_bytes = wire.pack_chunk(pinch)
+    pinch_decoded = wire.unpack_chunk(pinch_bytes)
+    assert wire.pack_chunk(pinch_decoded) == pinch_bytes
+    assert len(pinch_decoded.frames) == diag.FRAME_COUNT
+    assert pinch_decoded.stream_id == pinch.stream_id
+
+    meta = diag.get_diagnostic_fixture_metadata("diag_thumb_index_pinch")
+    assert meta is not None
+    assert meta.pinch_state_for_frame(30) == ((True, True), ("contact", "contact"))
+    assert meta.pinch_state_for_frame(0) == ((False, False), ("observed_separation", "observed_separation"))
+    prov_plateau = meta.to_provenance_message(frame_index=30)
+    assert prov_plateau.stream_kind == "diagnostic_sample"
+    assert prov_plateau.pinch_intent_active == (True, True)
+    assert prov_plateau.thumb_index_relation == ("contact", "contact")
+
+    # Verify canonical FK thumb-tip to index-tip distance is < 1 mm at plateau frame 30.
+    rig = json.loads((SPEC / "rig-vrm55.json").read_text())
+    bones = rig["bones"]
+    frame30 = pinch.frames[30]
+    world_r = [None] * wire.BONE_COUNT
+    world_p = [None] * wire.BONE_COUNT
+    for j, b in enumerate(bones):
+        r_delta = wire.rotation_matrix(frame30.rotations[j])
+        if b["parent"] is None:
+            world_r[j] = r_delta
+            world_p[j] = frame30.root
+        else:
+            p = b["parent"]
+            rp = world_r[p]
+            pp = world_p[p]
+            ox, oy, oz = b["rest_offset_m"]
+            world_p[j] = (
+                pp[0] + rp[0][0] * ox + rp[0][1] * oy + rp[0][2] * oz,
+                pp[1] + rp[1][0] * ox + rp[1][1] * oy + rp[1][2] * oz,
+                pp[2] + rp[2][0] * ox + rp[2][1] * oy + rp[2][2] * oz,
+            )
+            world_r[j] = tuple(
+                tuple(sum(rp[r][k] * r_delta[k][c] for k in range(3)) for c in range(3))
+                for r in range(3)
+            )
+    for thumb_distal, index_distal in ((27, 30), (42, 45)):
+        tips = []
+        for idx in (thumb_distal, index_distal):
+            d = bones[idx]["rest_direction"]
+            length = bones[idx]["length_m"]
+            rm = world_r[idx]
+            pm = world_p[idx]
+            tips.append(tuple(pm[r] + length * sum(rm[r][c] * d[c] for c in range(3)) for r in range(3)))
+        dist_mm = hypot(*(tips[0][k] - tips[1][k] for k in range(3))) * 1000.0
+        assert dist_mm < 1.0
+
+    # 2. Closed-fist bilateral ASL A/S and remaining negative pinch fixtures round-trip cleanly
+    #    with explicit negative intent/relation or missing finger validity bits.
+    negatives = diag.build_negative_pinch_fixtures()
+    assert {
+        "diag_closed_fist_asl_a",
+        "diag_closed_fist_asl_s",
+        "diag_handshape_asl_e",
+        "diag_handshape_asl_b",
+        "diag_pinch_explicit_separation",
+        "diag_pinch_missing_finger_bits",
+    } <= set(negatives)
+    for name, chunk in negatives.items():
+        packed = wire.pack_chunk(chunk)
+        decoded = wire.unpack_chunk(packed)
+        assert wire.pack_chunk(decoded) == packed
+        assert len(decoded.frames) == diag.FRAME_COUNT
+        assert decoded.stream_id == chunk.stream_id
+        neg_meta = diag.get_diagnostic_fixture_metadata(name)
+        assert neg_meta is not None
+        neg_prov = neg_meta.to_provenance_message(frame_index=30)
+        assert neg_prov.stream_kind == "diagnostic_sample"
+        if name in ("diag_closed_fist_asl_a", "diag_closed_fist_asl_s"):
+            assert chunk.frames[30].contact_word == 0x8888
+            assert neg_prov.pinch_intent_active == (False, False)
+            assert neg_prov.thumb_index_relation == ("observed_separation", "observed_separation")
+        elif name == "diag_pinch_explicit_separation":
+            assert neg_prov.thumb_index_relation == ("observed_separation", "observed_separation")
+        elif name == "diag_pinch_missing_finger_bits":
+            mask30 = chunk.frames[30].bone_mask
+            assert (mask30 & diag.LEFT_THUMB_INDEX_MASK) == 0
+            assert (mask30 & diag.RIGHT_THUMB_INDEX_MASK) == 0
+
+
+def test_all_63488_fp16_and_246_golden_frames_byte_identical():
+    # All 246 frames across the 6 valid corpus OD3M files round-trip 100% byte-identically.
+    valid_paths = sorted(
+        p for p in GOLD.glob("*.od3m") if not p.name.startswith("invalid_")
+    )
+    total_frames = 0
+    for path in valid_paths:
+        raw = path.read_bytes()
+        chunk = unpack_chunk(raw)
+        assert pack_chunk(chunk) == raw
+        total_frames += len(chunk.frames)
+    assert total_frames == 246
+
+    # All 63,488 finite binary16 bit patterns preserve exact representation when encoded/decoded.
+    finite_count = 0
+    for bits in range(0x10000):
+        if (bits & 0x7C00) == 0x7C00:
+            continue  # Inf / NaN
+        finite_count += 1
+        val, = struct.unpack("<e", struct.pack("<H", bits))
+        repacked, = struct.unpack("<H", struct.pack("<e", val))
+        assert repacked == bits
+    assert finite_count == 63_488

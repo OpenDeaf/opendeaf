@@ -246,6 +246,28 @@ function meanConfidence(landmarks?: Landmark3D[] | null): number {
   return sum / landmarks.length;
 }
 
+function isEligibleHand(hand?: Landmark3D[] | null): hand is Landmark3D[] {
+  if (!hand || hand.length !== NUM_HAND_JOINTS) return false;
+  for (const lm of hand) {
+    if (
+      !Number.isFinite(lm.x) ||
+      !Number.isFinite(lm.y) ||
+      !Number.isFinite(lm.z) ||
+      !Number.isFinite(lm.confidence)
+    ) {
+      return false;
+    }
+  }
+  return meanConfidence(hand) >= 0.05;
+}
+
+function handSpan(hand: Landmark3D[], has3d: boolean): number {
+  if (has3d) return dist(hand[9], hand[0]);
+  const dx = hand[9].x - hand[0].x;
+  const dy = hand[9].y - hand[0].y;
+  return Math.hypot(dx, dy);
+}
+
 export interface NormalizeClipOptions {
   clipId: string;
   signLanguage: SignLanguageCode;
@@ -314,12 +336,12 @@ export function normalizeHolisticFrames(
 
   for (let i = 0; i < rawFrames.length; i++) {
     const rf = rawFrames[i];
-    if (rf.leftHand && rf.leftHand.length === NUM_HAND_JOINTS) {
-      const span = dist(rf.leftHand[9], rf.leftHand[0]) / clipScale;
+    if (isEligibleHand(rf.leftHand)) {
+      const span = handSpan(rf.leftHand, rf.has3d) / clipScale;
       if (span > EPS) leftPalmSpans.push(span);
     }
-    if (rf.rightHand && rf.rightHand.length === NUM_HAND_JOINTS) {
-      const span = dist(rf.rightHand[9], rf.rightHand[0]) / clipScale;
+    if (isEligibleHand(rf.rightHand)) {
+      const span = handSpan(rf.rightHand, rf.has3d) / clipScale;
       if (span > EPS) rightPalmSpans.push(span);
     }
   }
@@ -365,7 +387,7 @@ export function normalizeHolisticFrames(
       mirrorLeft: boolean,
       prevKeyPos: Vec3[] | null,
     ): { vec: number[]; keyPos: Vec3[] | null; present: boolean } => {
-      if (!hand || hand.length !== NUM_HAND_JOINTS || meanConfidence(hand) < 0.05) {
+      if (!isEligibleHand(hand)) {
         return { vec: new Array<number>(HAND_DIM).fill(0), keyPos: null, present: false };
       }
       const handTorso = hand.map((lm) => {

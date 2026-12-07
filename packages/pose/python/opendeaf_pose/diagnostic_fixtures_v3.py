@@ -27,6 +27,7 @@ Run from the repository root:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import math
 from pathlib import Path
 from typing import Sequence
@@ -40,12 +41,162 @@ Vec3 = tuple[float, float, float]
 FRAME_COUNT = 60
 CANONICAL_ROOT: Vec3 = (0.0, 0.95, 0.0)
 
+# Bitmasks for the 6 thumb+index finger bones per hand (25..30 left, 40..45 right).
+LEFT_THUMB_INDEX_MASK = sum(1 << i for i in range(25, 31))
+RIGHT_THUMB_INDEX_MASK = sum(1 << i for i in range(40, 46))
+
 FIXTURE_SPECS: tuple[tuple[str, UUID], ...] = (
     ("diag_open_hands", UUID("10000000-0000-4000-8000-000000000001")),
     ("diag_index_pip_100deg", UUID("10000000-0000-4000-8000-000000000002")),
     ("diag_thumb_index_pinch", UUID("10000000-0000-4000-8000-000000000003")),
     ("diag_palm_turnover_fixed_elbow", UUID("10000000-0000-4000-8000-000000000004")),
 )
+
+NEGATIVE_FIXTURE_SPECS: tuple[tuple[str, UUID], ...] = (
+    ("diag_closed_fist_asl_a", UUID("10000000-0000-4000-8000-000000000005")),
+    ("diag_closed_fist_asl_s", UUID("10000000-0000-4000-8000-000000000006")),
+    ("diag_handshape_asl_e", UUID("10000000-0000-4000-8000-000000000007")),
+    ("diag_handshape_asl_b", UUID("10000000-0000-4000-8000-000000000008")),
+    ("diag_pinch_explicit_separation", UUID("10000000-0000-4000-8000-000000000009")),
+    ("diag_pinch_missing_finger_bits", UUID("10000000-0000-4000-8000-00000000000a")),
+)
+
+
+@dataclass(frozen=True)
+class DiagnosticFixtureMetadata:
+    """Explicit provenance and thumb-index pinch intent metadata separate from v3 contact_word."""
+
+    name: str
+    stream_id: UUID
+    stream_kind: wire.StreamKind = "diagnostic_sample"
+    root_axis_support: tuple[bool, bool, bool] = (True, True, True)
+    per_eye_source: tuple[wire.EyeSource, wire.EyeSource] = ("unobserved", "unobserved")
+    forearm_twist_owner: tuple[wire.ForearmTwistOwner, wire.ForearmTwistOwner] = ("renderer", "renderer")
+    source_jaw_encoding: wire.SourceJawEncoding = "scalar_derived"
+    source_jaw_gain_rad: float = 0.25
+    calibration_version: str = wire.RIG_ID
+    pinch_intent_active: tuple[bool, bool] = (False, False)
+    thumb_index_relation: tuple[wire.ThumbIndexRelation, wire.ThumbIndexRelation] = (
+        "observed_separation",
+        "observed_separation",
+    )
+    pinch_plateau_frames: tuple[int, int] | None = None
+    lineage: str = "opendeaf.diagnostic_fixtures_v3.v2"
+
+    def pinch_state_for_frame(
+        self, frame_index: int
+    ) -> tuple[tuple[bool, bool], tuple[wire.ThumbIndexRelation, wire.ThumbIndexRelation]]:
+        """Return `(pinch_intent_active, thumb_index_relation)` for a specific frame index."""
+        if self.pinch_plateau_frames is not None:
+            start, end = self.pinch_plateau_frames
+            if start <= frame_index < end:
+                return self.pinch_intent_active, self.thumb_index_relation
+            return (False, False), ("observed_separation", "observed_separation")
+        return self.pinch_intent_active, self.thumb_index_relation
+
+    def to_provenance_message(
+        self,
+        *,
+        stream_id: UUID | str | None = None,
+        metadata_revision: int = 0,
+        sample_fallback: bool = False,
+        frame_index: int | None = None,
+    ) -> wire.ProvenanceMessage:
+        if frame_index is not None:
+            intent, relation = self.pinch_state_for_frame(frame_index)
+        else:
+            intent, relation = self.pinch_intent_active, self.thumb_index_relation
+        resolved_id = str(self.stream_id) if stream_id is None else str(UUID(str(stream_id)))
+        return wire.ProvenanceMessage(
+            stream_id=resolved_id,
+            metadata_revision=metadata_revision,
+            stream_kind=self.stream_kind,
+            sample_fallback=sample_fallback,
+            root_axis_support=self.root_axis_support,
+            per_eye_source=self.per_eye_source,
+            forearm_twist_owner=self.forearm_twist_owner,
+            source_jaw_encoding=self.source_jaw_encoding,
+            source_jaw_gain_rad=self.source_jaw_gain_rad,
+            calibration_version=self.calibration_version,
+            controls_applied=[],
+            pinch_intent_active=intent,
+            thumb_index_relation=relation,
+            source_id=self.name,
+            lineage=self.lineage,
+            measurement_support="generated",
+        )
+
+
+DIAGNOSTIC_FIXTURE_METADATA: dict[str, DiagnosticFixtureMetadata] = {
+    "diag_open_hands": DiagnosticFixtureMetadata(
+        name="diag_open_hands",
+        stream_id=FIXTURE_SPECS[0][1],
+        pinch_intent_active=(False, False),
+        thumb_index_relation=("observed_separation", "observed_separation"),
+    ),
+    "diag_index_pip_100deg": DiagnosticFixtureMetadata(
+        name="diag_index_pip_100deg",
+        stream_id=FIXTURE_SPECS[1][1],
+        pinch_intent_active=(False, False),
+        thumb_index_relation=("observed_separation", "observed_separation"),
+    ),
+    "diag_thumb_index_pinch": DiagnosticFixtureMetadata(
+        name="diag_thumb_index_pinch",
+        stream_id=FIXTURE_SPECS[2][1],
+        pinch_intent_active=(True, True),
+        thumb_index_relation=("contact", "contact"),
+        pinch_plateau_frames=(15, 45),
+    ),
+    "diag_palm_turnover_fixed_elbow": DiagnosticFixtureMetadata(
+        name="diag_palm_turnover_fixed_elbow",
+        stream_id=FIXTURE_SPECS[3][1],
+        pinch_intent_active=(False, False),
+        thumb_index_relation=("observed_separation", "observed_separation"),
+    ),
+    "diag_closed_fist_asl_a": DiagnosticFixtureMetadata(
+        name="diag_closed_fist_asl_a",
+        stream_id=NEGATIVE_FIXTURE_SPECS[0][1],
+        pinch_intent_active=(False, False),
+        thumb_index_relation=("observed_separation", "observed_separation"),
+    ),
+    "diag_closed_fist_asl_s": DiagnosticFixtureMetadata(
+        name="diag_closed_fist_asl_s",
+        stream_id=NEGATIVE_FIXTURE_SPECS[1][1],
+        pinch_intent_active=(False, False),
+        thumb_index_relation=("observed_separation", "observed_separation"),
+    ),
+    "diag_handshape_asl_e": DiagnosticFixtureMetadata(
+        name="diag_handshape_asl_e",
+        stream_id=NEGATIVE_FIXTURE_SPECS[2][1],
+        pinch_intent_active=(False, False),
+        thumb_index_relation=("observed_separation", "observed_separation"),
+    ),
+    "diag_handshape_asl_b": DiagnosticFixtureMetadata(
+        name="diag_handshape_asl_b",
+        stream_id=NEGATIVE_FIXTURE_SPECS[3][1],
+        pinch_intent_active=(False, False),
+        thumb_index_relation=("observed_separation", "observed_separation"),
+    ),
+    "diag_pinch_explicit_separation": DiagnosticFixtureMetadata(
+        name="diag_pinch_explicit_separation",
+        stream_id=NEGATIVE_FIXTURE_SPECS[4][1],
+        pinch_intent_active=(True, True),
+        thumb_index_relation=("observed_separation", "observed_separation"),
+        pinch_plateau_frames=(15, 45),
+    ),
+    "diag_pinch_missing_finger_bits": DiagnosticFixtureMetadata(
+        name="diag_pinch_missing_finger_bits",
+        stream_id=NEGATIVE_FIXTURE_SPECS[5][1],
+        pinch_intent_active=(True, True),
+        thumb_index_relation=("contact", "contact"),
+        pinch_plateau_frames=(15, 45),
+    ),
+}
+
+
+def get_diagnostic_fixture_metadata(name: str) -> DiagnosticFixtureMetadata | None:
+    """Return explicit provenance and pinch-intent metadata for a named diagnostic fixture."""
+    return DIAGNOSTIC_FIXTURE_METADATA.get(name.removesuffix(".od3m"))
 
 IDENTITY_MAT: Mat3 = (
     (1.0, 0.0, 0.0),
@@ -340,8 +491,10 @@ def build_diag_thumb_index_pinch() -> wire.MotionChunk:
                 mats[mcp + 1] = _finger_delta(side_sign, False, flex_deg=relax * env)
                 mats[mcp + 2] = _finger_delta(side_sign, False, flex_deg=0.6 * relax * env)
 
-        # Mark own-palm contact bits observed during full pinch plateau (bits 3/11 left, 7/15 right).
-        contact_word = 0x8888 if env >= 0.99 else 0x8800
+        # Own-palm contact bits (bits 3/11 left, 7/15 right) are observed NO-contact (0x8800)
+        # during an O-pinch because fingertips meet thumb-to-index, NOT the own palm.
+        # Thumb-index pinch intent is published independently via DIAGNOSTIC_FIXTURE_METADATA.
+        contact_word = 0x8800
         frames.append(_build_frame(mats, i, contact_word=contact_word))
 
     return wire.MotionChunk(
@@ -394,14 +547,211 @@ def build_diag_palm_turnover_fixed_elbow() -> wire.MotionChunk:
     )
 
 
-def build_all_diagnostic_chunks() -> dict[str, wire.MotionChunk]:
-    """Return all four deterministic diagnostic MotionChunk proofs keyed by stem name."""
+def build_diag_closed_fist_asl_a() -> wire.MotionChunk:
+    """Negative pinch fixture: bilateral ASL 'A' closed fist with thumb along radial side of index."""
+    frames: list[wire.MotionFrame] = []
+    l_up, l_lo, l_ha = _signing_space_arm_deltas(inward_bias=0.40, wrist_up_z=0.30)
+
+    for i in range(FRAME_COUNT):
+        mats = [IDENTITY_MAT] * wire.BONE_COUNT
+        _set_mirrored_arms(mats, l_up, l_lo, l_ha)
+        env = _trapezoid_envelope(i, total=FRAME_COUNT, ramp=15)
+
+        for side_sign, base in ((1.0, 25), (-1.0, 40)):
+            # Thumb adducted upright along radial flank of curled index finger (no O-pinch opposition).
+            mats[base + 0] = _finger_delta(
+                side_sign, True, flex_deg=24.0 * env, abd_deg=-8.0 * env, opp_deg=18.0 * env
+            )
+            mats[base + 1] = _finger_delta(side_sign, True, flex_deg=12.0 * env)
+            mats[base + 2] = _finger_delta(side_sign, True, flex_deg=8.0 * env)
+
+            # All four fingers tightly curled into own palm.
+            for f_idx in range(4):
+                mcp = base + 3 + f_idx * 3
+                mats[mcp + 0] = _finger_delta(side_sign, False, flex_deg=86.0 * env, abd_deg=0.0)
+                mats[mcp + 1] = _finger_delta(side_sign, False, flex_deg=96.0 * env)
+                mats[mcp + 2] = _finger_delta(side_sign, False, flex_deg=70.0 * env)
+
+        # Curled fingertips genuinely contact own palm on plateau; thumb-index intent remains False.
+        contact_word = 0x8888 if env >= 0.99 else 0x8800
+        frames.append(_build_frame(mats, i, contact_word=contact_word))
+
+    return wire.MotionChunk(
+        stream_id=NEGATIVE_FIXTURE_SPECS[0][1],
+        first_frame_index=0,
+        metadata_revision=0,
+        final=True,
+        frames=tuple(frames),
+    )
+
+
+def build_diag_closed_fist_asl_s() -> wire.MotionChunk:
+    """Negative pinch fixture: bilateral ASL 'S' closed fist with thumb wrapped across curled fingers."""
+    frames: list[wire.MotionFrame] = []
+    l_up, l_lo, l_ha = _signing_space_arm_deltas(inward_bias=0.40, wrist_up_z=0.30)
+
+    for i in range(FRAME_COUNT):
+        mats = [IDENTITY_MAT] * wire.BONE_COUNT
+        _set_mirrored_arms(mats, l_up, l_lo, l_ha)
+        env = _trapezoid_envelope(i, total=FRAME_COUNT, ramp=15)
+
+        for side_sign, base in ((1.0, 25), (-1.0, 40)):
+            # Thumb folded across dorsal/middle phalanges of curled index & middle fingers.
+            mats[base + 0] = _finger_delta(
+                side_sign, True, flex_deg=44.0 * env, abd_deg=-12.0 * env, opp_deg=54.0 * env
+            )
+            mats[base + 1] = _finger_delta(side_sign, True, flex_deg=34.0 * env)
+            mats[base + 2] = _finger_delta(side_sign, True, flex_deg=38.0 * env)
+
+            # All four fingers tightly curled into own palm.
+            for f_idx in range(4):
+                mcp = base + 3 + f_idx * 3
+                mats[mcp + 0] = _finger_delta(side_sign, False, flex_deg=88.0 * env, abd_deg=0.0)
+                mats[mcp + 1] = _finger_delta(side_sign, False, flex_deg=98.0 * env)
+                mats[mcp + 2] = _finger_delta(side_sign, False, flex_deg=72.0 * env)
+
+        contact_word = 0x8888 if env >= 0.99 else 0x8800
+        frames.append(_build_frame(mats, i, contact_word=contact_word))
+
+    return wire.MotionChunk(
+        stream_id=NEGATIVE_FIXTURE_SPECS[1][1],
+        first_frame_index=0,
+        metadata_revision=0,
+        final=True,
+        frames=tuple(frames),
+    )
+
+
+def build_diag_handshape_asl_e() -> wire.MotionChunk:
+    """Negative pinch fixture: bilateral ASL 'E' clawed fingers resting above folded thumb."""
+    frames: list[wire.MotionFrame] = []
+    l_up, l_lo, l_ha = _signing_space_arm_deltas(inward_bias=0.42, wrist_up_z=0.30)
+
+    for i in range(FRAME_COUNT):
+        mats = [IDENTITY_MAT] * wire.BONE_COUNT
+        _set_mirrored_arms(mats, l_up, l_lo, l_ha)
+        env = _trapezoid_envelope(i, total=FRAME_COUNT, ramp=15)
+
+        for side_sign, base in ((1.0, 25), (-1.0, 40)):
+            mats[base + 0] = _finger_delta(
+                side_sign, True, flex_deg=48.0 * env, abd_deg=-14.0 * env, opp_deg=52.0 * env
+            )
+            mats[base + 1] = _finger_delta(side_sign, True, flex_deg=36.0 * env)
+            mats[base + 2] = _finger_delta(side_sign, True, flex_deg=42.0 * env)
+            for f_idx in range(4):
+                mcp = base + 3 + f_idx * 3
+                mats[mcp + 0] = _finger_delta(side_sign, False, flex_deg=55.0 * env, abd_deg=0.0)
+                mats[mcp + 1] = _finger_delta(side_sign, False, flex_deg=92.0 * env)
+                mats[mcp + 2] = _finger_delta(side_sign, False, flex_deg=78.0 * env)
+
+        frames.append(_build_frame(mats, i, contact_word=0x8800))
+
+    return wire.MotionChunk(
+        stream_id=NEGATIVE_FIXTURE_SPECS[2][1],
+        first_frame_index=0,
+        metadata_revision=0,
+        final=True,
+        frames=tuple(frames),
+    )
+
+
+def build_diag_handshape_asl_b() -> wire.MotionChunk:
+    """Negative pinch fixture: bilateral ASL 'B' flat extended adducted fingers with tucked thumb."""
+    frames: list[wire.MotionFrame] = []
+    l_up, l_lo, l_ha = _signing_space_arm_deltas(inward_bias=0.36, wrist_up_z=0.32)
+
+    for i in range(FRAME_COUNT):
+        mats = [IDENTITY_MAT] * wire.BONE_COUNT
+        _set_mirrored_arms(mats, l_up, l_lo, l_ha)
+        env = _trapezoid_envelope(i, total=FRAME_COUNT, ramp=15)
+
+        for side_sign, base in ((1.0, 25), (-1.0, 40)):
+            mats[base + 0] = _finger_delta(
+                side_sign, True, flex_deg=42.0 * env, abd_deg=-15.0 * env, opp_deg=55.0 * env
+            )
+            mats[base + 1] = _finger_delta(side_sign, True, flex_deg=28.0 * env)
+            mats[base + 2] = _finger_delta(side_sign, True, flex_deg=22.0 * env)
+            for f_idx in range(4):
+                mcp = base + 3 + f_idx * 3
+                mats[mcp + 0] = _finger_delta(side_sign, False, flex_deg=2.0 * env, abd_deg=0.0)
+                mats[mcp + 1] = _finger_delta(side_sign, False, flex_deg=2.0 * env)
+                mats[mcp + 2] = _finger_delta(side_sign, False, flex_deg=1.0 * env)
+
+        frames.append(_build_frame(mats, i, contact_word=0x8800))
+
+    return wire.MotionChunk(
+        stream_id=NEGATIVE_FIXTURE_SPECS[3][1],
+        first_frame_index=0,
+        metadata_revision=0,
+        final=True,
+        frames=tuple(frames),
+    )
+
+
+def build_diag_pinch_explicit_separation() -> wire.MotionChunk:
+    """Negative pinch fixture: near-pinch pose paired with explicit observed_separation provenance."""
+    pinch = build_diag_thumb_index_pinch()
+    return wire.MotionChunk(
+        stream_id=NEGATIVE_FIXTURE_SPECS[4][1],
+        first_frame_index=pinch.first_frame_index,
+        metadata_revision=pinch.metadata_revision,
+        final=pinch.final,
+        frames=pinch.frames,
+    )
+
+
+def build_diag_pinch_missing_finger_bits() -> wire.MotionChunk:
+    """Negative pinch fixture: pinch pose with thumb/index bone validity bits cleared & canonical fills."""
+    pinch = build_diag_thumb_index_pinch()
+    cleared_mask = wire.BONE_MASK & ~(LEFT_THUMB_INDEX_MASK | RIGHT_THUMB_INDEX_MASK)
+    masked_frames: list[wire.MotionFrame] = []
+    for frame in pinch.frames:
+        rotations = tuple(
+            wire.IDENTITY if not (cleared_mask & (1 << idx)) else rot
+            for idx, rot in enumerate(frame.rotations)
+        )
+        masked_frames.append(
+            wire.MotionFrame(
+                root=frame.root,
+                rotations=rotations,
+                face=frame.face,
+                contact_word=frame.contact_word,
+                bone_mask=cleared_mask,
+                face_mask=frame.face_mask,
+            )
+        )
+    return wire.MotionChunk(
+        stream_id=NEGATIVE_FIXTURE_SPECS[5][1],
+        first_frame_index=pinch.first_frame_index,
+        metadata_revision=pinch.metadata_revision,
+        final=pinch.final,
+        frames=tuple(masked_frames),
+    )
+
+
+def build_negative_pinch_fixtures() -> dict[str, wire.MotionChunk]:
+    """Return all deterministic negative-pinch regression fixtures (ASL A/S/E/B, separation, missing bits)."""
     return {
+        "diag_closed_fist_asl_a": build_diag_closed_fist_asl_a(),
+        "diag_closed_fist_asl_s": build_diag_closed_fist_asl_s(),
+        "diag_handshape_asl_e": build_diag_handshape_asl_e(),
+        "diag_handshape_asl_b": build_diag_handshape_asl_b(),
+        "diag_pinch_explicit_separation": build_diag_pinch_explicit_separation(),
+        "diag_pinch_missing_finger_bits": build_diag_pinch_missing_finger_bits(),
+    }
+
+
+def build_all_diagnostic_chunks(*, include_negatives: bool = False) -> dict[str, wire.MotionChunk]:
+    """Return deterministic diagnostic MotionChunk proofs keyed by stem name."""
+    chunks = {
         "diag_open_hands": build_diag_open_hands(),
         "diag_index_pip_100deg": build_diag_index_pip_100deg(),
         "diag_thumb_index_pinch": build_diag_thumb_index_pinch(),
         "diag_palm_turnover_fixed_elbow": build_diag_palm_turnover_fixed_elbow(),
     }
+    if include_negatives:
+        chunks.update(build_negative_pinch_fixtures())
+    return chunks
 
 
 def write_diagnostic_fixtures(output_dirs: Sequence[Path]) -> list[Path]:

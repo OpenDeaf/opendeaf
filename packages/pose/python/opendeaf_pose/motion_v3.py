@@ -5,12 +5,21 @@ from __future__ import annotations
 import math
 import struct
 from dataclasses import dataclass
-from typing import Annotated, Literal, Sequence
+from typing import Annotated, Any, Literal, Sequence
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, TypeAdapter, model_serializer
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    TypeAdapter,
+    model_serializer,
+)
 
 SCHEMA_ID = "opendeaf.motion.v3"
+PROVENANCE_SCHEMA_ID = "opendeaf.provenance.v1"
 RIG_ID = "opensign.vrm55.v1"
 RIG_HASH = "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de"
 FPS = 30
@@ -196,12 +205,126 @@ def unpack_chunk(data: bytes | memoryview) -> MotionChunk:
     return MotionChunk(UUID(bytes=uuid), first, revision, bool(flags), frames)
 
 
-# CONTROL_MESSAGES.json_schema() exposes both schemas to clients.
+# CONTROL_MESSAGES.json_schema() exposes legacy start/loci schemas to clients.
+# NEGOTIATED_CONTROL_MESSAGES extends discrimination with opendeaf.provenance.v1.
 StreamID = Annotated[str, Field(min_length=36, max_length=36, pattern=(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 ))]
-UInt32 = Annotated[int, Field(ge=0, le=0xffffffff)]
-Anchor = tuple[float, float, float]
+NonEmptyStr = Annotated[str, Field(min_length=1)]
+
+
+def _parse_bounded_int(value: Any, *, minimum: int, maximum: int, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must not be boolean")
+    if isinstance(value, int):
+        iv = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be a finite integral number")
+        if abs(value) > MAX_SAFE_INTEGER:
+            raise ValueError(f"{name} exceeds safe integer bounds")
+        iv = int(value)
+    else:
+        raise ValueError(f"{name} must be an integer")
+    if not minimum <= iv <= maximum:
+        raise ValueError(f"{name} must be in [{minimum}, {maximum}]")
+    return iv
+
+
+def _coerce_u32(value: Any) -> int:
+    return _parse_bounded_int(value, minimum=0, maximum=0xffffffff, name="u32")
+
+
+def _coerce_fps30(value: Any) -> int:
+    return _parse_bounded_int(value, minimum=FPS, maximum=FPS, name="fps")
+
+
+def _coerce_t0_us(value: Any) -> int:
+    return _parse_bounded_int(value, minimum=0, maximum=MAX_SAFE_INTEGER, name="t0_us")
+
+
+def _coerce_anchor(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        if len(value) != 3:
+            raise ValueError("anchor must have exactly 3 finite coordinates")
+        coords: list[float] = []
+        for coord in value:
+            if isinstance(coord, bool) or not isinstance(coord, (int, float)):
+                raise ValueError("anchor coordinates must be finite numbers")
+            fval = float(coord)
+            if not math.isfinite(fval):
+                raise ValueError("anchor coordinates must be finite")
+            coords.append(fval)
+        return (coords[0], coords[1], coords[2])
+    return value
+
+
+def _coerce_strict_bool_tuple(value: Any, *, length: int, name: str) -> tuple[bool, ...]:
+    if not isinstance(value, (list, tuple)) or len(value) != length:
+        raise ValueError(f"{name} must have length {length}")
+    if not all(type(v) is bool for v in value):
+        raise ValueError(f"{name} elements must be booleans")
+    return tuple(value)
+
+
+def _coerce_str_tuple(value: Any, *, length: int, name: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or len(value) != length:
+        raise ValueError(f"{name} must have length {length}")
+    if not all(type(v) is str for v in value):
+        raise ValueError(f"{name} elements must be strings")
+    return tuple(value)
+
+
+def _coerce_nonneg_finite_float(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("expected finite non-negative number")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError("expected finite non-negative number")
+    return fval
+
+
+UInt32 = Annotated[int, BeforeValidator(_coerce_u32), Field(ge=0, le=0xffffffff)]
+Fps30 = Annotated[int, BeforeValidator(_coerce_fps30), Field(ge=FPS, le=FPS)]
+TimestampUs = Annotated[int, BeforeValidator(_coerce_t0_us), Field(ge=0, le=MAX_SAFE_INTEGER)]
+Anchor = Annotated[tuple[float, float, float], BeforeValidator(_coerce_anchor)]
+
+StreamKind = Literal[
+    "capture_gold_multiview",
+    "capture_broadcast_lift",
+    "capture_phone_2d",
+    "generated_render",
+    "diagnostic_sample",
+]
+EyeSource = Literal["native_arkit", "derived_listing", "unobserved"]
+ForearmTwistOwner = Literal["producer", "renderer", "none"]
+SourceJawEncoding = Literal["measured_rotation", "scalar_derived"]
+ThumbIndexRelation = Literal["unknown", "contact", "observed_separation"]
+MeasurementSupport = Literal["measured", "derived", "generated", "unknown"]
+
+BoolTriple = Annotated[
+    tuple[bool, bool, bool],
+    BeforeValidator(lambda v: _coerce_strict_bool_tuple(v, length=3, name="root_axis_support")),
+]
+BoolPair = Annotated[
+    tuple[bool, bool],
+    BeforeValidator(lambda v: _coerce_strict_bool_tuple(v, length=2, name="pinch_intent_active")),
+]
+EyeSourcePair = Annotated[
+    tuple[EyeSource, EyeSource],
+    BeforeValidator(lambda v: _coerce_str_tuple(v, length=2, name="per_eye_source")),
+]
+ForearmTwistOwnerPair = Annotated[
+    tuple[ForearmTwistOwner, ForearmTwistOwner],
+    BeforeValidator(lambda v: _coerce_str_tuple(v, length=2, name="forearm_twist_owner")),
+]
+ThumbIndexRelationPair = Annotated[
+    tuple[ThumbIndexRelation, ThumbIndexRelation],
+    BeforeValidator(lambda v: _coerce_str_tuple(v, length=2, name="thumb_index_relation")),
+]
+NonNegFiniteFloat = Annotated[float, BeforeValidator(_coerce_nonneg_finite_float), Field(ge=0.0)]
 
 
 class _Control(BaseModel):
@@ -215,8 +338,8 @@ class StartMessage(_Control):
     type: Literal["start"]
     rig_id: Literal["opensign.vrm55.v1"]
     rig_hash: Literal["b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de"]
-    fps: Annotated[int, Field(strict=True, ge=30, le=30)]
-    t0_us: Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER)]
+    fps: Fps30
+    t0_us: TimestampUs
 
 
 class LociAnchors(BaseModel):
@@ -238,7 +361,89 @@ class LociAnchors(BaseModel):
 class LociMessage(_Control):
     type: Literal["loci"]
     anchors: LociAnchors
-    source_span_ids: list[Annotated[str, Field(min_length=1)]]
+    source_span_ids: list[NonEmptyStr]
+
+
+class ProvenanceMessage(BaseModel):
+    """Out-of-band negotiated provenance control (`opendeaf.provenance.v1`)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False, frozen=True)
+    type: Literal["provenance"] = "provenance"
+    schema_id: Literal["opendeaf.provenance.v1"] = PROVENANCE_SCHEMA_ID
+    stream_id: StreamID
+    metadata_revision: UInt32
+    stream_kind: StreamKind
+    sample_fallback: bool
+    root_axis_support: BoolTriple
+    per_eye_source: EyeSourcePair
+    forearm_twist_owner: ForearmTwistOwnerPair
+    source_jaw_encoding: SourceJawEncoding
+    source_jaw_gain_rad: NonNegFiniteFloat
+    calibration_version: NonEmptyStr
+    controls_applied: list[NonEmptyStr] = Field(default_factory=list)
+    pinch_intent_active: BoolPair = (False, False)
+    thumb_index_relation: ThumbIndexRelationPair = ("unknown", "unknown")
+    source_id: NonEmptyStr | None = None
+    lineage: NonEmptyStr | None = None
+    measurement_support: MeasurementSupport | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        for optional_key in ("source_id", "lineage", "measurement_support"):
+            if optional_key not in self.model_fields_set and data.get(optional_key) is None:
+                data.pop(optional_key, None)
+        return data
 
 
 CONTROL_MESSAGES = TypeAdapter(Annotated[StartMessage | LociMessage, Field(discriminator="type")])
+PROVENANCE_MESSAGE = TypeAdapter(ProvenanceMessage)
+NEGOTIATED_CONTROL_MESSAGES = TypeAdapter(
+    Annotated[StartMessage | LociMessage | ProvenanceMessage, Field(discriminator="type")]
+)
+
+
+class RevisionControlRegistry:
+    """Immutable revision snapshot ledger keyed by `(stream_id, metadata_revision)`."""
+
+    def __init__(self) -> None:
+        self._starts: dict[str, StartMessage] = {}
+        self._loci: dict[tuple[str, int], LociMessage] = {}
+        self._provenance: dict[tuple[str, int], ProvenanceMessage] = {}
+
+    def record(self, message: StartMessage | LociMessage | ProvenanceMessage) -> None:
+        if isinstance(message, StartMessage):
+            existing = self._starts.get(message.stream_id)
+            if existing is not None and existing.model_dump(mode="json") != message.model_dump(mode="json"):
+                raise ValueError(f"conflicting start message for stream {message.stream_id}")
+            self._starts[message.stream_id] = message.model_copy(deep=True)
+            return
+
+        key = (message.stream_id, message.metadata_revision)
+        if isinstance(message, LociMessage):
+            existing_loci = self._loci.get(key)
+            if existing_loci is not None and existing_loci.model_dump(mode="json") != message.model_dump(mode="json"):
+                raise ValueError(f"conflicting loci snapshot for {key}")
+            self._loci[key] = message.model_copy(deep=True)
+            return
+
+        if isinstance(message, ProvenanceMessage):
+            existing_prov = self._provenance.get(key)
+            if existing_prov is not None and existing_prov.model_dump(mode="json") != message.model_dump(mode="json"):
+                raise ValueError(f"conflicting provenance snapshot for {key}")
+            self._provenance[key] = message.model_copy(deep=True)
+            return
+
+        raise TypeError(f"unsupported control message type: {type(message).__name__}")
+
+    def get_start(self, stream_id: str) -> StartMessage | None:
+        msg = self._starts.get(stream_id)
+        return msg.model_copy(deep=True) if msg is not None else None
+
+    def get_loci(self, stream_id: str, metadata_revision: int) -> LociMessage | None:
+        msg = self._loci.get((stream_id, metadata_revision))
+        return msg.model_copy(deep=True) if msg is not None else None
+
+    def get_provenance(self, stream_id: str, metadata_revision: int) -> ProvenanceMessage | None:
+        msg = self._provenance.get((stream_id, metadata_revision))
+        return msg.model_copy(deep=True) if msg is not None else None

@@ -181,6 +181,7 @@ def normalize_holistic_sequence(
     right_hand_conf: Optional[np.ndarray] = None,
     arkit_blendshapes: Optional[np.ndarray] = None,
     face_ratios: Optional[np.ndarray] = None,
+    face_ratios_mask: Optional[np.ndarray] = None,
     head_rot6d: Optional[np.ndarray] = None,
     has_3d: bool = True,
     spoken_language: Optional[str] = None,
@@ -193,6 +194,10 @@ def normalize_holistic_sequence(
     t_len = int(body_xyz.shape[0])
     if body_xyz.shape != (t_len, NUM_BODY_JOINTS, 3):
         raise ValueError(f"Expected body_xyz shape [T, {NUM_BODY_JOINTS}, 3], got {body_xyz.shape}")
+    if face_ratios_mask is not None:
+        face_ratios_mask = np.asarray(face_ratios_mask, dtype=bool)
+        if face_ratios_mask.shape != (t_len,):
+            raise ValueError(f"Expected face_ratios_mask shape ({t_len},), got {face_ratios_mask.shape}")
 
     bases = []
     origins = []
@@ -294,13 +299,16 @@ def normalize_holistic_sequence(
             if arkit_blendshapes is not None
             else np.zeros(NUM_ARKIT_BLENDSHAPES, dtype=np.float32)
         )
+        has_arkit_arr[t] = arkit_blendshapes is not None
+        ratio_supported = face_ratios is not None and (
+            face_ratios_mask is None or bool(face_ratios_mask[t])
+        )
         ratios = (
             np.asarray(face_ratios[t], dtype=np.float32)
-            if face_ratios is not None
+            if ratio_supported
             else np.zeros(NUM_FACE_RATIOS, dtype=np.float32)
         )
-        has_arkit_arr[t] = arkit_blendshapes is not None
-        has_ratios_arr[t] = face_ratios is not None
+        has_ratios_arr[t] = ratio_supported
         features[t, FACE_SLICE] = np.concatenate([h_rot, h_rot_vel, arkit, ratios])
 
         b_c = float(np.clip(np.mean(body_conf[t]), 0.0, 1.0))
@@ -331,30 +339,83 @@ def normalize_holistic_sequence(
     )
 
 
-def compute_face_ratios_from_68(face68_xy: np.ndarray) -> np.ndarray:
-    """Compute 10 normalized geometric facial NMM ratios from 68-keypoint 2D DWPose/OpenPose face."""
-    t_len = face68_xy.shape[0]
+def compute_face_ratios_from_68(
+    face68_xy: np.ndarray,
+    face68_conf: Optional[np.ndarray] = None,
+    *,
+    min_confidence: float = 0.05,
+    return_mask: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Compute 10 normalized geometric facial NMM ratios from 68-keypoint 2D DWPose/OpenPose face.
+
+    Requires measured contributing landmarks (`conf >= min_confidence` and finite coords)
+    and a non-degenerate inter-ocular denominator (`inter_ocular > EPS`). Unsupported
+    channels or frames are emitted as `0.0` (never fabricating `lip_pucker=5.0` from zero
+    confidence) and flagged `False` in the returned frame-support mask.
+    """
+    arr = np.asarray(face68_xy, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[1] != 68 or arr.shape[2] < 2:
+        raise ValueError(f"Expected face68_xy shape [T, 68, 2|3], got {arr.shape}")
+    t_len = int(arr.shape[0])
+    xy = arr[:, :, :2]
+
+    if face68_conf is not None:
+        conf = np.asarray(face68_conf, dtype=np.float32)
+        if conf.shape != (t_len, 68):
+            raise ValueError(f"Expected face68_conf shape ({t_len}, 68), got {conf.shape}")
+    elif arr.shape[2] >= 3:
+        conf = arr[:, :, 2]
+    else:
+        conf = np.ones((t_len, 68), dtype=np.float32)
+
     ratios = np.zeros((t_len, NUM_FACE_RATIOS), dtype=np.float32)
+    supported = np.zeros((t_len,), dtype=bool)
+
     for t in range(t_len):
-        pts = face68_xy[t]
+        pts = xy[t]
+        c = conf[t]
+
+        def _group_measured(indices: tuple[int, ...] | range) -> bool:
+            idx = list(indices)
+            return bool(
+                np.all(np.isfinite(pts[idx]))
+                and np.all(np.isfinite(c[idx]))
+                and np.all(c[idx] >= min_confidence)
+            )
+
+        eye_l_ok = _group_measured(range(36, 42))
+        eye_r_ok = _group_measured(range(42, 48))
+        if not (eye_l_ok and eye_r_ok):
+            continue
+
         eye_l = np.mean(pts[36:42], axis=0)
         eye_r = np.mean(pts[42:48], axis=0)
-        inter_ocular = max(float(np.linalg.norm(eye_r - eye_l)), EPS)
+        inter_ocular = float(np.linalg.norm(eye_r - eye_l))
+        if not np.isfinite(inter_ocular) or inter_ocular <= EPS:
+            continue
 
-        brow_l = np.mean(pts[17:22], axis=0)
-        brow_r = np.mean(pts[22:27], axis=0)
-        left_brow_h = float(np.linalg.norm(brow_l - eye_l)) / inter_ocular
-        right_brow_h = float(np.linalg.norm(brow_r - eye_r)) / inter_ocular
-        brow_furrow = float(np.linalg.norm(pts[22] - pts[21])) / inter_ocular
+        brow_l_ok = _group_measured(range(17, 22))
+        brow_r_ok = _group_measured(range(22, 27))
+        furrow_ok = _group_measured((21, 22))
+        mouth_corners_ok = _group_measured((48, 54))
+        mouth_vertical_ok = _group_measured((62, 66))
+
+        left_brow_h = float(np.linalg.norm(np.mean(pts[17:22], axis=0) - eye_l)) / inter_ocular if brow_l_ok else 0.0
+        right_brow_h = float(np.linalg.norm(np.mean(pts[22:27], axis=0) - eye_r)) / inter_ocular if brow_r_ok else 0.0
+        brow_furrow = float(np.linalg.norm(pts[22] - pts[21])) / inter_ocular if furrow_ok else 0.0
 
         left_eye_open = float(np.linalg.norm(pts[37] - pts[41]) + np.linalg.norm(pts[38] - pts[40])) / (2.0 * inter_ocular)
         right_eye_open = float(np.linalg.norm(pts[43] - pts[47]) + np.linalg.norm(pts[44] - pts[46])) / (2.0 * inter_ocular)
 
-        mouth_w = float(np.linalg.norm(pts[54] - pts[48])) / inter_ocular
-        mouth_open = float(np.linalg.norm(pts[66] - pts[62])) / inter_ocular
-        mouth_aspect = mouth_open / max(mouth_w, EPS)
-        lip_pucker = 1.0 / max(mouth_w + 0.2, EPS)
-        lip_corner_asym = float(pts[54, 1] - pts[48, 1]) / inter_ocular
+        mouth_w = float(np.linalg.norm(pts[54] - pts[48])) / inter_ocular if mouth_corners_ok else 0.0
+        mouth_open = float(np.linalg.norm(pts[66] - pts[62])) / inter_ocular if mouth_vertical_ok else 0.0
+        mouth_aspect = (
+            mouth_open / mouth_w
+            if (mouth_corners_ok and mouth_vertical_ok and mouth_w > EPS)
+            else 0.0
+        )
+        lip_pucker = 1.0 / max(mouth_w + 0.2, EPS) if mouth_corners_ok else 0.0
+        lip_corner_asym = float(pts[54, 1] - pts[48, 1]) / inter_ocular if mouth_corners_ok else 0.0
 
         ratios[t] = [
             left_brow_h,
@@ -368,8 +429,14 @@ def compute_face_ratios_from_68(face68_xy: np.ndarray) -> np.ndarray:
             lip_pucker,
             lip_corner_asym,
         ]
+        supported[t] = True
+
     # Clamp extreme 2D eye-distance division artifacts while preserving physical facial motion.
-    return np.clip(np.nan_to_num(ratios, nan=0.0, posinf=5.0, neginf=-5.0), -5.0, 5.0).astype(np.float32)
+    clipped = np.clip(np.nan_to_num(ratios, nan=0.0, posinf=5.0, neginf=-5.0), -5.0, 5.0).astype(np.float32)
+    clipped[~supported] = 0.0
+    if return_mask:
+        return clipped, supported
+    return clipped
 
 
 def coco133_to_dwpose128(
@@ -472,7 +539,9 @@ def dwpose128_to_canonical(
     rh_xyz[:, :, :2] = xy[:, 107:128]
     rh_conf = conf[:, 107:128]
 
-    face_ratios = compute_face_ratios_from_68(xy[:, 18:86])
+    face_ratios, face_ratios_mask = compute_face_ratios_from_68(
+        xy[:, 18:86], conf[:, 18:86], return_mask=True
+    )
 
     return normalize_holistic_sequence(
         body_xyz,
@@ -485,6 +554,7 @@ def dwpose128_to_canonical(
         right_hand_xyz=rh_xyz,
         right_hand_conf=rh_conf,
         face_ratios=face_ratios,
+        face_ratios_mask=face_ratios_mask,
         has_3d=False,
         spoken_language=spoken_language,
         written_script=written_script,
@@ -503,9 +573,13 @@ def mirror_canonical_sequence(features: np.ndarray) -> np.ndarray:
         body[:, :, r_idx, :] = tmp
     out[:, BODY_SLICE] = body.reshape(-1, 78)
 
-    # Swap left and right hand canonical streams (already mirror-shared!)
+    # Swap left and right hand canonical streams.
+    # Indices [0..81) and [84..102) are already mirror-shared, while [81..84) holds
+    # unmirrored torso-space wrist velocity (dx, dy, dz) whose X component must be reflected.
     lh = out[:, LEFT_HAND_SLICE].copy()
     rh = out[:, RIGHT_HAND_SLICE].copy()
+    lh[:, 81] *= -1.0
+    rh[:, 81] *= -1.0
     out[:, LEFT_HAND_SLICE] = rh
     out[:, RIGHT_HAND_SLICE] = lh
 

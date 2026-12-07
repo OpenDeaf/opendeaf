@@ -1,5 +1,6 @@
 // opendeaf.motion.v3 uses local rotation deltas in signer space. See spec/motion-v3/wire.md.
 export const MOTION_SCHEMA_ID = "opendeaf.motion.v3";
+export const PROVENANCE_SCHEMA_ID = "opendeaf.provenance.v1";
 export const MOTION_RIG_ID = "opensign.vrm55.v1";
 export const MOTION_RIG_HASH = "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de";
 export const MOTION_FPS = 30;
@@ -59,9 +60,72 @@ export interface LociMessage extends MotionControl {
 
 export type MotionControlMessage = StartMessage | LociMessage;
 
+export type StreamKind =
+  | "capture_gold_multiview"
+  | "capture_broadcast_lift"
+  | "capture_phone_2d"
+  | "generated_render"
+  | "diagnostic_sample";
+export type EyeSource = "native_arkit" | "derived_listing" | "unobserved";
+export type ForearmTwistOwner = "producer" | "renderer" | "none";
+export type SourceJawEncoding = "measured_rotation" | "scalar_derived";
+export type ThumbIndexRelation = "unknown" | "contact" | "observed_separation";
+export type MeasurementSupport = "measured" | "derived" | "generated" | "unknown";
+
+export interface ProvenanceMessage {
+  type: "provenance";
+  schema_id: typeof PROVENANCE_SCHEMA_ID;
+  stream_id: string;
+  metadata_revision: number;
+  stream_kind: StreamKind;
+  sample_fallback: boolean;
+  root_axis_support: readonly [boolean, boolean, boolean];
+  per_eye_source: readonly [EyeSource, EyeSource];
+  forearm_twist_owner: readonly [ForearmTwistOwner, ForearmTwistOwner];
+  source_jaw_encoding: SourceJawEncoding;
+  source_jaw_gain_rad: number;
+  calibration_version: string;
+  controls_applied: readonly string[];
+  pinch_intent_active: readonly [boolean, boolean];
+  thumb_index_relation: readonly [ThumbIndexRelation, ThumbIndexRelation];
+  source_id?: string;
+  lineage?: string;
+  measurement_support?: MeasurementSupport;
+}
+
+export type NegotiatedMotionControlMessage = StartMessage | LociMessage | ProvenanceMessage;
+
 const CONTROL_KEYS = ["schema_id", "stream_id", "metadata_revision", "type"] as const;
 const REQUIRED_LOCI = ["LOC_L", "LOC_R"] as const;
 const OPTIONAL_LOCI = ["LOC_CENTER", "LOC_TOP"] as const;
+const REQUIRED_PROVENANCE_KEYS = [
+  ...CONTROL_KEYS,
+  "stream_kind",
+  "sample_fallback",
+  "root_axis_support",
+  "per_eye_source",
+  "forearm_twist_owner",
+  "source_jaw_encoding",
+  "source_jaw_gain_rad",
+  "calibration_version",
+  "controls_applied",
+  "pinch_intent_active",
+  "thumb_index_relation",
+] as const;
+const OPTIONAL_PROVENANCE_KEYS = ["source_id", "lineage", "measurement_support"] as const;
+
+const STREAM_KINDS = new Set<string>([
+  "capture_gold_multiview",
+  "capture_broadcast_lift",
+  "capture_phone_2d",
+  "generated_render",
+  "diagnostic_sample",
+]);
+const EYE_SOURCES = new Set<string>(["native_arkit", "derived_listing", "unobserved"]);
+const FOREARM_OWNERS = new Set<string>(["producer", "renderer", "none"]);
+const JAW_ENCODINGS = new Set<string>(["measured_rotation", "scalar_derived"]);
+const THUMB_INDEX_RELATIONS = new Set<string>(["unknown", "contact", "observed_separation"]);
+const MEASUREMENT_SUPPORTS = new Set<string>(["measured", "derived", "generated", "unknown"]);
 
 function closedObject(
   value: unknown, required: readonly string[], optional: readonly string[] = [],
@@ -77,13 +141,77 @@ function closedObject(
   return value as Record<string, unknown>;
 }
 
+function validateStreamId(value: unknown): void {
+  if (typeof value !== "string" || value.length !== 36 || !UUID.test(value)) {
+    throw new RangeError("invalid motion stream ID");
+  }
+}
+
+function validateBoolTuple(value: unknown, length: number, name: string): void {
+  if (!Array.isArray(value) || value.length !== length ||
+      Array.from(value).some(item => typeof item !== "boolean")) {
+    throw new RangeError(`invalid ${name}`);
+  }
+}
+
+function validateEnumTuple(value: unknown, length: number, allowed: ReadonlySet<string>, name: string): void {
+  if (!Array.isArray(value) || value.length !== length ||
+      Array.from(value).some(item => typeof item !== "string" || !allowed.has(item))) {
+    throw new RangeError(`invalid ${name}`);
+  }
+}
+
+function validateProvenanceMessage(value: unknown): asserts value is ProvenanceMessage {
+  const control = closedObject(value, REQUIRED_PROVENANCE_KEYS, OPTIONAL_PROVENANCE_KEYS);
+  if (control.type !== "provenance" || control.schema_id !== PROVENANCE_SCHEMA_ID) {
+    throw new RangeError("invalid provenance schema or type");
+  }
+  validateStreamId(control.stream_id);
+  uint(control.metadata_revision as number, U32_MAX, "metadata revision");
+  if (typeof control.stream_kind !== "string" || !STREAM_KINDS.has(control.stream_kind)) {
+    throw new RangeError("invalid stream_kind");
+  }
+  if (typeof control.sample_fallback !== "boolean") {
+    throw new RangeError("invalid sample_fallback");
+  }
+  validateBoolTuple(control.root_axis_support, 3, "root_axis_support");
+  validateEnumTuple(control.per_eye_source, 2, EYE_SOURCES, "per_eye_source");
+  validateEnumTuple(control.forearm_twist_owner, 2, FOREARM_OWNERS, "forearm_twist_owner");
+  if (typeof control.source_jaw_encoding !== "string" || !JAW_ENCODINGS.has(control.source_jaw_encoding)) {
+    throw new RangeError("invalid source_jaw_encoding");
+  }
+  if (typeof control.source_jaw_gain_rad !== "number" ||
+      !Number.isFinite(control.source_jaw_gain_rad) || control.source_jaw_gain_rad < 0) {
+    throw new RangeError("invalid source_jaw_gain_rad");
+  }
+  if (typeof control.calibration_version !== "string" || control.calibration_version.length === 0) {
+    throw new RangeError("invalid calibration_version");
+  }
+  if (!Array.isArray(control.controls_applied) ||
+      Array.from(control.controls_applied).some(item => typeof item !== "string" || item.length === 0)) {
+    throw new RangeError("invalid controls_applied");
+  }
+  validateBoolTuple(control.pinch_intent_active, 2, "pinch_intent_active");
+  validateEnumTuple(control.thumb_index_relation, 2, THUMB_INDEX_RELATIONS, "thumb_index_relation");
+  if (control.source_id !== undefined && (typeof control.source_id !== "string" || control.source_id.length === 0)) {
+    throw new RangeError("invalid source_id");
+  }
+  if (control.lineage !== undefined && (typeof control.lineage !== "string" || control.lineage.length === 0)) {
+    throw new RangeError("invalid lineage");
+  }
+  if (control.measurement_support !== undefined &&
+      (typeof control.measurement_support !== "string" || !MEASUREMENT_SUPPORTS.has(control.measurement_support))) {
+    throw new RangeError("invalid measurement_support");
+  }
+}
+
 function validateMotionControl(value: unknown): asserts value is MotionControlMessage {
   const type = (value as Partial<MotionControlMessage> | null)?.type;
   let control: Record<string, unknown>;
   if (type === "start") {
     control = closedObject(value, [...CONTROL_KEYS, "rig_id", "rig_hash", "fps", "t0_us"]);
     if (control.rig_id !== MOTION_RIG_ID || control.rig_hash !== MOTION_RIG_HASH ||
-        control.fps !== MOTION_FPS) {
+        typeof control.fps !== "number" || !Number.isSafeInteger(control.fps) || control.fps !== MOTION_FPS) {
       throw new RangeError("invalid motion rig or fps");
     }
     uint(control.t0_us as number, Number.MAX_SAFE_INTEGER, "t0_us");
@@ -102,11 +230,20 @@ function validateMotionControl(value: unknown): asserts value is MotionControlMe
   } else {
     throw new RangeError("invalid motion control type");
   }
-  if (control.schema_id !== MOTION_SCHEMA_ID ||
-      typeof control.stream_id !== "string" || control.stream_id.length !== 36 || !UUID.test(control.stream_id)) {
-    throw new RangeError("invalid motion schema or stream ID");
+  if (control.schema_id !== MOTION_SCHEMA_ID) {
+    throw new RangeError("invalid motion schema");
   }
+  validateStreamId(control.stream_id);
   uint(control.metadata_revision as number, U32_MAX, "metadata revision");
+}
+
+function validateNegotiatedMotionControl(value: unknown): asserts value is NegotiatedMotionControlMessage {
+  const type = (value as Partial<NegotiatedMotionControlMessage> | null)?.type;
+  if (type === "provenance") {
+    validateProvenanceMessage(value);
+    return;
+  }
+  validateMotionControl(value);
 }
 
 export function decodeMotionControl(json: string): MotionControlMessage {
@@ -120,8 +257,109 @@ export function encodeMotionControl(message: MotionControlMessage): string {
   return JSON.stringify(message);
 }
 
+export function decodeProvenanceMessage(json: string): ProvenanceMessage {
+  const value: unknown = JSON.parse(json);
+  validateProvenanceMessage(value);
+  return value;
+}
+
+export function encodeProvenanceMessage(message: ProvenanceMessage): string {
+  validateProvenanceMessage(message);
+  return JSON.stringify(message);
+}
+
+export function decodeNegotiatedMotionControl(json: string): NegotiatedMotionControlMessage {
+  const value: unknown = JSON.parse(json);
+  validateNegotiatedMotionControl(value);
+  return value;
+}
+
+export function encodeNegotiatedMotionControl(message: NegotiatedMotionControlMessage): string {
+  validateNegotiatedMotionControl(message);
+  return JSON.stringify(message);
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const entries = Object.keys(record)
+      .filter((k) => record[k] !== undefined)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(child);
+    }
+  }
+  return value;
+}
+
+/**
+ * Immutable revision snapshot ledger keyed by `(stream_id, metadata_revision)`.
+ * Retains historical revisions across updates and rejects conflicting replays.
+ */
+export class MotionRevisionRegistry {
+  private readonly starts = new Map<string, { message: StartMessage; canonical: string }>();
+  private readonly loci = new Map<string, { message: LociMessage; canonical: string }>();
+  private readonly provenance = new Map<string, { message: ProvenanceMessage; canonical: string }>();
+
+  private revisionKey(streamId: string, metadataRevision: number): string {
+    return `${streamId}:${metadataRevision}`;
+  }
+
+  record(message: NegotiatedMotionControlMessage): void {
+    validateNegotiatedMotionControl(message);
+    const snapshot = deepFreeze(structuredClone(message));
+    const canonical = canonicalJson(snapshot);
+    if (snapshot.type === "start") {
+      const existing = this.starts.get(snapshot.stream_id);
+      if (existing && existing.canonical !== canonical) {
+        throw new RangeError(`conflicting start message for stream ${snapshot.stream_id}`);
+      }
+      this.starts.set(snapshot.stream_id, { message: snapshot, canonical });
+      return;
+    }
+    const key = this.revisionKey(snapshot.stream_id, snapshot.metadata_revision);
+    if (snapshot.type === "loci") {
+      const existing = this.loci.get(key);
+      if (existing && existing.canonical !== canonical) {
+        throw new RangeError(`conflicting loci snapshot for ${key}`);
+      }
+      this.loci.set(key, { message: snapshot, canonical });
+      return;
+    }
+    const existing = this.provenance.get(key);
+    if (existing && existing.canonical !== canonical) {
+      throw new RangeError(`conflicting provenance snapshot for ${key}`);
+    }
+    this.provenance.set(key, { message: snapshot, canonical });
+  }
+
+  getStart(streamId: string): StartMessage | undefined {
+    return this.starts.get(streamId)?.message;
+  }
+
+  getLoci(streamId: string, metadataRevision: number): LociMessage | undefined {
+    return this.loci.get(this.revisionKey(streamId, metadataRevision))?.message;
+  }
+
+  getProvenance(streamId: string, metadataRevision: number): ProvenanceMessage | undefined {
+    return this.provenance.get(this.revisionKey(streamId, metadataRevision))?.message;
+  }
+}
+
 function uint(value: number, maximum: number, name: string): void {
-  if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > maximum) {
     throw new RangeError(`invalid ${name}`);
   }
 }

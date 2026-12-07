@@ -377,4 +377,180 @@ describe("@opendeaf/pose canonical contract", () => {
     const resampledOffGrid = resampleToCanonicalFps(offGridMidpoints, CANONICAL_FPS);
     expect(resampledOffGrid.filter((f) => Boolean(f.rightHand)).length).toBe(2);
   });
+
+  it("keepsBothTrackedHandsAtEightHzAndMarksInterpolants", () => {
+    const body = makeBody();
+    const makeFlatHand = (xVal: number): Landmark3D[] =>
+      Array.from({ length: 21 }, () => ({ x: xVal, y: 0, z: 0, confidence: 0.95 }));
+
+    // Two tracked 8 Hz hand observations (125 ms apart) resampled to 24 Hz -> 4 frames:
+    // bilateral presence [yes, yes, yes, yes], left [1, 2, 3, 4], right [-1, -2, -3, -4],
+    // with ONLY endpoints [0, 3] marked measured and interior [1, 2] marked derived.
+    const eightHz: RawHolisticFrame[] = [
+      {
+        timestampMs: 0,
+        body,
+        leftHand: makeFlatHand(1),
+        rightHand: makeFlatHand(-1),
+        has3d: true,
+      },
+      {
+        timestampMs: 125,
+        body,
+        leftHand: makeFlatHand(4),
+        rightHand: makeFlatHand(-4),
+        has3d: true,
+      },
+    ];
+    const out = resampleToCanonicalFps(eightHz, CANONICAL_FPS);
+    expect(out).toHaveLength(4);
+    expect(out.map((f) => Boolean(f.leftHand))).toEqual([true, true, true, true]);
+    expect(out.map((f) => Boolean(f.rightHand))).toEqual([true, true, true, true]);
+    expect(out.map((f) => f.leftHand![0].x)).toEqual([1, 2, 3, 4]);
+    expect(out.map((f) => f.rightHand![0].x)).toEqual([-1, -2, -3, -4]);
+    expect(out.map((f) => f.support.isMeasuredEndpoint)).toEqual([true, false, false, true]);
+    expect(out.map((f) => f.support.isDerived)).toEqual([false, true, true, false]);
+    expect(out.map((f) => f.support.leftHand)).toEqual(["measured", "derived", "derived", "measured"]);
+
+    // Exact 24 Hz endpoint mask preservation for (has3d, hasFace) = [(false,false), (true,true)].
+    const arkit = Array.from({ length: NUM_ARKIT_BLENDSHAPES }, () => 0.3);
+    const ratios = Array.from({ length: NUM_FACE_RATIOS }, () => 0.5);
+    const head = [1, 0, 0, 0, 1, 0];
+    for (const secondTs of [1000 / CANONICAL_FPS, 42]) {
+      const gridFrames: RawHolisticFrame[] = [
+        { timestampMs: 0, body, arkitBlendshapes: null, faceRatios: null, headRot6d: null, has3d: false },
+        { timestampMs: secondTs, body, arkitBlendshapes: arkit, faceRatios: ratios, headRot6d: head, has3d: true },
+      ];
+      const gridOut = resampleToCanonicalFps(gridFrames, CANONICAL_FPS);
+      expect(gridOut).toHaveLength(2);
+      expect(gridOut.map((f) => [f.has3d, Boolean(f.arkitBlendshapes)])).toEqual([
+        [false, false],
+        [true, true],
+      ]);
+      expect(gridOut[0].faceRatios).toBeNull();
+      expect(gridOut[0].headRot6d).toBeNull();
+      expect(gridOut[1].faceRatios).toEqual(ratios);
+      expect(gridOut[1].headRot6d).toEqual(head);
+    }
+
+    // Independent support for face/head/depth on an interior frame between missing and measured.
+    const mixed: RawHolisticFrame[] = [
+      { timestampMs: 0, body, leftHand: makeFlatHand(1), rightHand: makeFlatHand(-1), arkitBlendshapes: null, faceRatios: null, headRot6d: null, has3d: false },
+      { timestampMs: 125, body, leftHand: makeFlatHand(4), rightHand: makeFlatHand(-4), arkitBlendshapes: arkit, faceRatios: ratios, headRot6d: head, has3d: true },
+    ];
+    const mixedOut = resampleToCanonicalFps(mixed, CANONICAL_FPS);
+    expect(mixedOut[1].arkitBlendshapes).toBeNull();
+    expect(mixedOut[1].faceRatios).toBeNull();
+    expect(mixedOut[1].headRot6d).toBeNull();
+    expect(mixedOut[1].has3d).toBe(false);
+    expect(mixedOut[1].support.arkitBlendshapes).toBe("missing");
+    expect(mixedOut[3].arkitBlendshapes).toEqual(arkit);
+    expect(mixedOut[3].has3d).toBe(true);
+  });
+
+  it("excludesRejectedHandsFromPalmScaleMedian", () => {
+    const body = makeBody();
+    // Shoulder width in makeBody() is 0.40 (clipScale = 0.40).
+    // Valid hand has wrist->middleMCP span = 0.25 * 0.40 = 0.10 -> normalized span 0.25.
+    // Rejected low-confidence hand has span = 0.75 * 0.40 = 0.30 -> normalized span 0.75.
+    const makeSpanHand = (spanM: number, confidence: number): Landmark3D[] =>
+      Array.from({ length: 21 }, (_, idx) => ({
+        x: idx === 5 ? 0.02 : idx === 17 ? -0.02 : 0,
+        y: idx === 0 ? 0 : idx === 9 ? spanM : spanM * 0.5,
+        z: 0,
+        confidence,
+      }));
+
+    const clip = normalizeHolisticFrames(
+      [
+        {
+          timestampMs: 0,
+          body,
+          leftHand: null,
+          rightHand: makeSpanHand(0.10, 0.9),
+          has3d: true,
+        },
+        {
+          timestampMs: 42,
+          body,
+          leftHand: null,
+          rightHand: makeSpanHand(0.30, 0.01), // rejected (< 0.05)
+          has3d: true,
+        },
+      ],
+      {
+        clipId: "palm-scale-filter",
+        signLanguage: "hksl",
+        provenance: {
+          source: "synthetic",
+          extractorVersion: "1",
+          license: "private-local",
+          allowPublicTraining: false,
+          allowCommercialRedistribution: false,
+        },
+      },
+    );
+    expect(clip.normalization.rightPalmScale).toBeCloseTo(0.25, 5);
+    expect(clip.frames[0].masks.hasRightHand).toBe(true);
+    expect(clip.frames[1].masks.hasRightHand).toBe(false);
+    // Middle MCP is joint 9 -> packed at 6 + (9 - 1) * 3 = 30 -> (x=30, y=31, z=32).
+    const rh0 = unpackFrameVector(clip.frames[0].features).rightHand;
+    expect(rh0[31]).toBeCloseTo(1.0, 5);
+  });
+
+  it("decodesOffsetsZeroThroughSevenAndRejectsTruncatedSubviews", () => {
+    const clip = normalizeHolisticFrames(makeRawClip().slice(0, 4), {
+      clipId: "odp1-bounds",
+      signLanguage: "hksl",
+      provenance: {
+        source: "mediapipe-web",
+        extractorVersion: "0.10",
+        license: "private-local",
+        allowPublicTraining: false,
+        allowCommercialRedistribution: false,
+      },
+    });
+    const encoded = encodeOdPoseBinary(clip);
+
+    // Decodes identically across ALL 8/8 unaligned byte offsets 0..7.
+    for (let offset = 0; offset < 8; offset++) {
+      const backing = new Uint8Array(encoded.byteLength + 16);
+      backing.fill(0xab);
+      backing.set(encoded, offset);
+      const subview = backing.subarray(offset, offset + encoded.byteLength);
+      const decoded = decodeOdPoseBinary(subview);
+      expect(decoded.clipId).toBe(clip.clipId);
+      expect(decoded.frames).toHaveLength(clip.frames.length);
+      for (let t = 0; t < clip.frames.length; t++) {
+        for (let d = 0; d < TOTAL_FRAME_DIM; d++) {
+          expect(decoded.frames[t].features[d]).toBeCloseTo(clip.frames[t].features[d], 5);
+        }
+      }
+    }
+
+    // Rejects ALL 8/8 truncated subviews even when the backing ArrayBuffer retains full trailing bytes!
+    const fullBacking = new Uint8Array(encoded.byteLength + 64);
+    fullBacking.set(encoded, 3);
+    const headerLen = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength).getUint32(4, true);
+    const padBytes = (4 - (headerLen % 4)) % 4;
+    const truncatedLengths = [
+      0,
+      4,
+      7,
+      8 + Math.min(4, headerLen - 1),
+      8 + headerLen + (padBytes > 0 ? padBytes - 1 : 0),
+      8 + headerLen + padBytes + 4,
+      encoded.byteLength - 4,
+      encoded.byteLength - 1,
+    ];
+    for (const truncLen of truncatedLengths) {
+      const truncView = fullBacking.subarray(3, 3 + truncLen);
+      expect(() => decodeOdPoseBinary(truncView)).toThrow();
+    }
+
+    // Rejects trailing bytes beyond expected payload length.
+    const withTrailing = new Uint8Array(encoded.byteLength + 4);
+    withTrailing.set(encoded, 0);
+    expect(() => decodeOdPoseBinary(withTrailing)).toThrow();
+  });
 });

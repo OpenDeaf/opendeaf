@@ -104,6 +104,9 @@ RIGHT_HAND_SLICE = slice(BODY_DIM + HAND_DIM, BODY_DIM + HAND_DIM * 2)
 FACE_SLICE = slice(BODY_DIM + HAND_DIM * 2, TOTAL_FRAME_DIM)
 
 
+SupportState = Literal["measured", "derived", "generated", "unknown"]
+
+
 class ClipProvenance(BaseModel):
     source: str
     extractor_version: str = "opendeaf-0.1"
@@ -111,6 +114,17 @@ class ClipProvenance(BaseModel):
     allow_public_training: bool = False
     allow_commercial_redistribution: bool = False
     consent_note: Optional[str] = None
+    # Legacy records without explicit support metadata decode conservatively as "unknown".
+    measurement_support: SupportState = "unknown"
+    stream_kind: Optional[str] = None
+
+
+def decode_legacy_provenance(data: dict) -> ClipProvenance:
+    """Decode legacy provenance metadata, defaulting absent measurement support to 'unknown'."""
+    payload = dict(data)
+    if payload.get("measurement_support") is None:
+        payload["measurement_support"] = "unknown"
+    return ClipProvenance.model_validate(payload)
 
 
 @dataclass
@@ -146,14 +160,78 @@ class CanonicalPoseClip:
     left_palm_scale: float = 0.22
     right_palm_scale: float = 0.22
     schema_version: str = SCHEMA_VERSION
+    frame_measured_mask: Optional[np.ndarray] = None
 
     @property
     def num_frames(self) -> int:
         return int(self.features.shape[0])
 
+    @property
+    def measurement_support(self) -> SupportState:
+        return self.provenance.measurement_support
+
     def validate_shapes(self) -> None:
-        t = self.features.shape[0]
+        if not isinstance(self.features, np.ndarray):
+            raise ValueError(f"Expected features to be numpy.ndarray, got {type(self.features).__name__}")
         if self.features.ndim != 2 or self.features.shape[1] != TOTAL_FRAME_DIM:
             raise ValueError(f"Expected features shape [T, {TOTAL_FRAME_DIM}], got {self.features.shape}")
+        if not np.issubdtype(self.features.dtype, np.floating):
+            raise ValueError(f"Expected floating features dtype, got {self.features.dtype}")
+        if not bool(np.all(np.isfinite(self.features))):
+            raise ValueError("features must contain only finite values")
+
+        t = int(self.features.shape[0])
+        if not isinstance(self.confidence, np.ndarray):
+            raise ValueError(f"Expected confidence to be numpy.ndarray, got {type(self.confidence).__name__}")
         if self.confidence.shape != (t, 4):
             raise ValueError(f"Expected confidence shape [{t}, 4], got {self.confidence.shape}")
+        if not np.issubdtype(self.confidence.dtype, np.floating):
+            raise ValueError(f"Expected floating confidence dtype, got {self.confidence.dtype}")
+        if not bool(np.all(np.isfinite(self.confidence))):
+            raise ValueError("confidence must contain only finite values")
+        if t > 0 and (float(np.min(self.confidence)) < 0.0 or float(np.max(self.confidence)) > 1.0):
+            raise ValueError("confidence values must lie in [0.0, 1.0]")
+
+        mask_fields: tuple[tuple[str, np.ndarray], ...] = (
+            ("has_3d", self.has_3d),
+            ("has_left_hand", self.has_left_hand),
+            ("has_right_hand", self.has_right_hand),
+            ("has_arkit_face", self.has_arkit_face),
+            ("has_face_ratios", self.has_face_ratios),
+        )
+        for name, mask in mask_fields:
+            if not isinstance(mask, np.ndarray):
+                raise ValueError(f"Expected {name} to be numpy.ndarray, got {type(mask).__name__}")
+            if mask.shape != (t,):
+                raise ValueError(f"Expected {name} shape ({t},), got {mask.shape}")
+            if mask.dtype != np.bool_:
+                raise ValueError(f"Expected {name} dtype bool, got {mask.dtype}")
+
+        if self.frame_measured_mask is not None:
+            if not isinstance(self.frame_measured_mask, np.ndarray):
+                raise ValueError(
+                    f"Expected frame_measured_mask to be numpy.ndarray, got {type(self.frame_measured_mask).__name__}"
+                )
+            if self.frame_measured_mask.shape != (t,):
+                raise ValueError(
+                    f"Expected frame_measured_mask shape ({t},), got {self.frame_measured_mask.shape}"
+                )
+            if self.frame_measured_mask.dtype != np.bool_:
+                raise ValueError(
+                    f"Expected frame_measured_mask dtype bool, got {self.frame_measured_mask.dtype}"
+                )
+
+        if not isinstance(self.clip_origin, np.ndarray) or self.clip_origin.shape != (3,):
+            raise ValueError(f"Expected clip_origin shape (3,), got {getattr(self.clip_origin, 'shape', None)}")
+        if not np.issubdtype(self.clip_origin.dtype, np.floating) or not bool(np.all(np.isfinite(self.clip_origin))):
+            raise ValueError("clip_origin must contain 3 finite floating values")
+
+        for scalar_name, scalar_val in (
+            ("clip_scale", self.clip_scale),
+            ("left_palm_scale", self.left_palm_scale),
+            ("right_palm_scale", self.right_palm_scale),
+        ):
+            if isinstance(scalar_val, bool) or not np.isfinite(scalar_val) or scalar_val <= 0.0:
+                raise ValueError(f"{scalar_name} must be a positive finite number, got {scalar_val!r}")
+        if type(self.fps) is not int or self.fps <= 0:
+            raise ValueError(f"fps must be a positive integer, got {self.fps!r}")

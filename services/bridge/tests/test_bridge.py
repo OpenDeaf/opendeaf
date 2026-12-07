@@ -613,12 +613,18 @@ def test_neural_endpoints_safety_wall_and_confirmation_invariants(monkeypatch, t
     assert unmatched["is_high_stakes"] is False
     assert unmatched["frames"] == []
 
-    # [HEADSHAKE_NEG] also forces fail-closed caption-only handling
+    # [HEADSHAKE_NEG] and [NEG_HEADSHAKE] alias are grammatical tags, NOT high-stakes danger by themselves.
     neg_tag = client.post(
         "/api/neural-slg",
-        json={"text": "Okay", "sign_language": "hksl", "nmm_tags": ["[HEADSHAKE_NEG]"]},
+        json={"text": "Okay", "sign_language": "hksl", "nmm_tags": ["[NEG_HEADSHAKE]"]},
     ).json()
-    assert neg_tag["status"] == "blocked_high_stakes" and neg_tag["frames"] == []
+    assert neg_tag["status"] == "ok" and neg_tag["is_high_stakes"] is False and len(neg_tag["frames"]) == 24
+    # Prohibited directive remains blocked even on everyday words.
+    prohib = client.post(
+        "/api/neural-slg",
+        json={"text": "Don't drink water", "sign_language": "asl", "nmm_tags": ["[HEADSHAKE_NEG]"]},
+    ).json()
+    assert prohib["status"] == "blocked_high_stakes" and prohib["is_high_stakes"] is True and prohib["frames"] == []
 
     # Unsupported language ('family', 'lse') and over-length inputs (chars, English words, CJK + NMM budget)
     assert client.post("/api/neural-slg", json={"text": "Hello", "sign_language": "family"}).json()["status"] == "unsupported_language"
@@ -628,7 +634,7 @@ def test_neural_endpoints_safety_wall_and_confirmation_invariants(monkeypatch, t
     assert client.post("/api/neural-slg", json={"text": "屋企食飯" * 8, "sign_language": "hksl"}).json()["status"] == "input_too_long"
     assert client.post("/api/neural-slt", json={"features": [[0.0] * 356 for _ in range(8)], "sign_language": "family"}).json()["status"] == "unsupported_language"
     assert client.post("/api/neural-slt", json={"features": [[0.0] * 356 for _ in range(601)], "sign_language": "hksl"}).json()["status"] == "input_too_long"
-    assert calls["slg"] == 1 and calls["slt"] == 1
+    assert calls["slg"] == 2 and calls["slt"] == 1
 
     # /api/health advertises supported neural capabilities & limits
     h_cfg = client.get("/api/health").json()
@@ -764,10 +770,19 @@ def test_neural_endpoints_capture_script_prompt(checkpoint_runtime, profile, lan
     assert prompts["slg"][0][0] == prompts["slt"][0][1] == vocab.text_lang_id(expected)
 
 
-def test_legacy_prompt_uses_unrestricted_effective_language(checkpoint_runtime):
+def test_legacy_prompt_ignores_client_unrestricted_family_remap(checkpoint_runtime):
     vocab, prompts = checkpoint_runtime({}, {}, prompt_profile="gb10_v2_legacy")
-    response = client.post("/api/neural-slg", json={
+    # Client `unrestricted: True` is accepted-and-ignored and can no longer remap `family` -> `hksl`.
+    rejected = client.post("/api/neural-slg", json={
         "text": "我哋喺屋企食飯", "sign_language": "family", "written_script": "zh-Hant-HK",
+        "unrestricted": True, "nmm_tags": [],
+    }).json()
+    assert rejected["status"] == "unsupported_language"
+    assert not prompts["slg"]
+
+    # Explicit supported language `hksl` succeeds with legacy prompt profile.
+    response = client.post("/api/neural-slg", json={
+        "text": "我哋喺屋企食飯", "sign_language": "hksl", "written_script": "zh-Hant-HK",
         "unrestricted": True, "nmm_tags": [],
     }).json()
     assert response["status"] == "ok"
@@ -895,7 +910,7 @@ def test_bridge_optional_static_pwa_serving_and_traversal_guard(monkeypatch, tmp
     assert exc.value.status_code == 404
 
 
-def test_bridge_unrestricted_live_slg_bypasses_vocab_length_and_family_limits(monkeypatch, tmp_path):
+def test_bridge_ignores_client_unrestricted_and_enforces_safety_and_limits(monkeypatch, tmp_path):
     tok = tmp_path / "tok.safetensors"
     bilm = tmp_path / "bilm.safetensors"
     tok.write_bytes(b"stub")
@@ -905,7 +920,7 @@ def test_bridge_unrestricted_live_slg_bypasses_vocab_length_and_family_limits(mo
 
     calls = []
 
-    class UnrestrictedStubRuntime:
+    class GuardedStubRuntime:
         def generate_slg(self, **kwargs):
             calls.append(kwargs)
             steps = kwargs["max_sign_steps"]
@@ -920,31 +935,207 @@ def test_bridge_unrestricted_live_slg_bypasses_vocab_length_and_family_limits(mo
                 "device": "cpu",
             }
 
-    monkeypatch.setattr(main, "get_neural_runtime", lambda: UnrestrictedStubRuntime())
+    monkeypatch.setattr(main, "get_neural_runtime", lambda: GuardedStubRuntime())
     client = TestClient(main.app)
 
-    # Default unrestricted=False still blocks out-of-vocab text with digits
-    default_res = client.post(
+    # High-stakes phrases are blocked for BOTH unrestricted=False and unrestricted=True (8/8 blocked!).
+    for unsafe in ("take 5 mg", "pay $500", "call 999", "唔好飲水"):
+        for flag in (False, True):
+            res = client.post(
+                "/api/neural-slg",
+                json={"text": unsafe, "sign_language": "hksl", "unrestricted": flag},
+            ).json()
+            assert res["status"] == "blocked_high_stakes"
+            assert res["is_high_stakes"] is True
+            assert res["frames"] == []
+
+    # Out-of-vocab, unsupported `family`, and over-length inputs remain gated even with unrestricted=True.
+    oov = client.post(
         "/api/neural-slg",
-        json={"text": "今日天氣好正123，我陣間去飲茶", "sign_language": "hksl"},
+        json={"text": "今日天氣好正123，我陣間去飲茶", "sign_language": "hksl", "unrestricted": True},
     ).json()
-    assert default_res["status"] == "caption_only" and default_res["frames"] == []
+    assert oov["status"] == "caption_only" and oov["frames"] == []
+    fam = client.post(
+        "/api/neural-slg",
+        json={"text": "我哋喺屋企食飯", "sign_language": "family", "unrestricted": True},
+    ).json()
+    assert fam["status"] == "unsupported_language" and fam["frames"] == []
     assert len(calls) == 0
 
-    # unrestricted=True allows arbitrary out-of-vocab text, digits, >47 tokens, and maps 'family' -> 'hksl'
-    live_res = client.post(
+    # Eligible everyday request still works even when a legacy client sends unrestricted=True,
+    # and server NEVER forwards unrestricted=True to the runtime.
+    ok_res = client.post(
         "/api/neural-slg",
         json={
-            "text": "今日天氣好正123，我陣間去飲茶 " * 5,
-            "sign_language": "family",
+            "text": "我唔飲水",
+            "sign_language": "hksl",
             "written_script": "zh-Hant-HK",
             "max_sign_steps": 14,
             "min_sign_steps": 4,
             "unrestricted": True,
         },
     ).json()
-    assert live_res["status"] == "ok"
-    assert live_res["sign_language"] == "hksl"
-    assert len(live_res["frames"]) == 56
-    assert calls[0]["unrestricted"] is True
-    assert calls[0]["max_sign_steps"] == 14
+    assert ok_res["status"] == "ok"
+    assert len(ok_res["frames"]) == 56
+    assert len(calls) == 1
+    assert "unrestricted" not in calls[0]
+
+
+def test_declarative_negation_alias_and_prohibitive_directives():
+    from pydantic import ValidationError
+    from opendeaf_bridge.planning import (
+        ClausePlan,
+        SignPlan,
+        build_clause_plans,
+        evaluate_neural_slg_eligibility,
+        local_plan,
+        merge_nmm_tags,
+    )
+
+    # 1. Alias [NEG_HEADSHAKE] normalizes to [HEADSHAKE_NEG] BEFORE strict Literal validation.
+    plan_from_alias = SignPlan(
+        caption="我唔飲水",
+        sign_language="hksl",
+        written_script="zh-Hant-HK",
+        gloss_sequence=["水", "我", "唔", "飲"],
+        nmm_tags=["[NEG_HEADSHAKE]"],
+        matched_phrase_ids=[],
+        fingerspelling_spans=[],
+        is_high_stakes=False,
+    )
+    assert plan_from_alias.nmm_tags == ["[HEADSHAKE_NEG]"]
+    assert main.ModelPlan.model_validate_json(
+        json.dumps({"caption": "我唔飲水", "gloss_sequence": ["水", "我", "唔", "飲"], "nmm_tags": ["[NEG_HEADSHAKE]"]})
+    ).nmm_tags == ["[HEADSHAKE_NEG]"]
+    with pytest.raises(ValidationError):
+        main.NeuralSLGRequest(text="Hello", nmm_tags=["[UNKNOWN_TAG]"])
+
+    # 2. WH-over-YN precedence retained across aliases & clauses.
+    assert merge_nmm_tags(["[BROW_UP_YN_Q]", "[NEG_HEADSHAKE]"], ["[BROW_FURROW_WH_Q]"]) == [
+        "[HEADSHAKE_NEG]",
+        "[BROW_FURROW_WH_Q]",
+    ]
+
+    # 3. Bounded everyday declarative negation passes eligibility with or without [HEADSHAKE_NEG]/[NEG_HEADSHAKE].
+    for text, lang in (
+        ("我唔飲水", "hksl"),
+        ("我不喝水", "csl"),
+        ("我哋唔食晚飯", "hksl"),
+        ("I don't drink water", "asl"),
+        ("I do not drink water", "asl"),
+        ("I don’t drink water", "asl"),
+        ("We don't eat dinner at home", "asl"),
+    ):
+        lp = local_plan(main.PlanRequest(text=text, sign_language=lang))
+        assert lp.is_high_stakes is False
+        assert "[HEADSHAKE_NEG]" in lp.nmm_tags
+        for tags in ((), lp.nmm_tags, ["[NEG_HEADSHAKE]"]):
+            elig = evaluate_neural_slg_eligibility(text, sign_language=lang, nmm_tags=tags)
+            assert elig["eligible"] is True and elig["status"] == "ok" and elig["is_high_stakes"] is False, (text, tags, elig)
+
+    # 4. Prohibitive directives & high-stakes texts remain strictly blocked_high_stakes.
+    for blocked in (
+        "唔好飲水",
+        "不要喝水",
+        "別喝水",
+        "唔准飲水",
+        "Don't drink water",
+        "Do not drink water",
+        "Do not touch the switch",
+        "Please don't drink water",
+        "take 5 mg",
+        "pay $500",
+        "call 999",
+        "我唔食藥",
+        "I don't take 5 mg",
+        "I do not plead guilty",
+    ):
+        elig = evaluate_neural_slg_eligibility(blocked, sign_language="hksl")
+        assert elig["eligible"] is False
+        assert elig["status"] == "blocked_high_stakes"
+        assert elig["is_high_stakes"] is True
+
+    # 5. Unverified declarative negation falls back cleanly to caption_only (not ok, not high-stakes).
+    for cap_only in ("I don't push the red button", "唔飲水"):
+        elig = evaluate_neural_slg_eligibility(cap_only, sign_language="asl")
+        assert elig["eligible"] is False and elig["status"] == "caption_only" and elig["is_high_stakes"] is False
+
+    # 6. Shared ClausePlan separates polarity, language NMM realization (HKSL lexical vs ASL headshake), and safety.
+    hksl_plans = build_clause_plans("我唔飲水", sign_language="hksl", nmm_tags=["[NEG_HEADSHAKE]"])
+    assert len(hksl_plans) == 1 and isinstance(hksl_plans[0], ClausePlan)
+    assert hksl_plans[0].polarity == "negative"
+    assert hksl_plans[0].sentence_type == "declarative"
+    assert hksl_plans[0].negation_realization == "hksl_lexical_with_optional_backward_tilt"
+    assert hksl_plans[0].controls_requested == ()  # HKSL never forces headshake
+    assert hksl_plans[0].is_high_stakes is False
+    assert hksl_plans[0].text == "我唔飲水"[hksl_plans[0].char_start : hksl_plans[0].char_end]
+
+    asl_plans = build_clause_plans("I don't drink water", sign_language="asl")
+    assert asl_plans[0].polarity == "negative"
+    assert asl_plans[0].negation_realization == "asl_headshake"
+    assert asl_plans[0].controls_requested == ("[HEADSHAKE_NEG]",)
+    assert asl_plans[0].is_high_stakes is False
+
+    multi = build_clause_plans("Are you home? Where is mom?", sign_language="asl")
+    assert len(multi) == 2
+    assert multi[0].nmm_tags == ("[BROW_UP_YN_Q]",)
+    assert multi[1].nmm_tags == ("[BROW_FURROW_WH_Q]",)
+
+
+def test_legacy_fallback_preserves_safety_and_face_support(checkpoint_runtime, monkeypatch):
+    import torch
+    from opendeaf_bridge.neural_runtime import (
+        IneligiblePromptError,
+        InputTooLongError,
+        SafetyBlockedError,
+        UnsupportedSignLanguageError,
+    )
+
+    # 1. Direct generate_slg enforces server safety/eligibility/token limits even with unrestricted=True.
+    vocab, prompts = checkpoint_runtime({}, {}, verified_legacy_arkit=False)
+    rt_2d = main.get_neural_runtime()
+    with pytest.raises(SafetyBlockedError):
+        rt_2d.generate_slg(text="take 5 mg", sign_language="hksl", unrestricted=True)
+    with pytest.raises(UnsupportedSignLanguageError):
+        rt_2d.generate_slg(text="we eat dinner at home", sign_language="family", unrestricted=True)
+    with pytest.raises(IneligiblePromptError):
+        rt_2d.generate_slg(text="Push the red button", sign_language="asl", unrestricted=True)
+    with pytest.raises(InputTooLongError):
+        rt_2d.generate_slg(text=" ".join(["hi"] * 48), sign_language="asl", unrestricted=True)
+
+    # 2. SLT intersects source has_arkit_face with checkpoint capability:
+    #    a 2D-only checkpoint zeroes the 52 ARKit face features (L1 sum 26 -> 0) and uses <|nmm:2d_only|>.
+    encoded_inputs: list[torch.Tensor] = []
+
+    def _capture_encode(features):
+        encoded_inputs.append(features.detach().cpu().clone())
+        from types import SimpleNamespace
+        return SimpleNamespace(concat_codes=lambda: torch.zeros((1, 1, 16)))
+
+    rt_2d._ensure_loaded()
+    monkeypatch.setattr(rt_2d._pose_tok, "encode", _capture_encode)
+
+    # 52 ARKit channels at [294:346] set to 0.5 => L1 sum per frame == 26.0.
+    frame = [0.0] * 356
+    for i in range(294, 346):
+        frame[i] = 0.5
+    out_2d = rt_2d.translate_slt(features=[frame], sign_language="hksl", has_arkit_face=True)
+    assert out_2d["requires_signer_confirmation"] is True
+    assert out_2d["has_arkit_face"] is False
+    assert prompts["slt"][-1][2] == vocab.token_to_id("<|nmm:2d_only|>")
+    face_l1_2d = float(encoded_inputs[-1][0, 0, 294:346].abs().sum().item())
+    assert face_l1_2d == 0.0
+
+    # Capable checkpoint retains <|nmm:full|> and full L1 sum 26.0 when source has_arkit_face=True.
+    vocab_full, prompts_full = checkpoint_runtime(
+        {"has_arkit_face": True}, {"has_arkit_face": True}, verified_legacy_arkit=False
+    )
+    rt_full = main.get_neural_runtime()
+    rt_full._ensure_loaded()
+    monkeypatch.setattr(rt_full._pose_tok, "encode", _capture_encode)
+    out_full = rt_full.translate_slt(features=[frame], sign_language="hksl", has_arkit_face=True)
+    assert out_full["requires_signer_confirmation"] is True
+    assert out_full["has_arkit_face"] is True
+    assert prompts_full["slt"][-1][2] == vocab_full.token_to_id("<|nmm:full|>")
+    face_l1_capable = float(encoded_inputs[-1][0, 0, 294:346].abs().sum().item())
+    assert face_l1_capable == pytest.approx(26.0)

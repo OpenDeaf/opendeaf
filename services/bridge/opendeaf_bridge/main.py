@@ -17,23 +17,28 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .neural_runtime import (
+    IneligiblePromptError,
     InputTooLongError,
     MAX_NEURAL_SLT_FRAMES,
     MAX_NEURAL_TEXT_TOKENS,
     SUPPORTED_NEURAL_SIGN_LANGUAGES,
+    SafetyBlockedError,
     UnsupportedSignLanguageError,
     get_neural_runtime,
     neural_backend,
 )
 from .planning import (
     ChatRequest,
+    ClausePlan,
     Code,
     Label,
+    NormalizedTag,
     PlanRequest,
     PlanResponse,
     SignPlan,
     Tag,
     Text,
+    build_clause_plans,
     evaluate_neural_slg_eligibility,
     is_high_stakes_text,
     local_plan,
@@ -186,7 +191,7 @@ async def completion(
 class ModelPlan(BaseModel):
     caption: Text
     gloss_sequence: list[Label] = Field(min_length=1, max_length=512)
-    nmm_tags: list[Tag] = Field(default_factory=list)
+    nmm_tags: list[NormalizedTag] = Field(default_factory=list)
 
 
 REMOTE_FAILURES = (
@@ -375,9 +380,10 @@ class NeuralSLGRequest(BaseModel):
     text: Text
     sign_language: Code = "hksl"
     written_script: Code = "zh-Hant-HK"
-    nmm_tags: list[Tag] = Field(default_factory=list, max_length=8)
+    nmm_tags: list[NormalizedTag] = Field(default_factory=list, max_length=8)
     max_sign_steps: int = Field(default=36, ge=4, le=120)
     min_sign_steps: int = Field(default=6, ge=1, le=48)
+    # Accepted for compatibility during rollout and ignored: clients cannot disable safety or limits.
     unrestricted: bool = False
 
 
@@ -442,32 +448,28 @@ async def _run_neural_bounded(request: Request, fn, *args, queue_timeout: float 
 @app.post("/api/neural-slg")
 async def neural_slg(req: NeuralSLGRequest, request: Request):
     backend = neural_backend()
-    effective_lang = req.sign_language
-    if req.unrestricted:
-        if effective_lang.strip().lower() == "family":
-            effective_lang = "hksl"
-    else:
-        # Hard fail-closed gate BEFORE touching neural runtime or queueing GPU work.
-        elig = evaluate_neural_slg_eligibility(
-            req.text,
-            sign_language=req.sign_language,
-            nmm_tags=req.nmm_tags,
-            supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
-            max_chars=240,
-            max_tokens=MAX_NEURAL_TEXT_TOKENS,
-        )
-        if not elig["eligible"]:
-            return {
-                "status": elig["status"],
-                "is_high_stakes": elig["is_high_stakes"],
-                "fps": 24,
-                "frames": [],
-                "generated_ticks": 0,
-                "sign_language": req.sign_language,
-                "written_script": req.written_script,
-                "backend": backend,
-                "message": elig["reason"],
-            }
+    # Hard fail-closed gate BEFORE touching neural runtime or queueing GPU work.
+    # Client `unrestricted` is accepted for backward compatibility and strictly ignored.
+    elig = evaluate_neural_slg_eligibility(
+        req.text,
+        sign_language=req.sign_language,
+        nmm_tags=req.nmm_tags,
+        supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
+        max_chars=240,
+        max_tokens=MAX_NEURAL_TEXT_TOKENS,
+    )
+    if not elig["eligible"]:
+        return {
+            "status": elig["status"],
+            "is_high_stakes": elig["is_high_stakes"],
+            "fps": 24,
+            "frames": [],
+            "generated_ticks": 0,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": elig["reason"],
+        }
 
     rt = get_neural_runtime()
     if rt is None:
@@ -477,24 +479,45 @@ async def neural_slg(req: NeuralSLGRequest, request: Request):
             "fps": 24,
             "frames": [],
             "generated_ticks": 0,
-            "sign_language": effective_lang,
+            "sign_language": req.sign_language,
             "written_script": req.written_script,
             "backend": "unconfigured",
         }
     try:
-        extra_kwargs = {"unrestricted": True} if req.unrestricted else {}
         out = await _run_neural_bounded(
             request,
             rt.generate_slg,
-            queue_timeout=4.0 if req.unrestricted else None,
             text=req.text,
-            sign_language=effective_lang,
+            sign_language=req.sign_language,
             written_script=req.written_script,
             nmm_tags=req.nmm_tags,
             max_sign_steps=req.max_sign_steps,
             min_sign_steps=req.min_sign_steps,
-            **extra_kwargs,
         )
+    except SafetyBlockedError as err:
+        return {
+            "status": "blocked_high_stakes",
+            "is_high_stakes": True,
+            "fps": 24,
+            "frames": [],
+            "generated_ticks": 0,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": str(err),
+        }
+    except IneligiblePromptError as err:
+        return {
+            "status": "caption_only",
+            "is_high_stakes": False,
+            "fps": 24,
+            "frames": [],
+            "generated_ticks": 0,
+            "sign_language": req.sign_language,
+            "written_script": req.written_script,
+            "backend": backend,
+            "message": str(err),
+        }
     except UnsupportedSignLanguageError as err:
         return {
             "status": "unsupported_language",
@@ -620,12 +643,26 @@ async def neural_slt(req: NeuralSLTRequest, request: Request):
 
 motion_v3_runtime = MotionV3Runtime()
 SampleName = Annotated[str, Field(min_length=1, max_length=255)]
+CapabilityName = Annotated[str, Field(min_length=1, max_length=64)]
 GuidanceScale = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class ClausePlanInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    text: Text
+    nmm_tags: list[NormalizedTag] = Field(default_factory=list, max_length=8)
+    char_start: int | None = Field(default=None, ge=0)
+    char_end: int | None = Field(default=None, ge=0)
+    source_span_id: Annotated[str, Field(min_length=1, max_length=255)] | None = None
+    is_high_stakes: bool = False
 
 
 class MotionV3Command(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     chunk_size: int = Field(default=6, ge=1, le=MAX_CHUNK_FRAMES)
+    capabilities: list[CapabilityName] = Field(default_factory=list, max_length=16)
+    first_chunk_frames: int | None = Field(default=None, ge=1, le=MAX_CHUNK_FRAMES)
+    steady_chunk_frames: int | None = Field(default=None, ge=1, le=MAX_CHUNK_FRAMES)
 
 
 class MotionV3SampleCommand(MotionV3Command):
@@ -640,7 +677,9 @@ class MotionV3SynthesisCommand(MotionV3Command):
     name: SampleName = DEFAULT_SAMPLE
     text: Text
     sign_language: Code = "hksl"
-    nmm_tags: list[Tag] = Field(default_factory=list, max_length=8)
+    nmm_tags: list[NormalizedTag] = Field(default_factory=list, max_length=8)
+    plan: list[ClausePlanInput] | None = Field(default=None, max_length=64)
+    is_high_stakes: bool = False
     num_steps: int = Field(default=10, ge=1, le=64)
     duration_frames: int | None = Field(default=None, ge=1, le=600)
     solver: Literal["euler", "midpoint"] = "midpoint"
@@ -649,6 +688,7 @@ class MotionV3SynthesisCommand(MotionV3Command):
     )
     seed: int | None = Field(default=None, ge=0, le=(1 << 63) - 1)
     fallback_sample: SampleName | bool = False
+    # Accepted for compatibility during rollout and ignored: clients cannot bypass safety.
     unrestricted: bool = False
 
 
@@ -670,24 +710,164 @@ def motion_v3_sample(name: str):
     return FileResponse(path, media_type="application/octet-stream")
 
 
-def _motion_v3_payload(command: MotionV3SampleCommand | MotionV3SynthesisCommand):
+@app.get("/api/v3/samples/{name}/provenance")
+def motion_v3_sample_provenance(name: str):
+    try:
+        return motion_v3_runtime.sample_provenance(name)
+    except SampleNotFoundError as exc:
+        raise HTTPException(404, "OD3M sample not found.") from exc
+
+
+def _resolve_v3_clause_plans(command: MotionV3SynthesisCommand) -> tuple[ClausePlan, ...]:
+    if not command.plan:
+        return build_clause_plans(
+            command.text,
+            sign_language=command.sign_language,
+            nmm_tags=command.nmm_tags,
+            force_high_stakes=command.is_high_stakes,
+        )
+    resolved: list[ClausePlan] = []
+    offset = 0
+    for idx, item in enumerate(command.plan):
+        built = build_clause_plans(
+            item.text,
+            sign_language=command.sign_language,
+            nmm_tags=merge_nmm_tags(command.nmm_tags, item.nmm_tags),
+            force_high_stakes=command.is_high_stakes or item.is_high_stakes,
+        )
+        base = built[0] if built else ClausePlan(
+            clause_index=idx,
+            text=item.text,
+            char_start=0,
+            char_end=len(item.text),
+            sign_language=command.sign_language.strip().lower(),
+            is_high_stakes=command.is_high_stakes or item.is_high_stakes,
+        )
+        c_start = item.char_start if item.char_start is not None else offset
+        c_end = item.char_end if item.char_end is not None else (c_start + len(item.text))
+        offset = c_end
+        resolved.append(
+            ClausePlan(
+                clause_index=idx,
+                text=item.text,
+                char_start=c_start,
+                char_end=c_end,
+                sign_language=base.sign_language,
+                polarity=base.polarity,
+                sentence_type=base.sentence_type,
+                nmm_tags=base.nmm_tags,
+                negation_realization=base.negation_realization,
+                controls_requested=base.controls_requested,
+                is_high_stakes=base.is_high_stakes or command.is_high_stakes or item.is_high_stakes,
+                source_span_id=item.source_span_id,
+            )
+        )
+    return tuple(resolved)
+
+
+def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dict:
+    plan_items = command.plan or []
+    force_high_stakes = bool(command.is_high_stakes) or any(item.is_high_stakes for item in plan_items)
+    root_elig = evaluate_neural_slg_eligibility(
+        command.text,
+        sign_language=command.sign_language,
+        nmm_tags=command.nmm_tags,
+        supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
+        max_chars=240,
+        max_tokens=MAX_NEURAL_TEXT_TOKENS,
+        force_high_stakes=force_high_stakes,
+    )
+    if not root_elig["eligible"]:
+        return root_elig
+    for item in plan_items:
+        clause_elig = evaluate_neural_slg_eligibility(
+            item.text,
+            sign_language=command.sign_language,
+            nmm_tags=merge_nmm_tags(command.nmm_tags, item.nmm_tags),
+            supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
+            max_chars=240,
+            max_tokens=MAX_NEURAL_TEXT_TOKENS,
+            force_high_stakes=force_high_stakes or item.is_high_stakes,
+        )
+        if not clause_elig["eligible"]:
+            return clause_elig
+    return root_elig
+
+
+def _motion_v3_payload(
+    command: MotionV3SampleCommand | MotionV3SynthesisCommand,
+    clause_plans: tuple[ClausePlan, ...] = (),
+):
+    wants_provenance = "provenance_v1" in command.capabilities
+    chunk_size = command.steady_chunk_frames or command.chunk_size
+    source_span_ids = (
+        [c.source_span_id for c in clause_plans if c.source_span_id]
+        if clause_plans and any(c.source_span_id for c in clause_plans)
+        else None
+    )
+
     if command.type == "sample" or command.mode == "sample":
         frames = motion_v3_runtime.sample_frames(command.name)
-    else:
-        try:
-            frames = motion_v3_runtime.synthesize(
-                command.text, sign_language=command.sign_language.lower(),
-                duration_frames=command.duration_frames, num_steps=command.num_steps,
-                solver=command.solver, cfg_scales=tuple(command.cfg_scales), seed=command.seed,
+        start, loci, chunks = motion_v3_runtime.stream_frames_as_od3m_chunks(
+            frames, chunk_size=chunk_size, source_span_ids=source_span_ids,
+        )
+        revision = loci["metadata_revision"] if loci is not None else start["metadata_revision"]
+        provenance = (
+            motion_v3_runtime.sample_provenance(
+                command.name,
+                stream_id=start["stream_id"],
+                metadata_revision=revision,
+                sample_fallback=False,
             )
-            if not frames:
-                raise ValueError("OpenSign V3 returned no motion frames")
-        except ModelUnavailableError:
-            if not command.fallback_sample:
-                raise
-            name = command.name if command.fallback_sample is True else command.fallback_sample
-            frames = motion_v3_runtime.sample_frames(name)
-    return motion_v3_runtime.stream_frames_as_od3m_chunks(frames, chunk_size=command.chunk_size)
+            if wants_provenance
+            else None
+        )
+        return start, provenance, loci, chunks
+
+    used_fallback_sample: str | None = None
+    engine_info: dict | None = None
+    controls_applied: tuple[str, ...] = ()
+    try:
+        frames, engine_info, controls_applied = motion_v3_runtime.synthesize_with_metadata(
+            command.text,
+            plan=clause_plans,
+            sign_language=command.sign_language.lower(),
+            duration_frames=command.duration_frames,
+            num_steps=command.num_steps,
+            solver=command.solver,
+            cfg_scales=tuple(command.cfg_scales),
+            seed=command.seed,
+        )
+        if not frames:
+            raise ValueError("OpenSign V3 returned no motion frames")
+    except ModelUnavailableError:
+        if not command.fallback_sample:
+            raise
+        name = command.name if command.fallback_sample is True else command.fallback_sample
+        frames = motion_v3_runtime.sample_frames(name)
+        used_fallback_sample = name
+
+    start, loci, chunks = motion_v3_runtime.stream_frames_as_od3m_chunks(
+        frames, chunk_size=chunk_size, source_span_ids=source_span_ids,
+    )
+    revision = loci["metadata_revision"] if loci is not None else start["metadata_revision"]
+    if not wants_provenance:
+        provenance = None
+    elif used_fallback_sample is not None:
+        provenance = motion_v3_runtime.sample_provenance(
+            used_fallback_sample,
+            stream_id=start["stream_id"],
+            metadata_revision=revision,
+            sample_fallback=True,
+        )
+    else:
+        provenance = motion_v3_runtime.generated_provenance(
+            stream_id=start["stream_id"],
+            metadata_revision=revision,
+            controls_applied=controls_applied,
+            engine_info=engine_info,
+        )
+    return start, provenance, loci, chunks
 
 
 @app.websocket("/api/v3/motion/stream")
@@ -717,31 +897,20 @@ async def motion_v3_stream(websocket: WebSocket):
             await fail("invalid_request", "Send a valid V3 synthesis or sample command.")
             return
 
+        clause_plans: tuple[ClausePlan, ...] = ()
         if isinstance(command, MotionV3SynthesisCommand):
-            if command.unrestricted:
-                eff_lang = command.sign_language.strip().lower()
-                if eff_lang == "family":
-                    eff_lang = "hksl"
-                    command = command.model_copy(update={"sign_language": eff_lang})
-                if not command.text.strip():
-                    await fail("invalid_request", "Text cannot be empty.")
-                    return
-                if eff_lang not in SUPPORTED_NEURAL_SIGN_LANGUAGES:
-                    await fail("unsupported_language", f"Unsupported sign language {command.sign_language!r}.")
-                    return
-            else:
-                eligibility = evaluate_neural_slg_eligibility(
-                    command.text, sign_language=command.sign_language, nmm_tags=command.nmm_tags,
-                    supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
-                    max_chars=240, max_tokens=MAX_NEURAL_TEXT_TOKENS,
-                )
-                if not eligibility["eligible"]:
-                    code = "safety_blocked" if eligibility["is_high_stakes"] else eligibility["status"]
-                    await fail(code, eligibility["reason"])
-                    return
+            # Enforce fail-closed safety & eligibility unconditionally, ignoring client `unrestricted`.
+            eligibility = _evaluate_v3_synthesis_eligibility(command)
+            if not eligibility["eligible"]:
+                code = "safety_blocked" if eligibility["is_high_stakes"] else eligibility["status"]
+                await fail(code, eligibility["reason"])
+                return
+            clause_plans = _resolve_v3_clause_plans(command)
 
         try:
-            start, loci, chunks = await anyio.to_thread.run_sync(_motion_v3_payload, command)
+            start, provenance, loci, chunks = await anyio.to_thread.run_sync(
+                _motion_v3_payload, command, clause_plans
+            )
         except ModelUnavailableError:
             await fail("v3_model_unavailable", "OpenSign V3 checkpoints are unavailable.")
             return
@@ -756,6 +925,8 @@ async def motion_v3_stream(websocket: WebSocket):
             await fail("motion_failed", "Could not prepare V3 motion.")
             return
         await websocket.send_json(start)
+        if provenance is not None:
+            await websocket.send_json(provenance)
         if loci is not None:
             await websocket.send_json(loci)
         for chunk in chunks:
