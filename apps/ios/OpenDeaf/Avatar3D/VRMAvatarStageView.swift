@@ -21,6 +21,12 @@ struct RigCapabilityManifest: Decodable {
   let eyeLookMorphsAreResidual: Bool?
   let pinchCalibrations: [MotionWireV3.PinchCalibration]?
 
+  static let rigV2 = Self(
+    assetSHA256: "4fea45ab475cf2406e0f89452c6cfe1a6a72c0c656d00a409bff3fcba758ef73",
+    jawDriverMode: .articulated, destinationJawGainRad: 0.25,
+    calibrationVersion: "openDeaf-rig-v2.0", tongueOut: true,
+    eyeLookMorphsAreResidual: true, pinchCalibrations: nil)
+
   static let bundled = Self(
     assetSHA256: "c78e995bff78e573c4b7677d893afa8d2b69138257541e72dd8f431e2d541448",
     jawDriverMode: .legacyWeldedTeeth, destinationJawGainRad: 0.25,
@@ -28,7 +34,7 @@ struct RigCapabilityManifest: Decodable {
     eyeLookMorphsAreResidual: false, pinchCalibrations: nil)
 
   static func verified(digest: String, boundCount: Int, hasJaw: Bool,
-                       manifests: [Self] = [bundled]) -> Self? {
+                       manifests: [Self] = [rigV2, bundled]) -> Self? {
     guard let manifest = manifests.first(where: { $0.assetSHA256 == digest }),
           manifest.destinationJawGainRad.isFinite, manifest.destinationJawGainRad > 0
     else { return nil }
@@ -388,7 +394,7 @@ private final class VRMStageController: ObservableObject {
       // Verify the admitted profile before replacing the last working asset.
       let anatomy = entity.humanoid
       let count = Self.vrm55HumanoidBone.filter { anatomy.node(for: $0) != nil }.count
-      var manifests = [RigCapabilityManifest.bundled]
+      var manifests = [RigCapabilityManifest.rigV2, RigCapabilityManifest.bundled]
       if let registryURL = Bundle.main.url(forResource: "OpenDeafRigCapabilities", withExtension: "json"),
          let registry = try? JSONDecoder().decode([RigCapabilityManifest].self, from: Data(contentsOf: registryURL)) {
         manifests += registry

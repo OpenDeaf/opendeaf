@@ -847,6 +847,12 @@ extension SafetyAndPoseTests {
     XCTAssertFalse(rig.supportsTongueOut)
     XCTAssertNotNil(RigCapabilityManifest.verified(digest: rig.assetSHA256, boundCount: 54, hasJaw: false))
     XCTAssertNil(RigCapabilityManifest.verified(digest: rig.assetSHA256, boundCount: 55, hasJaw: true))
+    let rigV2 = RigCapabilityManifest.rigV2
+    XCTAssertTrue(rigV2.supportsTongueOut)
+    let verifiedV2 = RigCapabilityManifest.verified(digest: rigV2.assetSHA256, boundCount: 55, hasJaw: true)
+    XCTAssertEqual(verifiedV2?.jawDriverMode, .articulated)
+    XCTAssertEqual(verifiedV2?.calibrationVersion, "openDeaf-rig-v2.0")
+    XCTAssertNil(RigCapabilityManifest.verified(digest: rigV2.assetSHA256, boundCount: 54, hasJaw: false))
     XCTAssertNil(RigCapabilityManifest.verified(digest: "teeth-only", boundCount: 55, hasJaw: true))
   }
 
