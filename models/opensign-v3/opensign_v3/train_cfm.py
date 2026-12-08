@@ -644,7 +644,7 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
         if init_cfm_dir is not None else (None, None)
     )
     stats = warm_stats if warm_stats is not None else compute_latent_stats(vae, make_loader(train, batch_size, workers=workers), device)
-    vae = UnscalingVAEDecoderWrapper(vae, **stats).eval()
+    vae = UnscalingVAEDecoderWrapper(vae, **stats).to(device).eval()
     model = PrecisionFlowHead(config).to(device)
     if warm_state is not None:
         model.load_state_dict(warm_state, strict=True)
