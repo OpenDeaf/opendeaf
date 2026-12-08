@@ -333,12 +333,13 @@ private struct PhrasePreviewSheet: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 26, style: .continuous).fill(theme.card)
                     AmbientGlow(color: theme.personal, intensity: 0.8)
-                    AvatarStageView(
+                    VRMAvatarStageView(
                         clip: phrase.clips.first,
                         isPlaying: $isPlaying,
                         speed: speed,
                         progress: $progress,
-                        isLightSurface: theme.isLight
+                        isLightSurface: theme.isLight,
+                        customVrmURL: vm.customVrmURL
                     )
                 }
                 .frame(height: 300)
@@ -504,12 +505,13 @@ private struct EnrollmentSheet: View {
             if let clip = capturedClip {
                 RoundedRectangle(cornerRadius: 24, style: .continuous).fill(theme.card)
                 AmbientGlow(color: theme.personal, intensity: 0.7)
-                AvatarStageView(
+                VRMAvatarStageView(
                     clip: clip,
                     isPlaying: $previewPlaying,
                     speed: .normal,
                     progress: $previewProgress,
-                    isLightSurface: theme.isLight
+                    isLightSurface: theme.isLight,
+                    customVrmURL: vm.customVrmURL
                 )
                 VStack {
                     HStack {

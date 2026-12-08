@@ -183,8 +183,8 @@ public struct BridgeClient: Sendable {
   public static let defaultServerURL = "http://127.0.0.1:8731"
   public static let fallbackServerURLs = [
     "http://127.0.0.1:8731",
-    "http://opendeaf-bridge.local:8731",
     "http://127.0.0.1:8731",
+    "http://opendeaf-bridge.local:8731",
   ]
   #endif
   private let session: URLSession
@@ -238,7 +238,7 @@ public struct BridgeClient: Sendable {
       let elapsed = start.duration(to: .now).components
       return .init(
         reachable: h.status == "ok",
-        neuralAvailable: h.status == "ok" && h.neuralBackend == "opendeaf-bilm",
+        neuralAvailable: h.status == "ok" && (h.neuralBackend == "opensign-v3" || h.neuralBackend == "opendeaf-bilm"),
         neuralBackend: h.neuralBackend, supportedSignLanguages: h.neuralSupportedSignLanguages,
         maxTextTokens: h.neuralMaxTextTokens, maxSltFrames: h.neuralMaxSltFrames,
         latencyMs: Int(elapsed.seconds) * 1000 + Int(elapsed.attoseconds / 1_000_000_000_000_000))

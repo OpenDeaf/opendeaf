@@ -96,11 +96,15 @@ public struct VRMAvatarStageView: View {
   public var body: some View {
     ZStack {
       if controller.loadFailed {
-        AvatarStageView(
-          clip: clip, isPlaying: $isPlaying, speed: speed, progress: $progress,
-          isLightSurface: isLightSurface, rendererReady: !controller.isLoading,
-          unavailableMotionGeneration: motion?.generation,
-          onMotionUnavailable: onFinish)
+        VStack(spacing: 10) {
+          Image(systemName: "person.crop.circle.badge.exclamationmark")
+            .font(.system(size: 36))
+            .foregroundStyle(theme.textSecondary)
+          Text("Unable to load 3D Human VRM")
+            .font(OpenDeafType.monoSmall)
+            .foregroundStyle(theme.textSecondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         RealityView { content in
           controller.installScene(into: &content)

@@ -155,8 +155,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   @Published public private(set) var serverURL: String
   @Published public private(set) var health = BridgeHealthStatus()
   @Published public private(set) var motionV3Status: MotionV3StatusResponse?
-  @Published public private(set) var preferV3MotionStream =
-    UserDefaults.standard.bool(forKey: "OpenDeaf.preferV3MotionStream")
+  @Published public private(set) var preferV3MotionStream = true
   @Published public private(set) var messages = [ChatMessage]()
   @Published public private(set) var pendingSltReview: PendingSltReview?
   @Published public private(set) var phrases: [PersonalPhrase]
@@ -182,11 +181,12 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       schedulePlan()
     }
   }
-  @Published public var avatarStyle: AvatarRenderStyle =
-    AvatarRenderStyle(rawValue: UserDefaults.standard.string(forKey: "OpenDeaf.avatarStyle") ?? "")
-    ?? .realisticVRM
+  @Published public var avatarStyle: AvatarRenderStyle = .realisticVRM
   {
-    didSet { UserDefaults.standard.set(avatarStyle.rawValue, forKey: "OpenDeaf.avatarStyle") }
+    didSet {
+      if avatarStyle != .realisticVRM { avatarStyle = .realisticVRM }
+      UserDefaults.standard.set(AvatarRenderStyle.realisticVRM.rawValue, forKey: "OpenDeaf.avatarStyle")
+    }
   }
   @Published public private(set) var customVrmURL: URL?
   @Published public private(set) var customVrmName: String?
@@ -495,6 +495,11 @@ private struct MotionPlaybackInterrupted: LocalizedError {
     _ text: String, signLanguage: SignLanguage, nmmTags: [String] = [],
     onStart: () -> Void = {}
   ) async throws -> Bool {
+    if motionV3Status == nil {
+      if let fetched = try? await bridge.fetchMotionV3Status(serverURL: serverURL) {
+        motionV3Status = fetched
+      }
+    }
     guard canStreamV3 else { return false }
     do {
       try await playMotionV3(
@@ -1000,27 +1005,9 @@ private struct MotionPlaybackInterrupted: LocalizedError {
         settled = .init(generation: ticket, offline: false)
         return
       }
-      let steps = Self.adaptiveSignSteps(for: clauses[0])
-      let r = try await bridge.generateNeuralSlg(
-        serverURL: serverURL, text: clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage,
-        writtenScript: writtenScript, nmmTags: [], maxSignSteps: steps)
-      guard generation == ticket, !Task.isCancelled else { return }
-      if r.isHighStakes || r.status == "blocked_high_stakes" {
-        blockedSources.insert(sourceKey)
-        render()
-      } else if let clip = r.clip {
-        let smoothed = MotionRefiner.smoothClip(clip)
-        neural = .init(generation: ticket, clip: smoothed)
-        settled = .init(generation: ticket, offline: false)
-        selectedTier = .neuralBiLM
-        activeClip = Self.bridgeClip(
-          from: activeClip,
-          atProgress: playbackProgress,
-          naturalCompletion: false,
-          to: smoothed)
-        playbackProgress = 0
-        isPlaying = true
-      }
+      statusBanner = "OpenSign V3 is warming up or unreachable."
+      settled = .init(generation: ticket, offline: false)
+      render()
     } catch {
       guard generation == ticket, !Task.isCancelled else { return }
       settled = .init(generation: ticket, offline: true)
@@ -1055,13 +1042,6 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       if try await tryMotionV3Synthesis(displayCaption, signLanguage: signLanguage, nmmTags: nmmTags) {
         return
       }
-      guard !health.reachable || health.neuralAvailable else { return }
-      let r = try await bridge.generateNeuralSlg(
-        serverURL: serverURL, text: displayCaption, signLanguage: signLanguage,
-        writtenScript: writtenScript, nmmTags: nmmTags)
-      guard generation == ticket, !Task.isCancelled else { return }
-      if r.isHighStakes || r.status == "blocked_high_stakes" { blockedSources.insert(sourceKey) }
-      if let clip = r.clip { neural = .init(generation: ticket, clip: MotionRefiner.smoothClip(clip)) }
       render()
     } catch {
       guard generation == ticket, !Task.isCancelled else { return }
@@ -1088,9 +1068,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   private func updateMotionV3Status(_ result: MotionV3StatusResponse?) -> Bool {
     let wasAvailable = canStreamV3
     motionV3Status = result
-    if UserDefaults.standard.object(forKey: "OpenDeaf.preferV3MotionStream") == nil {
-      preferV3MotionStream = result?.canSynthesize == true || result?.v3ModelReady == true
-    }
+    preferV3MotionStream = true
     return !wasAvailable && canStreamV3 && !isRecordingMic && liveWorkerTask == nil
       && activeClauseSequence == nil && !isMotionV3Preview
   }
@@ -1329,9 +1307,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
     }
 
     let session = liveSessionID
-    let server = serverURL
     let lang = signLanguage
-    let script = writtenScript
     liveQueueState = .running
 
     liveWorkerTask = Task { [weak self] in
@@ -1388,22 +1364,10 @@ private struct MotionPlaybackInterrupted: LocalizedError {
             self.isGeneratingNeural = false
             continue
           }
-          let steps = Self.adaptiveSignSteps(for: clause.text)
-          let r = try await self.bridge.generateNeuralSlg(
-            serverURL: server, text: clause.text, signLanguage: lang == .family ? .hksl : lang,
-            writtenScript: script, nmmTags: [], maxSignSteps: steps)
-          guard !Task.isCancelled, clause.sessionID == self.liveSessionID else { return }
           self.removePendingClause(clause)
-          guard let rawClip = r.clip else {
-            let msg = r.message ?? "Empty neural clip"
-            self.liveQueueState = .failed(sequence: clause.sequence, message: msg)
-            self.statusBanner = "Clause #\(clause.sequence) failed: \(msg)"
-            continue
-          }
-          let smoothed = MotionRefiner.smoothClip(rawClip)
-          let item = ReadyClauseClip(
-            sessionID: clause.sessionID, sequence: clause.sequence, text: clause.text, clip: smoothed)
-          self.deliverReadyClauseClip(item)
+          self.isGeneratingNeural = false
+          self.liveQueueState = .failed(sequence: clause.sequence, message: "OpenSign V3 unavailable")
+          self.statusBanner = "OpenSign V3 unavailable on Spark."
         } catch is CancellationError {
           return
         } catch {

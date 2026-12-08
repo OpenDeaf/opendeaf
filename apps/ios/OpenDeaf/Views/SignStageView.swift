@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// Family → Dad hero stage: type or speak, and OpenDeaf shows the safest faithful rendering —
-/// Dad's own recorded sign, a neural BiLM preview, or a large caption when signs aren't safe.
+/// Dad's own recorded sign, an OpenSign V3 3D sign, or a large caption when signs aren't safe.
 struct SignStageView: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
@@ -93,7 +93,7 @@ private struct StageHeaderBar: View {
     }
 }
 
-/// Compact live Spark GB10 status pill (`opendeaf-bilm` + latency). Taps jump to Connect.
+/// Compact live Spark GB10 status pill (`opensign-v3` + latency). Taps jump to Connect.
 struct HealthStatusPill: View {
     var health: BridgeHealthStatus
     var action: () -> Void
@@ -165,6 +165,7 @@ private struct HeroStageCard: View {
     private var mode: StageMode {
         if vm.activeMotionV3 != nil || vm.isMotionV3Preview { return .player }
         if vm.selectedTier == .blockedHighStakes { return .guardrail }
+        if vm.isGeneratingNeural { return .player }
         if vm.selectedTier == .captionOnly { return .captionCard }
         if vm.unrestrictedLiveMode { return .player }
         switch vm.selectedTier {
@@ -309,35 +310,25 @@ private struct HeroStageCard: View {
     private var playerLayer: some View {
         let generation = vm.activeMotionV3?.generation ?? vm.playbackGeneration
         return ZStack(alignment: .bottom) {
-            if vm.avatarStyle == .realisticVRM || vm.activeMotionV3 != nil || vm.isMotionV3Preview {
-                VRMAvatarStageView(
-                    clip: vm.activeClip,
-                    motion: vm.activeMotionV3,
-                    isPlaying: $vm.isPlaying,
-                    speed: vm.playbackSpeed,
-                    progress: $vm.playbackProgress,
-                    isLightSurface: theme.isLight,
-                    customVrmURL: vm.customVrmURL,
-                    cameraYawDegrees: vm.stageCameraYawDegrees,
-                    loopMotionV3: vm.isMotionV3Preview,
-                    onReady: vm.playbackReady(generation:),
-                    onFinish: { generation, reason in
-                        if reason == .displayedEnd {
-                            vm.playbackDisplayedEnd(generation: generation)
-                        } else {
-                            vm.finishPlayback(generation: generation, reason: reason)
-                        }
+            VRMAvatarStageView(
+                clip: vm.activeClip,
+                motion: vm.activeMotionV3,
+                isPlaying: $vm.isPlaying,
+                speed: vm.playbackSpeed,
+                progress: $vm.playbackProgress,
+                isLightSurface: theme.isLight,
+                customVrmURL: vm.customVrmURL,
+                cameraYawDegrees: vm.stageCameraYawDegrees,
+                loopMotionV3: vm.isMotionV3Preview,
+                onReady: vm.playbackReady(generation:),
+                onFinish: { generation, reason in
+                    if reason == .displayedEnd {
+                        vm.playbackDisplayedEnd(generation: generation)
+                    } else {
+                        vm.finishPlayback(generation: generation, reason: reason)
                     }
-                )
-            } else {
-                AvatarStageView(
-                    clip: vm.activeClip,
-                    isPlaying: $vm.isPlaying,
-                    speed: vm.playbackSpeed,
-                    progress: $vm.playbackProgress,
-                    isLightSurface: theme.isLight
-                )
-            }
+                }
+            )
 
             let caption = vm.editedCaption ?? vm.displayCaption
             if !caption.isEmpty {

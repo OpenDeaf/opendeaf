@@ -197,20 +197,24 @@ private struct FingerLabSettingsCard: View {
                 .font(.system(size: 13))
                 .foregroundStyle(theme.textSecondary)
 
-            Toggle(isOn: Binding(
-                get: { vm.preferV3MotionStream },
-                set: { vm.setPreferV3MotionStream($0) }
-            )) {
+            HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Prefer live 3D motion")
+                    Text("Live 3D Motion (OpenSign V3)")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
                     Text(vm.motionV3Status?.v3ModelReady == true
-                         ? "Spark V3 model ready"
-                         : "Spark V3 model unavailable · uses standard signing")
+                         ? "Spark V3 model ready · Human VRM only"
+                         : "Connecting to Spark V3 model…")
                         .font(OpenDeafType.monoSmall)
                         .foregroundStyle(theme.textSecondary)
                 }
+                Spacer()
+                TagChip(
+                    vm.motionV3Status?.v3ModelReady == true ? "Active" : "Waiting",
+                    systemImage: "sparkles",
+                    tint: vm.motionV3Status?.v3ModelReady == true ? theme.neuralInk : theme.amberInk
+                )
             }
-            .tint(theme.neural)
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 8)], spacing: 8) {
                 ForEach(DiagnosticFixture3D.allCases) { fixture in
@@ -407,14 +411,7 @@ private struct PreferencesCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("Digital signer", systemImage: "figure.stand")
-                PillSegmentedControl(
-                    items: AvatarRenderStyle.allCases,
-                    selection: vm.avatarStyle,
-                    tint: theme.neural,
-                    title: { $0.title },
-                    onSelect: { vm.avatarStyle = $0 }
-                )
+                SectionLabel("Digital signer · Human VRM", systemImage: "figure.stand")
 
                 HStack(spacing: 8) {
                     Button {
@@ -611,7 +608,7 @@ private struct GuardrailsCard: View {
                 systemImage: "point.3.filled.connected.trianglepath.dotted",
                 tint: theme.amberInk,
                 title: "Architecture",
-                detail: "iPhone (capture · safety lexicon · sign bank)  ⇄  Tailscale / Wi-Fi  ⇄  DGX Spark GB10 (OpenDeaf-BiLM SLG + SLT)."
+                detail: "iPhone (capture · safety lexicon · sign bank)  ⇄  Wi-Fi / Tailscale  ⇄  DGX Spark GB10 (OpenSign V3 3D SLG + SLT)."
             )
         }
         .glassCard(cornerRadius: 24, padding: 16)

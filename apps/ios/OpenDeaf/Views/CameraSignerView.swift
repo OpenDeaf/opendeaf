@@ -349,7 +349,7 @@ private struct CameraBottomControls: View {
 
                 StudioActionPill(
                     title: "Recognize",
-                    subtitle: "GB10 · BiLM SLT",
+                    subtitle: "GB10 · OpenSign SLT",
                     systemImage: "text.viewfinder",
                     tint: theme.neural,
                     isBusy: vm.isRequestingSlt
@@ -664,12 +664,13 @@ struct ConfirmBeforeSpeakSheet: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel("Your captured signing", systemImage: "figure.wave")
-                    AvatarStageView(
+                    VRMAvatarStageView(
                         clip: review.capturedClip,
                         isPlaying: $clipPlaying,
                         speed: .normal,
                         progress: $clipProgress,
-                        isLightSurface: theme.isLight
+                        isLightSurface: theme.isLight,
+                        customVrmURL: vm.customVrmURL
                     )
                     .frame(height: 170)
                     .frame(maxWidth: .infinity)
@@ -700,7 +701,7 @@ struct ConfirmBeforeSpeakSheet: View {
                     } else {
                         if awaitingRecognition {
                             ReviewActionButton(
-                                title: vm.isRequestingSlt ? "Recognizing on GB10…" : "Recognize Sign · GB10 BiLM SLT",
+                                title: vm.isRequestingSlt ? "Recognizing on GB10…" : "Recognize Sign · GB10 SLT",
                                 systemImage: "text.viewfinder",
                                 style: .primary(theme.neural)
                             ) {

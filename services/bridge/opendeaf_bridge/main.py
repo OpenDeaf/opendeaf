@@ -128,11 +128,16 @@ def asr_backend() -> str:
 @app.get("/api/health")
 @app.get("/health")
 def health():
+    active_neural = (
+        "opensign-v3"
+        if motion_v3_runtime.status().get("can_synthesize")
+        else neural_backend()
+    )
     return {
         "status": "ok",
         "llm_backend": llm_backend(),
         "asr_backend": asr_backend(),
-        "neural_backend": neural_backend(),
+        "neural_backend": active_neural,
         "neural_supported_sign_languages": list(SUPPORTED_NEURAL_SIGN_LANGUAGES),
         "neural_max_text_tokens": MAX_NEURAL_TEXT_TOKENS,
         "neural_max_slt_frames": MAX_NEURAL_SLT_FRAMES,
@@ -775,15 +780,30 @@ def _resolve_v3_clause_plans(command: MotionV3SynthesisCommand) -> tuple[ClauseP
 def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dict:
     plan_items = command.plan or []
     force_high_stakes = bool(command.is_high_stakes) or any(item.is_high_stakes for item in plan_items)
+    research_open_domain = os.getenv("OPENDEAF_V3_RESEARCH_OPEN_DOMAIN", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    max_chars = 320 if research_open_domain else 240
+    max_tokens = 200 if research_open_domain else MAX_NEURAL_TEXT_TOKENS
     root_elig = evaluate_neural_slg_eligibility(
         command.text,
         sign_language=command.sign_language,
         nmm_tags=command.nmm_tags,
         supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
-        max_chars=240,
-        max_tokens=MAX_NEURAL_TEXT_TOKENS,
+        max_chars=max_chars,
+        max_tokens=max_tokens,
         force_high_stakes=force_high_stakes,
     )
+    if research_open_domain and not root_elig["eligible"] and not root_elig["is_high_stakes"]:
+        if root_elig["status"] == "caption_only":
+            root_elig = {
+                **root_elig,
+                "eligible": True,
+                "status": "eligible",
+                "reason": "Open-domain research preview (non-high-stakes).",
+            }
     if not root_elig["eligible"]:
         return root_elig
     for item in plan_items:
@@ -792,10 +812,18 @@ def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dic
             sign_language=command.sign_language,
             nmm_tags=merge_nmm_tags(command.nmm_tags, item.nmm_tags),
             supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
-            max_chars=240,
-            max_tokens=MAX_NEURAL_TEXT_TOKENS,
+            max_chars=max_chars,
+            max_tokens=max_tokens,
             force_high_stakes=force_high_stakes or item.is_high_stakes,
         )
+        if research_open_domain and not clause_elig["eligible"] and not clause_elig["is_high_stakes"]:
+            if clause_elig["status"] == "caption_only":
+                clause_elig = {
+                    **clause_elig,
+                    "eligible": True,
+                    "status": "eligible",
+                    "reason": "Open-domain research preview (non-high-stakes).",
+                }
         if not clause_elig["eligible"]:
             return clause_elig
     return root_elig
