@@ -146,6 +146,13 @@ def _training_provenance(meta, path, manifest_entry):
         if commercial and record.grant_status == "cleared_open":
             permissions.setdefault("allow_public_training", True)
             permissions.setdefault("allow_commercial_redistribution", True)
+        elif (
+            not commercial
+            and record.grant_status == "grant_verified"
+            and record.license.strip().lower() == "research-written-permission"
+            and (record.consent_note or "").strip()
+        ):
+            permissions.setdefault("allow_public_training", True)
         entry = ManifestEntry(clip_id=record.clip_id, dataset_name=record.source_dataset,
                               sign_language=record.sign_language, signer_id=record.signer_id,
                               source_video_id=record.source_broadcast_id, shard_path=str(path),

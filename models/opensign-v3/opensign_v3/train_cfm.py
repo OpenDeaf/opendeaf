@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from pathlib import Path
 
 import torch
+from safetensors.torch import load_file
+from torch.utils.data import DataLoader, Sampler
 
 from . import eval_collapse
 from ._pipeline import (CFG_SCALES, PrecisionFlowHead, UnscalingVAEDecoderWrapper, batches,
-                        export_sample, json_metrics, load_vae, log_step, make_loader, motion_frames,
-                        on_device, optimizer_schedule, save_checkpoint, trainer_parser)
+                        export_sample, json_metrics, load_safetensors_checkpoint, load_vae,
+                        log_step, make_loader, motion_frames, on_device, optimizer_schedule,
+                        resolve_checkpoint_dir, save_checkpoint, trainer_parser)
 from .cache_embeddings import CaptionEncoder, resolve_device
 from .cfm import (CFMConfig, CFMSampleOutput, HistoryKVCache, compute_c1_channel_mask,
                   sample_flow_forcing_schedule)
@@ -20,6 +24,283 @@ from .inference import canonical_controls, condition_with_controls
 from .rig import pack_flat_frame, unpack_bone_mask, unpack_face_mask
 from .train_vae import compute_latent_stats, encode_batch, guarded_step
 from .vae import build_explicit_chunk_ids
+
+
+CURRICULUM_BUCKETS: tuple[str, ...] = (
+    "hksl_lexicon",
+    "hksl_daily",
+    "hksl_broadcast",
+    "multilingual_aux",
+)
+
+# Piecewise-linear keyframes (progress in [0, 1] -> bucket weight map) matching
+# docs/PHASE2-JOINT-MIX-CURRICULUM-PLAN.md with a hard >= 25% isolated-lexicon replay floor.
+CURRICULUM_PRESETS: dict[str, tuple[tuple[float, dict[str, float]], ...]] = {
+    "hksl_phase2": (
+        (0.00, {"hksl_lexicon": 0.35, "hksl_daily": 0.25, "hksl_broadcast": 0.15, "multilingual_aux": 0.25}),
+        (0.30, {"hksl_lexicon": 0.35, "hksl_daily": 0.25, "hksl_broadcast": 0.15, "multilingual_aux": 0.25}),
+        (0.40, {"hksl_lexicon": 0.25, "hksl_daily": 0.40, "hksl_broadcast": 0.15, "multilingual_aux": 0.20}),
+        (0.75, {"hksl_lexicon": 0.25, "hksl_daily": 0.40, "hksl_broadcast": 0.15, "multilingual_aux": 0.20}),
+        (0.85, {"hksl_lexicon": 0.25, "hksl_daily": 0.50, "hksl_broadcast": 0.10, "multilingual_aux": 0.15}),
+        (1.00, {"hksl_lexicon": 0.25, "hksl_daily": 0.50, "hksl_broadcast": 0.10, "multilingual_aux": 0.15}),
+    ),
+}
+
+
+def classify_curriculum_bucket(meta: Mapping[str, object]) -> str:
+    """Classify one clip's sidecar metadata into one of the four Phase 2 curriculum buckets."""
+    lang = str(meta.get("sign_language") or "").strip().lower()
+    if lang != "hksl":
+        return "multilingual_aux"
+    reg = str(meta.get("register_tag") or "").strip().lower()
+    src_raw = str(meta.get("source_dataset") or "").strip().lower()
+    src_alnum = "".join(ch for ch in src_raw if ch.isalnum())
+    if reg in {"isolated_lexicon", "isolated_deaf_signer"}:
+        return "hksl_lexicon"
+    if reg == "formal_broadcast_interpreter" or any(tok in src_alnum for tok in ("lchkslt", "tvb", "broadcast")):
+        return "hksl_broadcast"
+    if reg == "continuous_sentence":
+        return "hksl_daily"
+    if any(tok in src_alnum for tok in ("hkuhksllex", "hksllex")):
+        return "hksl_lexicon"
+    return "hksl_daily"
+
+
+def load_curriculum_schedule(
+    curriculum_preset: str | None = None,
+    curriculum_json: str | Path | None = None,
+) -> tuple[tuple[float, dict[str, float]], ...] | None:
+    """Resolve an opt-in curriculum schedule from a named preset or JSON file."""
+    if curriculum_preset and curriculum_json:
+        raise ValueError("Pass at most one of curriculum_preset or curriculum_json")
+    if not curriculum_preset and not curriculum_json:
+        return None
+    if curriculum_preset:
+        if curriculum_preset not in CURRICULUM_PRESETS:
+            raise ValueError(
+                f"Unknown curriculum_preset {curriculum_preset!r}; expected one of {sorted(CURRICULUM_PRESETS)}"
+            )
+        return CURRICULUM_PRESETS[curriculum_preset]
+
+    payload = json.loads(Path(curriculum_json).read_text(encoding="utf-8"))
+    raw_frames = payload.get("keyframes", payload) if isinstance(payload, dict) else payload
+    if not isinstance(raw_frames, list) or not raw_frames:
+        raise ValueError("curriculum_json must contain a non-empty list of keyframes")
+    frames: list[tuple[float, dict[str, float]]] = []
+    for item in raw_frames:
+        if not isinstance(item, dict) or "progress" not in item or "weights" not in item:
+            raise ValueError("Each curriculum keyframe must have 'progress' and 'weights'")
+        prog = float(item["progress"])
+        if not (0.0 <= prog <= 1.0):
+            raise ValueError(f"Curriculum keyframe progress must be in [0, 1], got {prog}")
+        raw_w = item["weights"]
+        if not isinstance(raw_w, dict):
+            raise ValueError("Curriculum keyframe 'weights' must be a dict")
+        weights = {b: float(raw_w.get(b, 0.0)) for b in CURRICULUM_BUCKETS}
+        unknown = set(raw_w.keys()) - set(CURRICULUM_BUCKETS)
+        if unknown:
+            raise ValueError(f"Unknown curriculum bucket(s): {sorted(unknown)}")
+        if any(v < 0.0 for v in weights.values()) or sum(weights.values()) <= 0.0:
+            raise ValueError(f"Invalid curriculum weights at progress={prog}: {weights}")
+        frames.append((prog, weights))
+    frames.sort(key=lambda kv: kv[0])
+    return tuple(frames)
+
+
+def interpolate_curriculum_weights(
+    keyframes: Sequence[tuple[float, Mapping[str, float]]],
+    progress: float,
+) -> dict[str, float]:
+    """Piecewise-linearly interpolate normalized bucket weights at ``progress`` in ``[0, 1]``."""
+    p = min(1.0, max(0.0, float(progress)))
+    if p <= keyframes[0][0]:
+        raw = dict(keyframes[0][1])
+    elif p >= keyframes[-1][0]:
+        raw = dict(keyframes[-1][1])
+    else:
+        raw = dict(keyframes[-1][1])
+        for (p0, w0), (p1, w1) in zip(keyframes, keyframes[1:]):
+            if p0 <= p <= p1:
+                alpha = 0.0 if p1 <= p0 else (p - p0) / (p1 - p0)
+                raw = {
+                    b: (1.0 - alpha) * float(w0.get(b, 0.0)) + alpha * float(w1.get(b, 0.0))
+                    for b in CURRICULUM_BUCKETS
+                }
+                break
+    total = sum(max(0.0, v) for v in raw.values())
+    if total <= 0.0:
+        raise ValueError("Interpolated curriculum weights sum to zero")
+    return {b: max(0.0, float(raw.get(b, 0.0))) / total for b in CURRICULUM_BUCKETS}
+
+
+class CurriculumBatchSampler(Sampler[list[int]]):
+    """Deterministic step-aware curriculum batch sampler for Phase 2 Joint-Mix training.
+
+    Classifies dataset clips into the 4 Phase 2 buckets, interpolates target bucket weights
+    smoothly from step 1..steps, automatically renormalizes over non-empty buckets, guards
+    tiny buckets against extreme oversampling on large corpora, and downweights lag-flagged
+    broadcast clips (`alignment_quality_score < 0.70` or `tail_pad_risk_high=True`) by 0.25x.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[object],
+        *,
+        batch_size: int,
+        steps: int,
+        keyframes: Sequence[tuple[float, Mapping[str, float]]],
+        seed: int = 0,
+        broadcast_low_quality_weight: float = 0.25,
+    ) -> None:
+        if batch_size < 1 or steps < 1:
+            raise ValueError("batch_size and steps must be positive")
+        if not records:
+            raise ValueError("Cannot build CurriculumBatchSampler on empty records")
+        self.batch_size = int(batch_size)
+        self.steps = int(steps)
+        self.keyframes = tuple(keyframes)
+        self.seed = int(seed)
+        self.total_records = len(records)
+
+        self.bucket_indices: dict[str, list[int]] = {b: [] for b in CURRICULUM_BUCKETS}
+        self.record_buckets: list[str] = []
+        bucket_clip_weights: dict[str, list[float]] = {b: [] for b in CURRICULUM_BUCKETS}
+
+        for idx, rec in enumerate(records):
+            meta = rec.meta if hasattr(rec, "meta") else rec
+            bucket = classify_curriculum_bucket(meta)
+            self.bucket_indices[bucket].append(idx)
+            self.record_buckets.append(bucket)
+            w = 1.0
+            if bucket == "hksl_broadcast":
+                qual = meta.get("alignment_quality_score")
+                high_risk = meta.get("tail_pad_risk_high") is True
+                if high_risk or (isinstance(qual, (int, float)) and float(qual) < 0.70):
+                    w = float(broadcast_low_quality_weight)
+            bucket_clip_weights[bucket].append(w)
+
+        self.bucket_counts: dict[str, int] = {b: len(idxs) for b, idxs in self.bucket_indices.items()}
+        self._clip_probs: dict[str, torch.Tensor] = {}
+        for b, weights in bucket_clip_weights.items():
+            if weights:
+                t = torch.tensor(weights, dtype=torch.float64)
+                self._clip_probs[b] = t / t.sum()
+
+    def effective_weights(self, progress: float) -> dict[str, float]:
+        """Compute non-empty renormalized bucket probabilities at ``progress`` in ``[0, 1]``."""
+        target = interpolate_curriculum_weights(self.keyframes, progress)
+        present = [b for b in CURRICULUM_BUCKETS if self.bucket_counts[b] > 0]
+        if not present:
+            raise ValueError("No populated curriculum buckets")
+
+        # Keep only populated buckets
+        eff = {b: (target[b] if b in present else 0.0) for b in CURRICULUM_BUCKETS}
+        if sum(eff.values()) <= 0.0:
+            # Fallback to uniform over present buckets if schedule assigned 0 to all populated buckets
+            for b in present:
+                eff[b] = 1.0
+
+        # Renormalize over populated buckets
+        norm = sum(eff.values())
+        eff = {b: eff[b] / norm for b in CURRICULUM_BUCKETS}
+
+        # On large corpora (>= 500 clips), guard ultra-tiny buckets (< 1% of corpus, e.g. 34 HKU sentences
+        # in Phase 2A before daily capture arrives) from extreme oversampling while keeping excess within HKSL.
+        if self.total_records >= 500 and len(present) > 1:
+            excess = 0.0
+            uncapped: list[str] = []
+            for b in present:
+                frac = self.bucket_counts[b] / float(self.total_records)
+                if frac < 0.01:
+                    cap = max(0.05, 10.0 * frac)
+                    if eff[b] > cap:
+                        excess += eff[b] - cap
+                        eff[b] = cap
+                        continue
+                uncapped.append(b)
+            if excess > 0.0 and uncapped:
+                hksl_uncapped = [b for b in uncapped if b.startswith("hksl_")]
+                receivers = hksl_uncapped or uncapped
+                rec_sum = sum(eff[b] for b in receivers)
+                if rec_sum > 0.0:
+                    for b in receivers:
+                        eff[b] += excess * (eff[b] / rec_sum)
+                else:
+                    for b in receivers:
+                        eff[b] += excess / len(receivers)
+
+        total = sum(eff.values())
+        return {b: eff[b] / total for b in CURRICULUM_BUCKETS}
+
+    def batch_for_step(self, step: int, generator: torch.Generator) -> list[int]:
+        progress = 0.0 if self.steps <= 1 else (step - 1) / float(self.steps - 1)
+        weights = self.effective_weights(progress)
+        probs = torch.tensor([weights[b] for b in CURRICULUM_BUCKETS], dtype=torch.float64)
+        chosen_buckets = torch.multinomial(probs, self.batch_size, replacement=True, generator=generator).tolist()
+        batch: list[int] = []
+        for b_idx in chosen_buckets:
+            bucket = CURRICULUM_BUCKETS[b_idx]
+            pool = self.bucket_indices[bucket]
+            clip_probs = self._clip_probs[bucket]
+            pick = int(torch.multinomial(clip_probs, 1, replacement=True, generator=generator).item())
+            batch.append(pool[pick])
+        return batch
+
+    def __len__(self) -> int:
+        return self.steps
+
+    def __iter__(self):
+        gen = torch.Generator()
+        gen.manual_seed(self.seed)
+        for step in range(1, self.steps + 1):
+            yield self.batch_for_step(step, gen)
+
+
+def _load_warm_start_cfm(init_cfm_dir: str | Path, config: TrainingCFMConfig, vae_latent_dim: int):
+    """Validate architecture compatibility and load warm-start weights (plus latent stats if present)."""
+    directory = resolve_checkpoint_dir(init_cfm_dir)
+    init_cfg_path = directory / "cfm_config.json"
+    if not init_cfg_path.is_file():
+        raise FileNotFoundError(f"Missing cfm_config.json in warm-start directory {directory}")
+    init_data = json.loads(init_cfg_path.read_text(encoding="utf-8"))
+    init_cfg = TrainingCFMConfig.from_dict(init_data)
+
+    checked_fields = (
+        "mode",
+        "latent_layout",
+        "latent_dim",
+        "cond_dim",
+        "d_model",
+        "d_ff",
+        "n_heads",
+        "num_layers",
+        "discourse_dim",
+        "duration_use_length_feature",
+    )
+    mismatches = [
+        f"{k}: init={getattr(init_cfg, k)!r} vs requested={getattr(config, k)!r}"
+        for k in checked_fields
+        if getattr(init_cfg, k) != getattr(config, k)
+    ]
+    if mismatches:
+        raise ValueError(f"Incompatible --init-cfm-dir {directory}: " + "; ".join(mismatches))
+
+    state = load_safetensors_checkpoint(init_cfm_dir, device="cpu")
+    stats = None
+    stats_path = directory / "latent_stats.safetensors"
+    if stats_path.is_file():
+        loaded_stats = load_file(str(stats_path))
+        if (
+            "latent_mean" in loaded_stats
+            and "latent_std" in loaded_stats
+            and loaded_stats["latent_mean"].shape == (vae_latent_dim,)
+            and loaded_stats["latent_std"].shape == (vae_latent_dim,)
+        ):
+            stats = {
+                "latent_mean": loaded_stats["latent_mean"].float(),
+                "latent_std": loaded_stats["latent_std"].float(),
+            }
+    return state, stats
 
 
 @dataclass
@@ -200,7 +481,8 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
               fk_loss_weight=0.5, duration_loss_weight=0.25, pair_weight=0.15, eval_every=100, sample_steps=8,
               workers=0, device="auto", seed=0, release_track=None, sign_language=None,
               duration_use_length_feature=False, first_chunk_frames=None, window_frames=None,
-              latent_layout=None, flow_forcing=None, supported_controls=None):
+              latent_layout=None, flow_forcing=None, supported_controls=None,
+              curriculum_preset=None, curriculum_json=None, init_cfm_dir=None):
     if eval_every < 1 or sample_steps < 1:
         raise ValueError("eval_every and sample_steps must be positive")
     torch.manual_seed(seed)
@@ -212,11 +494,28 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
     val = ConditionalDataset(shard_paths, split="val", **opts)
     if pair_weight and min(batch_size, len(train)) < 2:
         raise ValueError("Pair loss needs at least two training clips per batch")
-    loader = make_loader(train, batch_size, shuffle=True, workers=workers)
+    curriculum_keyframes = load_curriculum_schedule(curriculum_preset, curriculum_json)
+    curriculum_sampler = None
+    if curriculum_keyframes is not None:
+        if len(train) == 0:
+            raise ValueError("Empty train split")
+        curriculum_sampler = CurriculumBatchSampler(
+            train.records, batch_size=batch_size, steps=steps, keyframes=curriculum_keyframes, seed=seed
+        )
+        loader = DataLoader(train, batch_sampler=curriculum_sampler, num_workers=workers,
+                            persistent_workers=workers > 0, collate_fn=collate_od3m_batch)
+    else:
+        loader = make_loader(train, batch_size, shuffle=True, workers=workers)
     val_loader = make_loader(val, batch_size, workers=workers)
     vae = load_vae(vae_dir, device)
     encoder = train.cache.metadata
-    config = TrainingCFMConfig.from_dict(config.to_dict()) if config else TrainingCFMConfig()
+    if config is not None:
+        config = TrainingCFMConfig.from_dict(config.to_dict())
+    elif init_cfm_dir is not None:
+        init_dir = resolve_checkpoint_dir(init_cfm_dir)
+        config = TrainingCFMConfig.from_dict(json.loads((init_dir / "cfm_config.json").read_text(encoding="utf-8")))
+    else:
+        config = TrainingCFMConfig()
     layout = latent_layout or (config.latent_layout if config.latent_layout == "6group" else vae.config.latent_layout)
     if layout != vae.config.latent_layout:
         raise ValueError("CFM latent_layout must match its VAE")
@@ -241,18 +540,33 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
                      first_chunk_frames=first_chunk_frames, window_frames=window_frames,
                      cond_dim=encoder["cond_dim"], pair_embedding_dim=encoder["cond_dim"] if pair_weight else None,
                      duration_use_length_feature=config.duration_use_length_feature or bool(duration_use_length_feature))
-    stats = compute_latent_stats(vae, make_loader(train, batch_size, workers=workers), device)
+    warm_state, warm_stats = (
+        _load_warm_start_cfm(init_cfm_dir, config, vae.config.latent_dim)
+        if init_cfm_dir is not None else (None, None)
+    )
+    stats = warm_stats if warm_stats is not None else compute_latent_stats(vae, make_loader(train, batch_size, workers=workers), device)
     vae = UnscalingVAEDecoderWrapper(vae, **stats).eval()
     model = PrecisionFlowHead(config).to(device)
+    if warm_state is not None:
+        model.load_state_dict(warm_state, strict=True)
     optimizer, schedule = optimizer_schedule(model.parameters(), lr, weight_decay, steps, warmup_steps)
     intervention = _intervention_rows(val)
-    it, best = batches(loader), float("inf")
+    it, best = (iter(loader) if curriculum_sampler is not None else batches(loader)), float("inf")
     skipped = 0
+    window_bucket_counts = {b: 0 for b in CURRICULUM_BUCKETS}
     for step in range(1, steps + 1):
         model.train()
         b = on_device(next(it), device)
         if pair_weight and len(b["text"]) == 1:
             b = on_device(next(it), device)  # Reshuffled next epoch; no singleton foil.
+        if curriculum_sampler is not None:
+            for i in range(len(b["clip_id"])):
+                meta_row = {
+                    "sign_language": b["sign_language"][i],
+                    "register_tag": b["register_tag"][i],
+                    "source_dataset": b["source_dataset"][i],
+                }
+                window_bucket_counts[classify_curriculum_bucket(meta_row)] += 1
         optimizer.zero_grad(set_to_none=True)
         losses = _loss(model, vae, b, fk_weight=fk_loss_weight, duration_weight=duration_loss_weight,
                        pair_weight=pair_weight, flow_forcing=config.flow_forcing)
@@ -263,6 +577,9 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
                                 "skip_reason": reason, "skipped_nonfinite_batches": skipped,
                                 **{k: v.item() for k, v in losses.items()}})
         if step % eval_every == 0 or step == steps:
+            if curriculum_sampler is not None:
+                metrics["curriculum_bucket_counts"] = dict(window_bucket_counts)
+                window_bucket_counts = {b_name: 0 for b_name in CURRICULUM_BUCKETS}
             # Fix validation priors across checkpoints without perturbing the training noise stream.
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
                 torch.random.default_generator.manual_seed(seed)
@@ -295,6 +612,9 @@ def main():
     parser.add_argument("--pair-weight", type=float, default=0.15)
     parser.add_argument("--sample-steps", type=int, default=8)
     parser.add_argument("--duration-use-length-feature", action="store_true")
+    parser.add_argument("--curriculum-preset", choices=tuple(sorted(CURRICULUM_PRESETS)))
+    parser.add_argument("--curriculum-json", type=Path)
+    parser.add_argument("--init-cfm-dir", type=Path)
     args = vars(parser.parse_args())
     path = args.pop("model_config")
     config = TrainingCFMConfig.from_dict(json.loads(path.read_text())) if path else None

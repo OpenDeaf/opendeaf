@@ -250,12 +250,59 @@ def _stream_clauses(text, plan):
 
 
 
+_FALLBACK_YUE_CHARS = frozenset("冇喺唔嘅咗嚟嘢佢啲咁咩搵睇俾畀諗攰啱拎慳嘈嬲")
+_FALLBACK_YUE_PHRASES = (
+    "邊度", "點解", "而家", "依家", "屋企", "飲茶", "食飯", "睇醫生",
+    "唔該", "唔好", "唔係", "唔得", "唔使", "唔知", "唔明", "唔舒服",
+    "返工", "放工", "返學", "搭巴士", "搭的士", "搭地鐵", "搭港鐵",
+    "落雨", "茶餐廳", "鍾意", "幾多錢", "點樣", "幫手", "肚餓", "早晨", "早唞",
+)
+
+
+def infer_caption_field(
+    text: str,
+    sign_language: str,
+    *,
+    caption_register: str | None = None,
+) -> str:
+    """Resolve the Phase 2 conditioning caption field (e.g. ``text_yue`` / ``text_zh_hant`` / ``text_en``)."""
+    if caption_register is not None:
+        reg = caption_register.strip().lower()
+        if not reg:
+            raise ValueError("caption_register must be nonempty when provided")
+        return reg if reg.startswith("text_") else f"text_{reg}"
+
+    lang = sign_language.strip().lower()
+    if lang == "asl":
+        return "text_en"
+    if lang == "csl":
+        return "text_zh_hans"
+    if lang == "tsl":
+        # Strict TSL isolation: never tag Taiwan Sign Language with Cantonese register.
+        return "text_zh_hant"
+    if lang == "hksl":
+        if not _CJK_RE.search(text):
+            return "text_en"
+        try:
+            from opendeaf_data.cjk_text import detect_script_mix
+
+            info = detect_script_mix(text)
+            return "text_yue" if info.get("has_yue_markers") else "text_zh_hant"
+        except Exception:
+            if any(ch in _FALLBACK_YUE_CHARS for ch in text) or any(p in text for p in _FALLBACK_YUE_PHRASES):
+                return "text_yue"
+            return "text_zh_hant"
+    return "text_zh_hant" if _CJK_RE.search(text) else "text_en"
+
+
 class OpenSignV3Engine:
-    def __init__(self, vae, cfm, encoder, device, dtype, *, supported_controls=(), calibration_version=RIG_ID):
+    def __init__(self, vae, cfm, encoder, device, dtype, *, supported_controls=(), calibration_version=RIG_ID,
+                 include_language_prefix: bool = False):
         self.vae, self.cfm, self.encoder = vae, cfm, encoder
         self.device, self.dtype = device, dtype
         self.supported_controls = canonical_controls(supported_controls)
         self.calibration_version = calibration_version
+        self.include_language_prefix = bool(include_language_prefix)
         self.control_vectors = {}
         if self.supported_controls:
             vectors = encoder.encode(self.supported_controls)
@@ -289,7 +336,8 @@ class OpenSignV3Engine:
             raise ValueError("Text encoder width differs from checkpoint conditioning width")
         vae_metadata = json.loads((resolve_checkpoint_dir(vae_dir) / "vae_config.json").read_text())
         return cls(vae, head, encoder, device, head.precision, supported_controls=data.get("supported_controls", ()),
-                   calibration_version=data.get("calibration_version", vae_metadata.get("calibration_version", RIG_ID)))
+                   calibration_version=data.get("calibration_version", vae_metadata.get("calibration_version", RIG_ID)),
+                   include_language_prefix=bool(meta.get("include_language_prefix", False)))
 
     def info(self) -> dict[str, Any]:
         return {"ready": True, "device": str(self.device), "dtype": self.dtype,
@@ -298,13 +346,24 @@ class OpenSignV3Engine:
                 "hand_decoder_mode": self.vae.config.hand_decoder_mode, "cfm_mode": self.cfm.config.mode,
                 "latent_layout": self.vae.config.latent_layout, "supported_controls": list(self.supported_controls),
                 "calibration_version": self.calibration_version, "supports_incremental_streaming": True,
+                "include_language_prefix": self.include_language_prefix,
                 "text_encoder": self.encoder.model_name if self.encoder.backend == "hf" else "hashed_test"}
 
     def controls_applied(self, requested: Sequence[str]) -> tuple[str, ...]:
         return tuple(tag for tag in canonical_controls(requested) if tag in self.supported_controls)
 
-    def _conditioning(self, text, language, tags):
-        prompt = conditioning_prompt({"sign_language": language}, text)
+    def _conditioning(self, text, language, tags, *, caption_register: str | None = None):
+        caption_field = (
+            infer_caption_field(text, language, caption_register=caption_register)
+            if self.include_language_prefix
+            else None
+        )
+        prompt = conditioning_prompt(
+            {"sign_language": language},
+            text,
+            include_language_prefix=self.include_language_prefix,
+            caption_field=caption_field,
+        )
         tokens, _ = self.encoder.encode([prompt])[0]
         return condition_with_controls(tokens, tags, self.control_vectors).to(self.device, torch.float32)[None]
 
@@ -315,6 +374,7 @@ class OpenSignV3Engine:
         num_steps: int = 10, duration_frames: int | None = None, solver: str = "midpoint",
         cfg_scales: Sequence[float] = CFG_SCALES, seed: int | None = None,
         window_frames: int = 120, rig_capability: str = "articulated_55",
+        caption_register: str | None = None,
     ) -> Iterator[tuple[MotionFrame, ...]]:
         """Commit one chunk per next(). Cache, decoder history, RNG and filter belong to this utterance."""
         if not text.strip() or not sign_language.strip():
@@ -344,8 +404,12 @@ class OpenSignV3Engine:
             if not isinstance(phrase, str) or not phrase.strip():
                 raise ValueError("Each clause needs nonempty text")
             controls = _clause_field(clause, "controls_requested", _clause_field(clause, "nmm_tags", ()))
-            cond = self._conditioning(phrase, _clause_field(clause, "sign_language", sign_language),
-                                      (*nmm_tags, *controls))
+            cond = self._conditioning(
+                phrase,
+                _clause_field(clause, "sign_language", sign_language),
+                (*nmm_tags, *controls),
+                caption_register=_clause_field(clause, "caption_register", caption_register),
+            )
             if last and duration_frames is not None:
                 horizon = end = duration_frames
             else:
@@ -393,11 +457,13 @@ class OpenSignV3Engine:
                    num_steps: int = 8, solver: str = "euler", cfg_scales: tuple[float, float, float, float] = CFG_SCALES,
                    seed: int | None = None, clause_chunking: bool | None = None,
                    smooth_sigma: float = 1.1, pacing_factor: float = 1.25, nmm_tags: Sequence[str] = (),
-                   plan: Sequence[Any] | None = None, rig_capability: str = "articulated_55") -> list[MotionFrame]:
+                   plan: Sequence[Any] | None = None, rig_capability: str = "articulated_55",
+                   caption_register: str | None = None) -> list[MotionFrame]:
         if plan:
             return [f for chunk in self.stream_chunks(text, sign_language=sign_language, plan=plan, nmm_tags=nmm_tags,
                                                       duration_frames=duration_frames, num_steps=num_steps, solver=solver,
-                                                      cfg_scales=cfg_scales, seed=seed, rig_capability=rig_capability)
+                                                      cfg_scales=cfg_scales, seed=seed, rig_capability=rig_capability,
+                                                      caption_register=caption_register)
                     for f in chunk]
         if not text.strip() or not sign_language.strip():
             raise ValueError("Provide nonempty text and sign_language")
@@ -415,7 +481,7 @@ class OpenSignV3Engine:
             use_chunking = auto_chunk if clause_chunking is None else bool(clause_chunking)
 
         if not use_chunking:
-            cond = self._conditioning(text, sign_language, nmm_tags)
+            cond = self._conditioning(text, sign_language, nmm_tags, caption_register=caption_register)
             g = None if seed is None else torch.Generator(device=self.device).manual_seed(seed)
             result = self.cfm.sample(cond, vae=self.vae, duration_frames=duration_frames, num_steps=num_steps,
                                      solver=solver, cfg_scales=cfg_scales, generator=g)
@@ -433,7 +499,7 @@ class OpenSignV3Engine:
         segments: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         clause_cap = min(240, max_model_frames)
         for idx, clause in enumerate(clauses):
-            cond = self._conditioning(clause, sign_language, nmm_tags)
+            cond = self._conditioning(clause, sign_language, nmm_tags, caption_register=caption_register)
             pred_frames = float(self.cfm.predict_duration(cond).mean_frames[0].item())
             readable = estimate_readable_clause_frames(clause, min_frames=56, max_frames=clause_cap)
 
