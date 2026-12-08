@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+from collections import defaultdict, deque
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -169,6 +172,63 @@ def _mean(values):
     return float(np.mean(values)) if values else None
 
 
+def _identity(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    norm = value.casefold()
+    if norm in {"", "unknown", "none", "n/a"} or norm.startswith("unknown_") or norm.endswith(
+        ("_unknown_signer", "_unknown_broadcast")
+    ):
+        return None
+    return value
+
+
+def _round_robin(groups):
+    active = deque(iter(groups[key]) for key in sorted(groups))
+    while active:
+        group = active.popleft()
+        try:
+            item = next(group)
+        except StopIteration:
+            continue
+        yield item
+        active.append(group)
+
+
+def _stratified_indices(records, max_clips):
+    groups = defaultdict(lambda: defaultdict(list))
+    for index, record in enumerate(records):
+        meta = record.meta
+        src = meta.get("source_dataset") or "unknown"
+        broadcast = _identity(meta.get("source_broadcast_id"))
+        group = ("broadcast", broadcast) if broadcast else ("signer", _identity(meta.get("signer_id")) or "")
+        groups[src][group].append(index)
+    return list(islice(_round_robin({s: _round_robin(g) for s, g in groups.items()}), max_clips))
+
+
+def _register(sample):
+    tag = sample.get("register_tag")
+    if tag in ("isolated_lexicon", "isolated_deaf_signer"):
+        return "isolated_lexicon"
+    if tag in ("continuous_sentence", "formal_broadcast_interpreter", "conversational_studio_asl"):
+        return "continuous_sentence"
+    # Use original duration (OD3M is 30 Hz), never a shortened evaluation crop.
+    # Whitespace does not delimit Chinese words. For unsegmented text require
+    # an explicit register, one Han character, or a one-word English/gloss label.
+    if sample["full_clip_frames"] <= 90:
+        captions = sample.get("all_captions") or {}
+        label = captions.get("text_en") or captions.get("gloss") or sample["text"]
+        if re.fullmatch(r"[A-Za-z]+(?:[-'’][A-Za-z]+)*|[一-鿿]", label.strip()):
+            return "isolated_lexicon"
+    return "continuous_sentence"
+
+
+def _rank_summary(ranks):
+    return {"retrieval_r1": _mean([r <= 1 for r in ranks]), "retrieval_r5": _mean([r <= 5 for r in ranks]),
+            "median_rank": float(np.median(ranks)) if ranks else None}
+
+
 @torch.no_grad()
 def verify_checkpoint_accuracy(
     shard_paths: str | Path | list[str | Path],
@@ -197,29 +257,12 @@ def verify_checkpoint_accuracy(
     if len(ds) == 0:
         raise ValueError(f"Empty {split!r} split in {shard_paths}")
 
-    # Stratified sample across source datasets so HKSL + ASL Citizen + How2Sign are all evaluated
-    by_src: dict[str, list[int]] = {}
-    for idx, rec in enumerate(ds.records):
-        src = str(rec.meta.get("source_dataset") or "unknown")
-        by_src.setdefault(src, []).append(idx)
-    chosen: list[int] = []
-    cursors = {s: 0 for s in sorted(by_src)}
-    while len(chosen) < min(max_clips, len(ds)):
-        progressed = False
-        for s in sorted(by_src):
-            if len(chosen) >= min(max_clips, len(ds)):
-                break
-            if cursors[s] < len(by_src[s]):
-                chosen.append(by_src[s][cursors[s]])
-                cursors[s] += 1
-                progressed = True
-        if not progressed:
-            break
+    chosen = _stratified_indices(ds.records, max_clips)
 
     durations = ("predicted_duration", "oracle_duration")
-    scores = {d: _new_scores() for d in durations}
-    src_scores = {}
-    sources, gallery_sources, gt_embs, dur_errs = [], [], [], []
+    cell_scores = defaultdict(lambda: {d: _new_scores() for d in durations})
+    cell_rows = defaultdict(list)
+    broadcasts, signers, gallery_rows, gt_embs, dur_errs = [], [], [], [], []
     gen_embs = {d: [] for d in durations}
     penetration = {d: [] for d in durations}
     rom = {d: [] for d in durations}
@@ -228,9 +271,10 @@ def verify_checkpoint_accuracy(
         sample = ds[index]
         b = on_device(collate_od3m_batch([sample]), dev)
         src = sample.get("source_dataset") or "unknown"
-        sources.append(src)
-        if src not in src_scores:
-            src_scores[src] = {d: _new_scores() for d in durations}
+        cell = (src, _register(sample))
+        cell_rows[cell].append(row)
+        broadcasts.append(_identity(sample.get("source_broadcast_id")))
+        signers.append(_identity(sample.get("signer_id")))
         has_3d = sample["has_3d"]
         count_3d += int(has_3d)
         gt_len = sample["crop_end"] - sample["crop_start"]
@@ -244,7 +288,7 @@ def verify_checkpoint_accuracy(
         include_in_gallery = has_3d and observed.any()
         if include_in_gallery:
             gt_embs.append(_embedding(vae, target, bones, faces, observed))
-            gallery_sources.append(src)
+            gallery_rows.append(row)
         for d in durations:
             # Reset the RNG for the paired duration ablation on this clip.
             out = head.sample(b["cond_tokens"], cond_mask=b["cond_mask"], vae=vae, num_steps=num_steps,
@@ -254,8 +298,7 @@ def verify_checkpoint_accuracy(
                                               target_frames=gt_len, smooth_sigma=0.)
             clip = _new_scores()
             _score_motion(clip, motion, target, bones, faces, has_3d)
-            _merge_scores(scores[d], clip)
-            _merge_scores(src_scores[src][d], clip)
+            _merge_scores(cell_scores[cell][d], clip)
             if include_in_gallery:
                 gen_embs[d].append(_embedding(vae, motion, bones, faces, observed))
             # Penetration and ROM describe the generated trajectory on its native
@@ -268,17 +311,32 @@ def verify_checkpoint_accuracy(
 
     retrieval = {d: _retrieval(gen_embs[d], gt_embs) for d in durations}
 
-    def summary(group, indices, source=None):
-        result = {}
+    gallery_position = {row: i for i, row in enumerate(gallery_rows)}
+
+    def summary(cells, *, within_source=False, overall=False):
+        indices = sorted(i for cell in cells for i in cell_rows[cell])
+        positions = [gallery_position[i] for i in indices if i in gallery_position]
+        coverage = dict(unique_broadcasts=len({broadcasts[i] for i in indices} - {None}),
+                        unique_signers=len({signers[i] for i in indices} - {None}))
+        result = {"count": len(indices), "gallery_size": len(positions), **coverage}
         for d in durations:
             ranks, ratio = retrieval[d]
-            if source is not None:
-                ranks = [r for r, name in zip(ranks, gallery_sources, strict=True) if source == name]
-            arm = _report(group[d])
+            group = _new_scores()
+            for cell in cells:
+                _merge_scores(group, cell_scores[cell][d])
+            arm = _report(group)
             arm.update(penetration_mm=_mean([penetration[d][i] for i in indices]),
-                       rom_loss=_mean([rom[d][i] for i in indices]), retrieval_r1=_mean([r <= 1 for r in ranks]),
-                       retrieval_r5=_mean([r <= 5 for r in ranks]), median_rank=float(np.median(ranks)) if ranks else None)
-            if source is None:
+                       rom_loss=_mean([rom[d][i] for i in indices]), **_rank_summary([ranks[i] for i in positions]))
+            if within_source:
+                local_ranks, _ = _retrieval([gen_embs[d][i] for i in positions], [gt_embs[i] for i in positions])
+                local = _rank_summary(local_ranks)
+                k = len(local_ranks)
+                chance = min(5, k) / k if k else None
+                arm.update(**coverage, within_source_gallery_size=k, within_source_r1=local["retrieval_r1"],
+                           within_source_r5=local["retrieval_r5"], within_source_median_rank=local["median_rank"],
+                           within_source_chance_r5=chance,
+                           within_source_lift_r5=local["retrieval_r5"] / chance if k else None)
+            if overall:
                 arm["target_faithfulness_ratio"] = ratio
             result[d] = arm
         oracle = result["oracle_duration"]
@@ -289,15 +347,18 @@ def verify_checkpoint_accuracy(
                       duration_mae_frames=_mean([dur_errs[i] for i in indices if dur_errs[i] is not None]))
         return result
 
+    def by_register(cells):
+        return {reg: summary([c for c in cells if c[1] == reg]) for reg in ("isolated_lexicon", "continuous_sentence")}
+
     per_source = {}
-    for src, group in sorted(src_scores.items()):
-        indices = [i for i, name in enumerate(sources) if src == name]
-        per_source[src] = dict(count=len(indices), **summary(group, indices, src))
+    for src in sorted({c[0] for c in cell_rows}):
+        cells = [c for c in cell_rows if c[0] == src]
+        per_source[src] = {**summary(cells, within_source=True), "by_register": by_register(cells)}
     ratio = retrieval["oracle_duration"][1]
     return {"split": split, "num_evaluated": len(chosen), "gallery_size": len(gt_embs), "has_3d_count": count_3d,
             "2d_only_count": len(chosen) - count_3d, "hand_decoder_mode": mode, "latent_layout": vae.config.latent_layout,
             "target_faithfulness_ratio": ratio, "faithfulness_gate_passed": ratio is not None and ratio < 0.90,
-            "by_source": per_source, **summary(scores, range(len(chosen)))}
+            "by_source": per_source, "by_register": by_register(cell_rows), **summary(cell_rows, overall=True)}
 
 
 def main(argv: list[str] | None = None) -> int:

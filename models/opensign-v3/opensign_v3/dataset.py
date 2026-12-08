@@ -7,13 +7,15 @@ import json
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Literal, Sequence
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
 ShardPaths = str | Path | Iterable[str | Path]
+CaptionSampling = Literal["priority", "random_dual"]
+CaptionMode = Literal["legacy", "language_prefix"]
 MOTION_KEYS = ("root_xyz", "rot6d", "face_weights", "contact_word", "bone_mask", "face_mask", "padding_mask")
 DURATION_CENSOR_CODES = {"complete": 0, "right_censored_gt": 1, "lower_bound_ge": 2, "interior_uninformative": 3}
 
@@ -29,6 +31,30 @@ class ClipRecord:
     @property
     def caption_valid(self) -> bool:
         return bool(self.text.strip())
+
+    @property
+    def all_captions(self) -> dict[str, str]:
+        return _captions(self.meta)
+
+    @property
+    def sign_language(self):
+        return self.meta.get("sign_language")
+
+    @property
+    def source_broadcast_id(self):
+        return self.meta.get("source_broadcast_id")
+
+    @property
+    def register_tag(self):
+        return self.meta.get("register_tag")
+
+    def caption_choices(self, sampling: CaptionSampling):
+        captions = self.all_captions
+        if sampling == "random_dual" and (self.sign_language or "").strip().lower() == "hksl":
+            pair = [(k, captions[k]) for k in ("text_yue", "text_zh_hant") if k in captions]
+            if pair:
+                return pair
+        return list(captions.items())[:1]
 
 
 def _shards(paths: ShardPaths) -> list[Path]:
@@ -92,6 +118,10 @@ def _training_provenance(meta, path, manifest_entry):
         if policy["release_track"] == "research":
             # Pre-sidecar research shards did not require a recorded fitter.
             policy.setdefault("fitter_lineage", ["unrecorded"])
+            # A signer-keyed legacy capture may have no broadcast. Leave the raw
+            # metadata intact so evaluation never counts the signer as a broadcast.
+            if policy.get("source_broadcast_id") in (None, "") and policy.get("signer_id"):
+                policy["source_broadcast_id"] = "unknown"
         if isinstance(policy.get("gloss"), list):
             policy.pop("gloss")  # Legacy gloss arrays are handled by _caption below.
         record = ProvenanceMetadata.model_validate(policy)
@@ -143,19 +173,34 @@ def _training_provenance(meta, path, manifest_entry):
     return track
 
 
-def _caption(meta):
+def _captions(meta):
     if meta.get("caption_valid", True) is not True:
-        return ""
+        return {}
     fields = ("text_yue", "text_zh_hant", "text_en", "gloss", "text_zh_hans", "text", "caption")
     if "provenance_digest_sha256" in meta:
         fields = fields[:4]  # Only these caption fields participate in the v2 sidecar digest.
+    captions = {}
     for field in fields:
         value = meta.get(field)
         if field == "gloss" and isinstance(value, list) and all(isinstance(v, str) for v in value):
             value = " ".join(v.strip() for v in value if v.strip())
         if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
+            captions[field] = value.strip()
+    return captions
+
+
+def _caption(meta):
+    return next(iter(_captions(meta).values()), "")
+
+
+def _caption_options(caption_mode, include_language_prefix, caption_sampling):
+    if caption_sampling not in ("priority", "random_dual"):
+        raise ValueError(f"Unknown caption_sampling {caption_sampling!r}")
+    if caption_mode not in (None, "legacy", "language_prefix"):
+        raise ValueError(f"Unknown caption_mode {caption_mode!r}")
+    if caption_mode == "legacy" and include_language_prefix:
+        raise ValueError("legacy caption_mode conflicts with include_language_prefix")
+    return include_language_prefix or caption_mode == "language_prefix"
 
 
 def index_clips(shard_paths: ShardPaths, split=None, release_track=None, sign_language=None,
@@ -275,7 +320,8 @@ class OD3MShardDataset(Dataset):
     """One clip per row. True padding_mask entries are valid observations."""
     def __init__(self, shard_paths: ShardPaths, *, split=None, release_track=None,
                  sign_language=None, window_frames=None, max_frames=None, embedding_cache_path=None,
-                 require_valid_caption: bool = False, manifest=None):
+                 require_valid_caption: bool = False, manifest=None, caption_mode: CaptionMode | None = None,
+                 include_language_prefix: bool = False, caption_sampling: CaptionSampling | None = None):
         if any(v is not None and v < 1 for v in (window_frames, max_frames)):
             raise ValueError("Frame limits must be positive")
         self.records = index_clips(shard_paths, split, release_track, sign_language,
@@ -286,6 +332,20 @@ class OD3MShardDataset(Dataset):
         if embedding_cache_path is not None:
             from .cache_embeddings import EmbeddingCache
             self.cache = EmbeddingCache(embedding_cache_path)
+        # A Phase 2 cache explicitly opts its training reader into its caption policy.
+        # Uncached/Phase 1C reads and implicit validation always use the priority track.
+        policy = self.cache.metadata if self.cache is not None else {}
+        if caption_sampling is None:
+            caption_sampling = policy.get("caption_sampling", "priority") if split == "train" else "priority"
+        self.caption_sampling = caption_sampling
+        if caption_mode is None and policy.get("include_language_prefix"):
+            caption_mode = "language_prefix"
+        self.include_language_prefix = _caption_options(caption_mode, include_language_prefix, caption_sampling)
+        if self.cache is not None and (
+            self.include_language_prefix != policy.get("include_language_prefix", False)
+            or caption_sampling == "random_dual" and policy.get("caption_sampling") != "random_dual"
+        ):
+            raise ValueError("Requested caption options do not match the embedding cache")
 
     def __len__(self):
         return len(self.records)
@@ -316,9 +376,17 @@ class OD3MShardDataset(Dataset):
         if self.window_frames and self.split not in ("val", "test") and len(frames) > length:
             start = torch.randint(len(frames) - length + 1, ()).item()
         sample = {k: meta.get(k) for k in ("clip_id", "sign_language", "source_dataset",
-                                             "source_broadcast_id", "signer_id", "release_track", "split")}
+                                             "source_broadcast_id", "signer_id", "release_track", "split", "register_tag")}
+        choices = record.caption_choices(self.caption_sampling)
+        pick = torch.randint(len(choices), ()).item() if len(choices) > 1 else 0
+        field, text = choices[pick] if choices else (None, "")
+        prompt = ""
+        if text and (record.sign_language or self.include_language_prefix or self.cache is not None):
+            prompt = conditioning_prompt(meta, text, include_language_prefix=self.include_language_prefix,
+                                         caption_field=field)
         sample.update(
-            text=record.text, caption_valid=record.caption_valid, nmm_tags=_nmm_tags(meta),
+            text=text, caption_field=field, conditioning_prompt=prompt, all_captions=record.all_captions,
+            caption_valid=record.caption_valid, nmm_tags=_nmm_tags(meta),
             has_3d=(meta.get("has_3d") is not False and meta.get("is_2d_only") is not True
                     and meta.get("2d_only") is not True),
             **_duration_metadata(meta, len(frames), start, length),
@@ -328,11 +396,17 @@ class OD3MShardDataset(Dataset):
             for k in MOTION_KEYS:
                 sample[k] = _pad_motion(sample[k], k, self.window_frames)
         if self.cache is not None:
-            sample.update(self.cache.get(meta["clip_id"], prompt=conditioning_prompt(meta, record.text)))
+            sample.update(self.cache.get(meta["clip_id"], prompt=prompt))
         return sample
 
 
-def conditioning_prompt(meta, text):
+def conditioning_prompt(meta, text, *, include_language_prefix: bool = False, caption_field=None):
+    if include_language_prefix:
+        register = (caption_field or "text").removeprefix("text_")
+        language = meta.get("sign_language")
+        if not isinstance(language, str) or not language.strip():
+            raise ValueError("Phase 2 caption prefix requires an explicit sign_language")
+        return f"[SL:{language.strip().lower()}] [REG:{register}] {text.strip()}"
     return f"[LANG={meta['sign_language']}] {text.strip()}"
 
 
@@ -349,6 +423,8 @@ def collate_od3m_batch(samples):
     for k in ("clip_id", "text", "sign_language", "source_dataset", "source_broadcast_id", "signer_id",
               "release_track", "split", "duration_censor_mode", "nmm_tags"):
         batch[k] = [s[k] for s in samples]
+    for k in ("caption_field", "conditioning_prompt", "register_tag", "all_captions"):
+        batch[k] = [s.get(k) for s in samples]
     if any("cond_tokens" in s for s in samples):
         for k in ("cond_tokens", "cond_mask"):
             batch[k] = pad_sequence([s[k] for s in samples], batch_first=True)

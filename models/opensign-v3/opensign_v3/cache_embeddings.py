@@ -1,4 +1,4 @@
-"""Build a random-access caption cache with one SQLite row per clip."""
+"""Build a random-access caption cache with optional paired Phase 2 prompts."""
 from __future__ import annotations
 
 import argparse
@@ -9,12 +9,13 @@ import sqlite3
 import tempfile
 import threading
 from contextlib import closing
+from itertools import islice
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
-from .dataset import conditioning_prompt, index_clips
+from .dataset import CaptionMode, CaptionSampling, _caption_options, conditioning_prompt, index_clips
 
 
 def resolve_device(device):
@@ -23,6 +24,7 @@ def resolve_device(device):
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
 CACHE_SCHEMA_VERSION = 2
+PAIRED_CACHE_VERSION = 3
 
 
 class CaptionEncoder:
@@ -94,9 +96,12 @@ def _blob(tensor):
 def build_embedding_cache(shard_paths, output_path, *, model_name_or_path="Qwen/Qwen3-4B",
                           backend="hf", max_text_len=64, batch_size=16, device="auto",
                           dtype="bfloat16", local_files_only=False, cond_dim=128, manifest=None,
-                          release_track=None):
+                          release_track=None, caption_mode: CaptionMode | None = None,
+                          include_language_prefix: bool = False, caption_sampling: CaptionSampling = "priority"):
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
+    prefix = _caption_options(caption_mode, include_language_prefix, caption_sampling)
+    version = PAIRED_CACHE_VERSION if prefix or caption_sampling == "random_dual" else CACHE_SCHEMA_VERSION
     records = index_clips(shard_paths, release_track=release_track, require_valid_caption=True, manifest=manifest)
     if not records:
         raise ValueError("No caption records in the supplied shards")
@@ -105,7 +110,17 @@ def build_embedding_cache(shard_paths, output_path, *, model_name_or_path="Qwen/
     meta = dict(model_name=str(model_name_or_path) if backend == "hf" else "hashed_test",
                 backend=backend, max_text_len=max_text_len, cond_dim=encoder.cond_dim,
                 dtype=dtype, pooled_dtype="float32", encoder_dtype=dtype, count=len(records),
-                version=CACHE_SCHEMA_VERSION, schema_version=CACHE_SCHEMA_VERSION)
+                version=version, schema_version=version)
+    if version == PAIRED_CACHE_VERSION:
+        meta.update(include_language_prefix=prefix, caption_sampling=caption_sampling)
+
+    def caption_rows():
+        for record in records:
+            prompts = (conditioning_prompt(record.meta, text, include_language_prefix=prefix, caption_field=field)
+                       for field, text in record.caption_choices(caption_sampling))
+            for prompt in dict.fromkeys(prompts):
+                yield record.meta["clip_id"], prompt
+
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
@@ -115,15 +130,19 @@ def build_embedding_cache(shard_paths, output_path, *, model_name_or_path="Qwen/
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("CREATE TABLE metadata (payload TEXT NOT NULL)")
             db.execute("INSERT INTO metadata VALUES (?)", (json.dumps(meta),))
-            db.execute("""CREATE TABLE clips (id TEXT PRIMARY KEY, prompt TEXT NOT NULL, length INTEGER NOT NULL,
-                       tokens BLOB NOT NULL, pooled BLOB NOT NULL, dtype TEXT NOT NULL, schema_version INTEGER NOT NULL)""")
-            for start in range(0, len(records), batch_size):
-                rows = records[start:start + batch_size]
-                prompts = [conditioning_prompt(r.meta, r.text) for r in rows]
-                for record, prompt, (tokens, pooled) in zip(rows, prompts, encoder.encode(prompts), strict=True):
-                    db.execute("INSERT INTO clips VALUES (?,?,?,?,?,?,?)", (
-                        record.meta["clip_id"], prompt, len(tokens), _blob(tokens), _blob(pooled),
-                        dtype, CACHE_SCHEMA_VERSION))
+            paired = version == PAIRED_CACHE_VERSION
+            # Give v3 a persistent insertion order so get(id) always resolves to
+            # the priority caption, including after a SQLite VACUUM.
+            key = "ordinal INTEGER PRIMARY KEY, id TEXT NOT NULL" if paired else "id TEXT PRIMARY KEY"
+            unique = ", UNIQUE(id, prompt)" if paired else ""
+            db.execute(f"""CREATE TABLE clips ({key}, prompt TEXT NOT NULL, length INTEGER NOT NULL,
+                       tokens BLOB NOT NULL, pooled BLOB NOT NULL, dtype TEXT NOT NULL, schema_version INTEGER NOT NULL{unique})""")
+            pending = caption_rows()
+            while rows := list(islice(pending, batch_size)):
+                embeddings = encoder.encode([prompt for _, prompt in rows])
+                for (clip_id, prompt), (tokens, pooled) in zip(rows, embeddings, strict=True):
+                    db.execute("INSERT INTO clips(id,prompt,length,tokens,pooled,dtype,schema_version) VALUES (?,?,?,?,?,?,?)", (
+                        clip_id, prompt, len(tokens), _blob(tokens), _blob(pooled), dtype, version))
             db.commit()
         try:
             os.link(tmp_path, path)  # Publish a fully checkpointed first generation atomically.
@@ -147,11 +166,13 @@ class EmbeddingCache:
             self._metadata_json, = db.execute("SELECT payload FROM metadata").fetchone()
             self.metadata = json.loads(self._metadata_json)
             self._version = self.metadata.get("schema_version", self.metadata.get("version"))
-            if type(self._version) is not int or self._version not in (1, CACHE_SCHEMA_VERSION):
+            if type(self._version) is not int or self._version not in (1, CACHE_SCHEMA_VERSION, PAIRED_CACHE_VERSION):
                 raise ValueError(f"Unsupported embedding cache schema_version {self._version!r}")
             columns = {row[1] for row in db.execute("PRAGMA table_info(clips)")}
-            expected = {"dtype", "schema_version"} if self._version == CACHE_SCHEMA_VERSION else set()
-            if (columns & {"dtype", "schema_version"} != expected
+            expected = {"dtype", "schema_version"} if self._version >= CACHE_SCHEMA_VERSION else set()
+            if self._version == PAIRED_CACHE_VERSION:
+                expected.add("ordinal")
+            if (columns & {"dtype", "schema_version", "ordinal"} != expected
                     or self.metadata.get("version", self._version) != self._version):
                 raise ValueError("Embedding cache table and metadata schema_version disagree")
             if self.metadata.get("dtype") not in DTYPES or self.metadata.get("pooled_dtype", "float32") != "float32":
@@ -183,20 +204,25 @@ class EmbeddingCache:
 
     def get(self, clip_id, *, prompt=None):
         columns = "prompt,length,tokens,pooled"
-        if self._version == CACHE_SCHEMA_VERSION:
+        if self._version >= CACHE_SCHEMA_VERSION:
             columns += ",dtype,schema_version"
         # Read metadata in the same SQLite snapshot as the blobs. A v1 reader
         # spanning a rebuild must never decode a new BF16 row as its original FP16.
-        row = self._connect().execute(
-            f"SELECT metadata.payload,{columns} FROM clips CROSS JOIN metadata WHERE id=?", (clip_id,)
-        ).fetchone()
+        query = f"SELECT metadata.payload,{columns} FROM clips CROSS JOIN metadata WHERE id=?"
+        params = (clip_id,)
+        if self._version == PAIRED_CACHE_VERSION:
+            # Priority is inserted first for each clip. Prefer an exact requested
+            # prompt and let the same stale-caption check protect every version.
+            query += " ORDER BY (prompt=?) DESC, clips.rowid LIMIT 1"
+            params = (clip_id, prompt)
+        row = self._connect().execute(query, params).fetchone()
         if row is None:
             raise KeyError(f"Missing cached caption for {clip_id}")
         if row[0] != self._metadata_json:
             raise ValueError("Embedding cache metadata changed since opening (dtype or encoder rebuild)")
         saved_prompt, length, tokens, pooled = row[1:5]
         dtype = self.metadata["dtype"]
-        if self._version == CACHE_SCHEMA_VERSION and row[5:] != (dtype, self._version):
+        if self._version >= CACHE_SCHEMA_VERSION and row[5:] != (dtype, self._version):
             raise ValueError(f"Embedding dtype or schema_version mismatch for {clip_id}")
         if prompt is not None and saved_prompt != prompt:
             raise ValueError(f"Caption changed since caching for {clip_id}")
@@ -217,6 +243,9 @@ def main():
     parser.add_argument("--output", "--output-path", required=True)
     parser.add_argument("--manifest", type=Path, help="Validated dataset manifest JSONL including upstream artifacts")
     parser.add_argument("--release-track", help="Select compatible source release tracks")
+    parser.add_argument("--caption-mode", choices=("legacy", "language_prefix"))
+    parser.add_argument("--include-language-prefix", action="store_true")
+    parser.add_argument("--caption-sampling", choices=("priority", "random_dual"), default="priority")
     parser.add_argument("--model-name-or-path", default="Qwen/Qwen3-4B")
     parser.add_argument("--backend", choices=("hf", "hashed_test"), default="hf")
     parser.add_argument("--max-text-len", type=int, default=64)
