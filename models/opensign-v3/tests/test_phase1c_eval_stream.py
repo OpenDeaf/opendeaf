@@ -443,3 +443,116 @@ def test_eval_collapse_exported_checkpoints(shards, checkpoints, tmp_path, monke
                                       "--batch", str(batch_path), "--steps", "1"])
     eval_cli()
     assert json.loads(capsys.readouterr().out)["null_max_abs_diff"] == 0.
+
+
+def test_fused_2b_cfg_sample_chunk_cached_matches_unfused():
+    """Fused 2B CFG path in sample_chunk_cached must match separate cond/uncond passes in eval mode."""
+    from opensign_v3.cfm import ChunkFlowMatchingHead
+
+    torch.manual_seed(0)
+    cfg = CFMConfig(d_model=24, d_ff=48, n_heads=3, num_layers=2, cond_dim=16, discourse_dim=8,
+                    latent_dim=16, latent_part_dims=(4, 4, 4, 4), window_frames=12,
+                    first_chunk_frames=3, chunk_size=6, dropout=0.0)
+    head = ChunkFlowMatchingHead(cfg).eval()
+    cond = torch.randn(2, 5, 16)
+    mask = torch.tensor([[True, True, True, False, False], [True, True, True, True, True]])
+    dur = torch.tensor([15.0, 18.0])
+
+    # Run fused path (default when cache and cache.uncond match)
+    g_fused = torch.Generator().manual_seed(11)
+    cache_fused = HistoryKVCache(window_frames=12)
+    out1, cache_fused = head.sample_chunk_cached(cond, 3, dur, cond_mask=mask, kv_cache=cache_fused,
+                                                 num_steps=4, generator=g_fused)
+    out2, cache_fused = head.sample_chunk_cached(cond, 6, dur, cond_mask=mask, kv_cache=cache_fused,
+                                                 num_steps=4, generator=g_fused)
+
+    # Compare against explicit manual sequential cond + uncond ODE integration with the same prior seed
+    g_ref = torch.Generator().manual_seed(11)
+    c_cond = HistoryKVCache(window_frames=12)
+    c_uncond = HistoryKVCache(window_frames=12)
+    zero_mask = torch.zeros_like(mask)
+    scales = head._guidance_scales(cond, (1.6, 3.2, 3.2, 2.2), None)
+    refs = []
+    offset = 0
+    for clen in (3, 6):
+        z = torch.randn(2, clen, 16, generator=g_ref)
+        pad = torch.arange(offset, offset + clen).unsqueeze(0) < torch.ceil(dur).long().unsqueeze(1)
+        for s in range(4):
+            t_val = s / 4.0
+            t_vec = torch.full((2,), t_val)
+            if not (0.08 - 1e-9 <= t_val <= 0.95 + 1e-9):
+                v = head.forward_chunk_cached(z, t_vec, cond, dur, kv_cache=c_cond, cond_mask=mask,
+                                              padding_mask=pad, frame_offset=offset, window_frames=12)
+            else:
+                vc = head.forward_chunk_cached(z, t_vec, cond, dur, kv_cache=c_cond, cond_mask=mask,
+                                               padding_mask=pad, frame_offset=offset, window_frames=12)
+                vu = head.forward_chunk_cached(z, t_vec, cond, dur, kv_cache=c_uncond, cond_mask=zero_mask,
+                                               padding_mask=pad, frame_offset=offset, window_frames=12)
+                v = vu + scales * (vc - vu)
+            z = z + 0.25 * v
+        head.encode_history_chunk(z, cond, dur, kv_cache=c_cond, cond_mask=mask,
+                                  padding_mask=pad, frame_offset=offset, window_frames=12)
+        head.encode_history_chunk(z, cond, dur, kv_cache=c_uncond, cond_mask=zero_mask,
+                                  padding_mask=pad, frame_offset=offset, window_frames=12)
+        refs.append(z)
+        offset += clen
+
+    torch.testing.assert_close(out1.latents, refs[0], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out2.latents, refs[1], atol=1e-5, rtol=1e-5)
+    assert cache_fused.num_cached_frames == c_cond.num_cached_frames == 9
+    assert cache_fused.uncond is not None and cache_fused.uncond.num_cached_frames == 9
+
+
+def test_window_bounded_batched_flow_forcing_mixed_lengths(monkeypatch):
+    """Batched _committed_inputs bounds rollout to <= ceil(W/C) chunks on long prefixes while keeping suffix untouched."""
+    from opensign_v3.cfm import ChunkFlowMatchingHead
+    from opensign_v3.train_cfm import _committed_inputs
+    from opensign_v3.vae import MotionVAE, build_explicit_chunk_ids
+
+    torch.manual_seed(3)
+    W, C = 12, 6
+    vae = MotionVAE(vae_config()).eval()
+    cfg = CFMConfig(d_model=24, d_ff=48, n_heads=3, num_layers=1, cond_dim=16, discourse_dim=8,
+                    latent_dim=16, latent_part_dims=(4, 4, 4, 4), window_frames=W,
+                    first_chunk_frames=3, chunk_size=C, dropout=0.0)
+    head = ChunkFlowMatchingHead(cfg).eval()
+    B, T = 3, 33
+    z = torch.randn(B, T, 16)
+    ids = build_explicit_chunk_ids(T, C, z.device, first_chunk_frames=3)
+    # Row 0: short prefix (3 <= W), Row 1: long prefix (27 > W), Row 2: non-rollout clean prefix (15)
+    history = torch.zeros(B, T, dtype=torch.bool)
+    history[0, :3] = True
+    history[1, :27] = True
+    history[2, :15] = True
+    rollout = torch.tensor([True, True, False])
+    batch = {
+        "cond_tokens": torch.randn(B, 4, 16),
+        "cond_mask": torch.ones(B, 4, dtype=torch.bool),
+        "caption_valid": torch.ones(B, dtype=torch.bool),
+        "duration_frames": torch.tensor([15.0, 33.0, 21.0]),
+        "bone_mask": torch.full((B, T), wire.BONE_MASK, dtype=torch.int64),
+        "face_mask": torch.full((B, T), wire.FACE_MASK, dtype=torch.int64),
+    }
+
+    calls = []
+    orig_sample = head.sample_chunk_cached
+
+    def tracked_sample(*args, **kwargs):
+        calls.append((args[0].shape[0], args[1], kwargs.get("commit_to_cache")))
+        return orig_sample(*args, **kwargs)
+
+    monkeypatch.setattr(head, "sample_chunk_cached", tracked_sample)
+    committed, replace_mask = _committed_inputs(head, vae, batch, z, ids, history, rollout)
+
+    assert torch.isfinite(committed).all()
+    # Window-bounded: W=12, C=6 => at most 2 batched calls (B_r=2), NOT 5+ serial calls!
+    assert len(calls) == 2 and all(b_sz == 2 for b_sz, _, _ in calls)
+    assert calls[-1][2] is False  # final chunk skips redundant cache commit
+    # Non-rollout row 2 and all suffix frames stay identical to z
+    torch.testing.assert_close(committed[2], z[2])
+    torch.testing.assert_close(committed[0, 3:], z[0, 3:])
+    torch.testing.assert_close(committed[1, 27:], z[1, 27:])
+    # Pre-window frames of row 1 (0..14) remain clean GT; visible window [15..26] was rolled out
+    torch.testing.assert_close(committed[1, :15], z[1, :15])
+    assert not torch.allclose(committed[1, 15:27], z[1, 15:27])
+    assert replace_mask.shape == z.shape

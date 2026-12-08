@@ -1191,6 +1191,7 @@ class ChunkFlowMatchingHead(nn.Module):
         disc_hidden: torch.Tensor,
         *,
         frame_offset: int = 0,
+        phase_frame_offset: int | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """P0-04 FP32 island for timestep, log-duration, ``frame_idx``, and phase embeddings."""
         B, T, _ = x_t.shape
@@ -1209,7 +1210,12 @@ class ChunkFlowMatchingHead(nn.Module):
                 per_frame_t = False
 
             # Strict FP32 frame_idx eliminates BF16 >256 integer ties (0/599 ties!)
-            frame_idx_f = torch.arange(T, device=device, dtype=torch.float32).unsqueeze(0) + float(frame_offset)
+            phase_off = frame_offset if phase_frame_offset is None else phase_frame_offset
+            if isinstance(phase_off, torch.Tensor):
+                off_f = phase_off.to(device=device, dtype=torch.float32).reshape(B, 1)
+            else:
+                off_f = float(phase_off)
+            frame_idx_f = torch.arange(T, device=device, dtype=torch.float32).unsqueeze(0) + off_f
             phase_f = (frame_idx_f / (dur_vec_f.unsqueeze(1) - 1.0).clamp(min=1.0)).clamp(0.0, 1.0)
             phase_sin = sinusoidal_embedding(phase_f * 1000.0, self.config.d_model)
 
@@ -1292,6 +1298,7 @@ class ChunkFlowMatchingHead(nn.Module):
         *,
         kv_cache: HistoryKVCache | None = None,
         frame_offset: int | None = None,
+        phase_frame_offset: int | torch.Tensor | None = None,
         chunk_ids: torch.Tensor | None = None,
         window_frames: int | None = None,
         discourse_state: torch.Tensor | None = None,
@@ -1316,7 +1323,12 @@ class ChunkFlowMatchingHead(nn.Module):
         cond_hidden = self.cond_proj(cond_tokens.masked_fill(~valid[..., None], 0))
         disc_hidden = self._encode_discourse(B, discourse_state, device, dtype)
         c_global, phase_emb = self._compute_conditioning_embeddings(
-            x_chunk, t, duration_frames, disc_hidden, frame_offset=offset
+            x_chunk,
+            t,
+            duration_frames,
+            disc_hidden,
+            frame_offset=offset,
+            phase_frame_offset=phase_frame_offset,
         )
 
         masked_anchor, mask_feat = self._prepare_anchor_inputs(x_chunk, anchor_latents, anchor_mask, apply_dropout=False)
@@ -1388,6 +1400,8 @@ class ChunkFlowMatchingHead(nn.Module):
         *,
         kv_cache: HistoryKVCache | None = None,
         frame_offset: int | None = None,
+        phase_frame_offset: int | torch.Tensor | None = None,
+        chunk_ids: torch.Tensor | None = None,
         window_frames: int | None = 120,
         discourse_state: torch.Tensor | None = None,
         anchor_latents: torch.Tensor | None = None,
@@ -1407,6 +1421,8 @@ class ChunkFlowMatchingHead(nn.Module):
             duration_frames,
             kv_cache=cache,
             frame_offset=frame_offset,
+            phase_frame_offset=phase_frame_offset,
+            chunk_ids=chunk_ids,
             window_frames=cache.window_frames,
             discourse_state=discourse_state,
             anchor_latents=anchor_latents,
@@ -1427,6 +1443,7 @@ class ChunkFlowMatchingHead(nn.Module):
         *,
         kv_cache: HistoryKVCache | None = None,
         frame_offset: int | None = None,
+        phase_frame_offset: int | torch.Tensor | None = None,
         window_frames: int | None = 120,
         discourse_state: torch.Tensor | None = None,
         anchor_latents: torch.Tensor | None = None,
@@ -1442,6 +1459,7 @@ class ChunkFlowMatchingHead(nn.Module):
             duration_frames,
             kv_cache=kv_cache,
             frame_offset=frame_offset,
+            phase_frame_offset=phase_frame_offset,
             window_frames=window_frames,
             discourse_state=discourse_state,
             anchor_latents=anchor_latents,
@@ -1461,6 +1479,8 @@ class ChunkFlowMatchingHead(nn.Module):
         *,
         kv_cache: HistoryKVCache | None = None,
         frame_offset: int | None = None,
+        phase_frame_offset: int | torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
         num_steps: int = 8,
         solver: ODESolver = "euler",
         discourse_state: torch.Tensor | None = None,
@@ -1477,6 +1497,8 @@ class ChunkFlowMatchingHead(nn.Module):
 
         Recomputes active-chunk ``(Q, K, V)`` at every ODE step while reading committed history
         from ``kv_cache`` (encoded once at ``t_hist = 1.0`` with ``W = 120`` eviction).
+        Fuses conditional and unconditional CFG passes into a single ``2*B`` forward pass when
+        ``cache`` and ``cache.uncond`` are aligned.
         """
         if num_steps < 1 or chunk_frames < 1:
             raise ValueError("num_steps and chunk_frames must be >= 1")
@@ -1496,8 +1518,15 @@ class ChunkFlowMatchingHead(nn.Module):
             else:
                 dur_vec = duration_frames.reshape(B).to(device=device, dtype=ode_dtype).clamp(min=1.0)
 
-            cur_idx = torch.arange(offset, offset + chunk_frames, device=device).unsqueeze(0)
-            chunk_pad = cur_idx < torch.ceil(dur_vec).long().unsqueeze(1)
+            if padding_mask is not None:
+                chunk_pad = padding_mask.to(device=device, dtype=torch.bool)
+            else:
+                phase_off = offset if phase_frame_offset is None else phase_frame_offset
+                if isinstance(phase_off, torch.Tensor):
+                    cur_idx = torch.arange(chunk_frames, device=device).unsqueeze(0) + phase_off.to(device=device, dtype=torch.long).reshape(B, 1)
+                else:
+                    cur_idx = torch.arange(int(phase_off), int(phase_off) + chunk_frames, device=device).unsqueeze(0)
+                chunk_pad = cur_idx < torch.ceil(dur_vec).long().unsqueeze(1)
             dt = 1.0 / float(num_steps)
             scales = self._guidance_scales(cond_tokens, cfg_scales, vae).to(ode_dtype)
             valid = _caption_mask(cond_tokens, cond_mask)
@@ -1512,8 +1541,58 @@ class ChunkFlowMatchingHead(nn.Module):
                 anchor_mask=anchor_mask,
                 padding_mask=chunk_pad,
                 frame_offset=offset,
+                phase_frame_offset=phase_frame_offset,
                 window_frames=cache.window_frames,
             )
+
+            can_fuse_cfg = (
+                use_cfg_any
+                and cache.uncond is not None
+                and cache.num_cached_frames == cache.uncond.num_cached_frames
+                and (
+                    cache.num_cached_frames == 0
+                    or (
+                        cache.positions is not None
+                        and cache.uncond.positions is not None
+                        and cache.valid_mask is not None
+                        and cache.uncond.valid_mask is not None
+                        and torch.equal(cache.positions, cache.uncond.positions)
+                    )
+                )
+            )
+            fused_cache: HistoryKVCache | None = None
+            if can_fuse_cfg:
+                assert cache.uncond is not None
+                fused_cache = HistoryKVCache(
+                    layers=[
+                        (torch.cat((kc, ku), dim=0), torch.cat((vc, vu), dim=0))
+                        for (kc, vc), (ku, vu) in zip(cache.layers, cache.uncond.layers, strict=True)
+                    ],
+                    positions=cache.positions,
+                    valid_mask=(
+                        torch.cat((cache.valid_mask, cache.uncond.valid_mask), dim=0)
+                        if cache.valid_mask is not None and cache.uncond.valid_mask is not None
+                        else None
+                    ),
+                    window_frames=cache.window_frames,
+                    next_frame_offset=cache.next_frame_offset,
+                )
+                cond_2 = torch.cat((cond_tokens, cond_tokens), dim=0)
+                dur_2 = torch.cat((dur_vec, dur_vec), dim=0)
+                mask_2 = torch.cat((valid, zero_valid), dim=0)
+
+                def _dup2(x):
+                    return torch.cat((x, x), dim=0) if isinstance(x, torch.Tensor) else x
+
+                shared_2 = dict(
+                    discourse_state=_dup2(discourse_state),
+                    anchor_latents=_dup2(anchor_latents),
+                    anchor_mask=_dup2(anchor_mask),
+                    padding_mask=torch.cat((chunk_pad, chunk_pad), dim=0),
+                    frame_offset=offset,
+                    phase_frame_offset=_dup2(phase_frame_offset),
+                    window_frames=cache.window_frames,
+                )
 
             def _velocity(state: torch.Tensor, t_val: float) -> torch.Tensor:
                 t_vec = torch.full((B,), t_val, device=device, dtype=torch.float32)
@@ -1522,6 +1601,18 @@ class ChunkFlowMatchingHead(nn.Module):
                     return self.forward_chunk_cached(
                         st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid, **shared
                     ).to(ode_dtype)
+                if can_fuse_cfg and fused_cache is not None:
+                    v_both = self.forward_chunk_cached(
+                        torch.cat((st_in, st_in), dim=0),
+                        torch.cat((t_vec, t_vec), dim=0),
+                        cond_2,
+                        dur_2,
+                        kv_cache=fused_cache,
+                        cond_mask=mask_2,
+                        **shared_2,
+                    ).to(ode_dtype)
+                    v_cond, v_uncond = v_both[:B], v_both[B:]
+                    return v_uncond + scales * (v_cond - v_uncond)
                 v_cond = self.forward_chunk_cached(
                     st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid, **shared
                 ).to(ode_dtype)
@@ -1529,6 +1620,30 @@ class ChunkFlowMatchingHead(nn.Module):
                     st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache.uncond, cond_mask=zero_valid, **shared
                 ).to(ode_dtype)
                 return v_uncond + scales * (v_cond - v_uncond)
+
+            def _commit_chunk(x_committed: torch.Tensor) -> None:
+                if can_fuse_cfg and fused_cache is not None and cache.uncond is not None:
+                    t_hist_2 = torch.ones((2 * B, chunk_frames), device=device, dtype=torch.float32)
+                    _, new_kvs, cur_pos, cur_valid = self._run_chunk_with_cache(
+                        torch.cat((x_committed, x_committed), dim=0),
+                        t_hist_2,
+                        cond_2,
+                        dur_2,
+                        kv_cache=fused_cache,
+                        cond_mask=mask_2,
+                        return_kv=True,
+                        **shared_2,
+                    )
+                    cache.append_and_evict([(k[:B], v[:B]) for k, v in new_kvs], cur_pos, cur_valid[:B])
+                    cache.uncond.append_and_evict([(k[B:], v[B:]) for k, v in new_kvs], cur_pos, cur_valid[B:])
+                else:
+                    self.encode_history_chunk(
+                        x_committed, cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid, **shared
+                    )
+                    if use_cfg_any and cache.uncond is not None:
+                        self.encode_history_chunk(
+                            x_committed, cond_tokens, dur_vec, kv_cache=cache.uncond, cond_mask=zero_valid, **shared
+                        )
 
             if self.config.mode == "euclidean_fk":
                 z = torch.randn(B, chunk_frames, self.config.latent_dim, device=device, dtype=ode_dtype, generator=generator)
@@ -1543,13 +1658,7 @@ class ChunkFlowMatchingHead(nn.Module):
                         z = z + dt * v_mid
 
                 if commit_to_cache:
-                    self.encode_history_chunk(
-                        z.to(dtype), cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid, **shared
-                    )
-                    if use_cfg_any and cache.uncond is not None:
-                        self.encode_history_chunk(
-                            z.to(dtype), cond_tokens, dur_vec, kv_cache=cache.uncond, cond_mask=zero_valid, **shared
-                        )
+                    _commit_chunk(z.to(dtype))
 
                 if vae is not None:
                     dec = vae.decode(z.to(dtype), padding_mask=chunk_pad)
@@ -1594,9 +1703,7 @@ class ChunkFlowMatchingHead(nn.Module):
             rot6d = matrix_to_rot6d(R)
             if commit_to_cache:
                 committed = pack_flat_frame(r, rot6d, f_out).to(dtype)
-                self.encode_history_chunk(committed, cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid, **shared)
-                if use_cfg_any and cache.uncond is not None:
-                    self.encode_history_chunk(committed, cond_tokens, dur_vec, kv_cache=cache.uncond, cond_mask=zero_valid, **shared)
+                _commit_chunk(committed)
             return (
                 CFMSampleOutput(
                     duration_frames=dur_vec,

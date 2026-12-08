@@ -886,6 +886,21 @@ def random_so3(
     return torch.stack((row0, row1, row2), dim=-2).to(dtype)
 
 
+def _build_fk_levels() -> tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]:
+    depths = [0] * NUM_BONES
+    for idx, parent in enumerate(PARENT_INDICES):
+        depths[idx] = 0 if parent < 0 else depths[parent] + 1
+    levels: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    for d in range(1, max(depths) + 1):
+        ch = tuple(i for i, dd in enumerate(depths) if dd == d)
+        pa = tuple(PARENT_INDICES[i] for i in ch)
+        levels.append((ch, pa))
+    return tuple(levels)
+
+
+_FK_LEVELS: Final = _build_fk_levels()
+
+
 def forward_kinematics_from_matrices(
     root_xyz: torch.Tensor,
     local_rot_mats: torch.Tensor,
@@ -895,6 +910,8 @@ def forward_kinematics_from_matrices(
 
     P0-04 FP32 island: executes with AMP autocast disabled in FP32 (preserving FP64 if both
     inputs are FP64) so BF16/FP16 callers experience zero precision collapse or FK jerk inflation.
+    Uses depth-grouped batched transforms (10 tree levels instead of 55 serial iterations) with
+    bit-exact kinematic equivalence.
 
     Args:
         root_xyz: Root (hips) world translation in meters, shape ``[..., 3]`` (e.g. ``[B, T, 3]``).
@@ -921,26 +938,24 @@ def forward_kinematics_from_matrices(
         rots_f = local_rot_mats.to(work_dtype)
         offsets = rest_offsets_tensor(device=rots_f.device, dtype=work_dtype)
 
-        world_rots: list[torch.Tensor] = []
-        world_pos: list[torch.Tensor] = []
+        world_rots: list[torch.Tensor | None] = [None] * NUM_BONES
+        world_pos: list[torch.Tensor | None] = [None] * NUM_BONES
+        world_rots[0] = rots_f[..., 0, :, :]
+        world_pos[0] = root_f + offsets[0]
 
-        for idx, parent in enumerate(PARENT_INDICES):
-            local_r = rots_f[..., idx, :, :]
-            if parent < 0:
-                world_rots.append(local_r)
-                world_pos.append(root_f + offsets[idx])
-            else:
-                parent_r = world_rots[parent]
-                parent_p = world_pos[parent]
-                # R_world[i] = R_world[p] @ R_local[i]
-                # p_world[i] = p_world[p] + R_world[p] @ offset[i]
-                world_rots.append(torch.matmul(parent_r, local_r))
-                delta = torch.matmul(parent_r, offsets[idx])
-                world_pos.append(parent_p + delta)
+        for ch, pa in _FK_LEVELS:
+            parent_r = torch.stack([world_rots[p] for p in pa], dim=-3)  # type: ignore[misc]
+            parent_p = torch.stack([world_pos[p] for p in pa], dim=-2)   # type: ignore[misc]
+            local_r = rots_f[..., ch, :, :]
+            cur_r = torch.matmul(parent_r, local_r)
+            cur_p = parent_p + torch.einsum("...kij,kj->...ki", parent_r, offsets[list(ch)])
+            for ci, r_i, p_i in zip(ch, cur_r.unbind(dim=-3), cur_p.unbind(dim=-2), strict=True):
+                world_rots[ci] = r_i
+                world_pos[ci] = p_i
 
-        positions = torch.stack(world_pos, dim=-2)
+        positions = torch.stack(world_pos, dim=-2)  # type: ignore[arg-type]
         if return_world_rotations:
-            return positions, torch.stack(world_rots, dim=-3)
+            return positions, torch.stack(world_rots, dim=-3)  # type: ignore[arg-type]
         return positions
 
 

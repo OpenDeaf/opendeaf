@@ -329,7 +329,12 @@ class ConditionalDataset(OD3MShardDataset):
 
 @torch.no_grad()
 def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
-    """Build t=1 prefix states, replacing rollout rows with detached model samples."""
+    """Build t=1 prefix states, replacing rollout rows with batched detached model samples.
+
+    Batches all rollout rows together and, when ``window_frames`` is finite, seeds pre-window
+    ground-truth context in one parallel pass before rolling out the full visible history window
+    (at most ``ceil(window_frames / chunk_size)`` chunks) with exact per-row phase offsets.
+    """
     if z is not None:
         state = z.clone()
         supported = compute_c1_channel_mask(b["bone_mask"], b["face_mask"], history.shape, history.device,
@@ -341,17 +346,109 @@ def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
         supported = torch.cat((root_mask, unpack_bone_mask(b["bone_mask"]).repeat_interleave(6, -1),
                                unpack_face_mask(b["face_mask"])), dim=-1).bool()
 
-    for row in rollout.nonzero().flatten().tolist():
-        cache = HistoryKVCache(window_frames=model.config.window_frames)
-        prefix_ids = chunk_ids[history[row]]
-        for cid in prefix_ids.unique_consecutive().tolist():
-            idx = (chunk_ids == cid) & history[row]
-            sample, cache = model.sample_chunk_cached(
-                b["cond_tokens"][row:row+1], int(idx.sum()), b["duration_frames"][row:row+1],
-                cond_mask=b["cond_mask"][row:row+1] & b["caption_valid"][row],
-                frame_offset=int(idx.nonzero()[0].item()), kv_cache=cache, num_steps=2)
-            state[row, idx] = (sample.latents if z is not None else
-                               pack_flat_frame(sample.root_xyz, sample.rot6d, sample.face_weights))[0]
+    rows_idx = rollout.nonzero().flatten()
+    if rows_idx.numel() == 0:
+        return state, supported & history[..., None]
+
+    device = state.device
+    sub_hist = history[rows_idx]  # [B_r, T]
+    B_r, T = sub_hist.shape
+    hist_lens = sub_hist.sum(dim=1)  # [B_r]
+    pos_grid = torch.arange(T, device=device).unsqueeze(0)
+    is_contiguous_prefix = bool((sub_hist == (pos_grid < hist_lens.unsqueeze(1))).all().item())
+
+    if not is_contiguous_prefix:
+        for row in rows_idx.tolist():
+            cache = HistoryKVCache(window_frames=model.config.window_frames)
+            prefix_ids = chunk_ids[history[row]]
+            cids = prefix_ids.unique_consecutive().tolist()
+            for k, cid in enumerate(cids):
+                idx = (chunk_ids == cid) & history[row]
+                sample, cache = model.sample_chunk_cached(
+                    b["cond_tokens"][row:row+1], int(idx.sum()), b["duration_frames"][row:row+1],
+                    cond_mask=b["cond_mask"][row:row+1] & b["caption_valid"][row],
+                    frame_offset=int(idx.nonzero()[0].item()), kv_cache=cache, num_steps=2,
+                    commit_to_cache=(k < len(cids) - 1))
+                state[row, idx] = (sample.latents if z is not None else
+                                   pack_flat_frame(sample.root_xyz, sample.rot6d, sample.face_weights))[0]
+        return state, supported & history[..., None]
+
+    W = model.config.window_frames
+    if W is not None and int(W) > 0:
+        roll_start = (hist_lens - int(W)).clamp(min=0)
+    else:
+        roll_start = torch.zeros_like(hist_lens)
+    max_roll_frames = int((hist_lens - roll_start).max().item())
+    if max_roll_frames <= 0:
+        return state, supported & history[..., None]
+
+    cond_tokens = b["cond_tokens"][rows_idx]
+    cond_mask = b["cond_mask"][rows_idx] & b["caption_valid"][rows_idx][:, None]
+    dur = b["duration_frames"][rows_idx]
+    cache = HistoryKVCache(window_frames=W)
+    all_from_zero = bool((roll_start == 0).all().item())
+    rel_offset = 0
+
+    if not all_from_zero:
+        assert W is not None
+        max_seed = int(roll_start.clamp(max=int(W)).max().item())
+        if max_seed > 0:
+            seed_pos = torch.arange(-max_seed, 0, device=device).unsqueeze(0) + roll_start.unsqueeze(1)
+            seed_valid = (seed_pos >= 0) & (seed_pos < roll_start.unsqueeze(1))
+            z_seed = torch.where(
+                seed_valid.unsqueeze(-1),
+                state[rows_idx.unsqueeze(1), seed_pos.clamp(0, T - 1)],
+                torch.zeros_like(state[rows_idx.unsqueeze(1), seed_pos.clamp(0, T - 1)]),
+            )
+            seed_cids = build_explicit_chunk_ids(max_seed, model.config.chunk_size, device)
+            seed_phase_off = roll_start - max_seed
+            # Populate both conditional and unconditional caches in lockstep so CFG fusion stays active.
+            cache.uncond = HistoryKVCache(window_frames=W)
+            model.encode_history_chunk(
+                z_seed, cond_tokens, dur, kv_cache=cache, frame_offset=0,
+                phase_frame_offset=seed_phase_off, chunk_ids=seed_cids,
+                window_frames=W, cond_mask=cond_mask, padding_mask=seed_valid,
+            )
+            model.encode_history_chunk(
+                z_seed, cond_tokens, dur, kv_cache=cache.uncond, frame_offset=0,
+                phase_frame_offset=seed_phase_off, chunk_ids=seed_cids,
+                window_frames=W, cond_mask=torch.zeros_like(cond_mask), padding_mask=seed_valid,
+            )
+            rel_offset = max_seed
+
+    if all_from_zero:
+        any_hist = sub_hist.any(dim=0)
+        step_lens = [int(((chunk_ids == cid) & any_hist).sum().item())
+                     for cid in chunk_ids[any_hist].unique_consecutive().tolist()]
+    else:
+        step_lens = []
+        rem = max_roll_frames
+        C = int(model.config.chunk_size)
+        while rem > 0:
+            step_lens.append(min(C, rem))
+            rem -= step_lens[-1]
+
+    cur_rel = 0
+    for k, clen in enumerate(step_lens):
+        abs_pos = roll_start.unsqueeze(1) + cur_rel + torch.arange(clen, device=device).unsqueeze(0)
+        chunk_valid = abs_pos < hist_lens.unsqueeze(1)
+        phase_off = (rel_offset + cur_rel) if all_from_zero else (roll_start + cur_rel)
+        sample, cache = model.sample_chunk_cached(
+            cond_tokens, clen, dur,
+            cond_mask=cond_mask,
+            frame_offset=rel_offset + cur_rel,
+            phase_frame_offset=phase_off,
+            padding_mask=chunk_valid,
+            kv_cache=cache,
+            num_steps=2,
+            commit_to_cache=(k < len(step_lens) - 1),
+        )
+        sampled = (sample.latents if z is not None else
+                   pack_flat_frame(sample.root_xyz, sample.rot6d, sample.face_weights))
+        safe_pos = abs_pos.clamp(0, T - 1)
+        cur_state = state[rows_idx.unsqueeze(1), safe_pos]
+        state[rows_idx.unsqueeze(1), safe_pos] = torch.where(chunk_valid.unsqueeze(-1), sampled, cur_state)
+        cur_rel += clen
     return state, supported & history[..., None]
 
 
@@ -487,6 +584,8 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
         raise ValueError("eval_every and sample_steps must be positive")
     torch.manual_seed(seed)
     device, out_dir = resolve_device(device), Path(out_dir)
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
     out_dir.mkdir(parents=True, exist_ok=True)
     opts = dict(release_track=release_track, sign_language=sign_language, max_frames=max_frames,
                 embedding_cache_path=embedding_cache_path, require_valid_caption=True)
