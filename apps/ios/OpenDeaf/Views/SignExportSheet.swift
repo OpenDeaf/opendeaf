@@ -11,7 +11,7 @@ struct SignExportSheet: View {
   @Environment(\.dismiss) private var dismiss
 
   @State private var format: SignExportFormat = .whatsappMP4
-  @State private var includeCaption = true
+  @State private var includeCaption = false
   @State private var fitForWhatsAppGIF = true
 
   @State private var isRendering = false

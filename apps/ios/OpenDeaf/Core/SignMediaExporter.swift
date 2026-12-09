@@ -63,7 +63,7 @@ public struct SignExportOptions: Equatable, Sendable {
     format: SignExportFormat = .whatsappMP4,
     caption: String,
     languageBadge: String = "HKSL",
-    includeCaption: Bool = true,
+    includeCaption: Bool = false,
     fitForWhatsAppGIF: Bool = true,
     isLightSurface: Bool = true,
     speed: PlaybackSpeed = .normal
@@ -244,7 +244,7 @@ public enum SignExportCompositor {
         let drawW = srcW * scale
         let drawH = srcH * scale
         let drawX = (rect.width - drawW) * 0.5
-        let drawY = (rect.height - drawH) * 0.46
+        let drawY = (rect.height - drawH) * (includeCaption ? 0.46 : 0.50)
         UIImage(cgImage: avatarSnapshot).draw(in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
       }
 
