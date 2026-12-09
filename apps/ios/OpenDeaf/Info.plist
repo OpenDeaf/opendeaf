@@ -37,6 +37,8 @@
 	<string>OpenDeaf uses the microphone when Voice is active to transcribe spoken Cantonese, Mandarin, or English into captions.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>OpenDeaf transcribes spoken speech into clear large captions before generating or matching any signs.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>OpenDeaf saves exported sign language GIFs and looping videos to your Photos library so you can send and keep them in WhatsApp or Messages.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

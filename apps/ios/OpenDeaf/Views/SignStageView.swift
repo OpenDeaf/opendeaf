@@ -7,16 +7,17 @@ struct SignStageView: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
     @State private var showGiantCaption = false
+    @State private var showExportSheet = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                HeroStageCard(showGiantCaption: $showGiantCaption)
+                HeroStageCard(showGiantCaption: $showGiantCaption, showExportSheet: $showExportSheet)
                     .containerRelativeFrame(.vertical) { length, _ in
                         min(max(length * 0.47, 300), 660)
                     }
 
-                StageControlStrip()
+                StageControlStrip(showExportSheet: $showExportSheet)
 
                 FingerLabRibbon()
 
@@ -37,6 +38,13 @@ struct SignStageView: View {
         .fullScreenCover(isPresented: $showGiantCaption) {
             GiantCaptionView(caption: vm.editedCaption ?? vm.displayCaption, tier: vm.selectedTier)
                 .odPresentationChrome(theme)
+        }
+        .sheet(isPresented: $showExportSheet) {
+            SignExportSheet()
+                .environmentObject(vm)
+                .odPresentationChrome(theme)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
         }
     }
 }
@@ -159,6 +167,7 @@ private struct HeroStageCard: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
     @Binding var showGiantCaption: Bool
+    @Binding var showExportSheet: Bool
 
     private enum StageMode: Equatable { case player, captionCard, guardrail }
 
@@ -231,6 +240,17 @@ private struct HeroStageCard: View {
                     }
                     .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.92, haptic: nil))
                     .accessibilityLabel("Toggle 3D camera angle between 0 and 45 degrees")
+                }
+                if mode == .player && !vm.isGeneratingNeural && (vm.activeMotionV3 != nil || vm.activeClip != nil) {
+                    GlassIconButton(
+                        systemName: "square.and.arrow.up",
+                        size: 40,
+                        tint: theme.neuralInk,
+                        accessibilityLabel: "Export sign as GIF or WhatsApp video"
+                    ) {
+                        OpenDeafHaptics.selection()
+                        showExportSheet = true
+                    }
                 }
                 GlassIconButton(
                     systemName: "arrow.up.left.and.arrow.down.right",
@@ -320,6 +340,7 @@ private struct HeroStageCard: View {
                 customVrmURL: vm.customVrmURL,
                 cameraYawDegrees: vm.stageCameraYawDegrees,
                 loopMotionV3: vm.isMotionV3Preview,
+                exportBridge: vm.stageExportBridge,
                 onReady: vm.playbackReady(generation:),
                 onFinish: { generation, reason in
                     if reason == .displayedEnd {
@@ -486,9 +507,11 @@ private struct SafetyGuardrailCard: View {
 private struct StageControlStrip: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
+    @Binding var showExportSheet: Bool
 
     var body: some View {
         let playable = vm.selectedTier.isPlayable || vm.activeMotionV3 != nil
+        let canExport = playable && !vm.isGeneratingNeural && (vm.activeMotionV3 != nil || vm.activeClip != nil)
         let tint = playable ? theme.tierColor(vm.selectedTier) : theme.slate
         VStack(spacing: 12) {
             HStack(spacing: 10) {
@@ -522,9 +545,30 @@ private struct StageControlStrip: View {
                     title: { $0.label },
                     onSelect: { vm.playbackSpeed = $0 }
                 )
-                .frame(maxWidth: 300)
-                .frame(maxWidth: .infinity, alignment: .trailing)
+                .frame(maxWidth: 230)
                 .accessibilityLabel("Playback speed")
+
+                Spacer(minLength: 4)
+
+                Button {
+                    OpenDeafHaptics.selection()
+                    showExportSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("GIF")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundStyle(canExport ? theme.neuralInk : theme.textTertiary)
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
+                    .background(Capsule().fill(theme.neural.opacity(canExport ? 0.14 : 0.05)))
+                    .overlay(Capsule().strokeBorder(theme.neural.opacity(canExport ? 0.45 : 0.15), lineWidth: 1))
+                }
+                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.94, haptic: nil))
+                .disabled(!canExport)
+                .accessibilityLabel("Export as GIF or WhatsApp video")
             }
         }
         .glassCard(cornerRadius: 22, padding: 14)

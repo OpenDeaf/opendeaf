@@ -136,6 +136,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   @Published public private(set) var activeDiagnosticFixture: DiagnosticFixture3D?
   @Published public private(set) var activeBridgeSampleName: String?
   @Published public private(set) var activeMotionV3: MotionPlayback?
+  public let stageExportBridge = SignStageExportBridge()
   @Published public var stageCameraYawDegrees: Float = 0
   @Published public var isPlaying = false {
     didSet {

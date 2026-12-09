@@ -61,6 +61,7 @@ public struct VRMAvatarStageView: View {
   let customVrmURL: URL?
   let cameraYawDegrees: Float
   let loopMotionV3: Bool
+  let exportBridge: SignStageExportBridge?
   @Binding var isPlaying: Bool
   @Binding var progress: Double
 
@@ -77,6 +78,7 @@ public struct VRMAvatarStageView: View {
     customVrmURL: URL? = nil,
     cameraYawDegrees: Float = 0,
     loopMotionV3: Bool = true,
+    exportBridge: SignStageExportBridge? = nil,
     onReady: @escaping @MainActor (UUID) -> Void = { _ in },
     onFinish: @escaping @MainActor (UUID, PlaybackFinishReason) -> Void = { _, _ in }
   ) {
@@ -91,6 +93,7 @@ public struct VRMAvatarStageView: View {
     self.customVrmURL = customVrmURL
     self.cameraYawDegrees = cameraYawDegrees
     self.loopMotionV3 = loopMotionV3
+    self.exportBridge = exportBridge
   }
 
   public var body: some View {
@@ -106,12 +109,18 @@ public struct VRMAvatarStageView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
+        #if os(iOS)
+        VRMRealityCanvasView(controller: controller) {
+          syncControllerInput()
+        }
+        #else
         RealityView { content in
           controller.installScene(into: &content)
         } update: { _ in
           syncControllerInput()
         }
         .onDisappear { controller.uninstallScene() }
+        #endif
       }
 
       if controller.isLoading {
@@ -144,6 +153,9 @@ public struct VRMAvatarStageView: View {
   }
 
   private func syncControllerInput() {
+    if let exportBridge {
+      exportBridge.handler = controller
+    }
     controller.syncInput(
       clip: clip, motion: motion, speed: speed,
       cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
@@ -151,17 +163,61 @@ public struct VRMAvatarStageView: View {
   }
 }
 
+#if os(iOS)
+@available(iOS 18.0, *)
+private struct VRMRealityCanvasView: UIViewRepresentable {
+  let controller: VRMStageController
+  let onUpdate: () -> Void
+
+  final class Coordinator {
+    weak var controller: VRMStageController?
+  }
+
+  func makeCoordinator() -> Coordinator {
+    let coordinator = Coordinator()
+    coordinator.controller = controller
+    return coordinator
+  }
+
+  func makeUIView(context: Context) -> ARView {
+    let view = ARView(frame: .zero, cameraMode: .nonAR, automaticallyConfigureSession: false)
+    view.isOpaque = false
+    view.backgroundColor = .clear
+    view.environment.background = .color(.clear)
+    view.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain]
+    context.coordinator.controller = controller
+    controller.installScene(into: view)
+    onUpdate()
+    return view
+  }
+
+  func updateUIView(_ uiView: ARView, context: Context) {
+    context.coordinator.controller = controller
+    onUpdate()
+  }
+
+  static func dismantleUIView(_ uiView: ARView, coordinator: Coordinator) {
+    coordinator.controller?.uninstallScene(from: uiView)
+  }
+}
+#endif
+
 @available(iOS 18.0, *)
 @MainActor
-private final class VRMStageController: ObservableObject {
+private final class VRMStageController: ObservableObject, SignStageExportHandler {
   @Published var isLoading = true
   @Published var loadFailed = false
 
+  private let worldAnchor = AnchorEntity(world: .zero)
   private let stageAnchor = Entity()
   private let avatarRoot = Entity()
+  private weak var arView: ARView?
+  private var isExportCapturing = false
+  private var nextRenderContinuation: CheckedContinuation<Void, Never>?
   private var cameraEntity: PerspectiveCamera?
   private var vrmEntity: VRMEntity?
-  private var updateSub: EventSubscription?
+  private var updateSub: Cancellable?
+  private var contentUpdateSub: EventSubscription?
   private var rig: CapturedRig?
   private var v3Rig: CapturedV3Rig?
 
@@ -271,41 +327,74 @@ private final class VRMStageController: ObservableObject {
 
   init() {
     stageAnchor.addChild(avatarRoot)
+    worldAnchor.addChild(stageAnchor)
   }
+
+  private func ensureCameraAndLights() {
+    if cameraEntity == nil || cameraEntity?.parent !== stageAnchor {
+      for child in Array(stageAnchor.children) where child !== avatarRoot { child.removeFromParent() }
+      let camera = PerspectiveCamera()
+      camera.camera.fieldOfViewInDegrees = 36
+      cameraEntity = camera
+      stageAnchor.addChild(camera)
+      updateCameraTransform(force: true)
+
+      // Balanced portrait 3-point lighting with controlled specular so skin and dark polo shirt read naturally.
+      let lights: [(SIMD3<Float>, UIColor, Float)] = [
+        (SIMD3(-1.9, 2.5, 3.2), UIColor(red: 1.0, green: 0.95, blue: 0.89, alpha: 1), 1250),
+        (SIMD3(2.2, 1.0, 2.7), UIColor(red: 0.86, green: 0.93, blue: 1.0, alpha: 1), 780),
+        (SIMD3(0.7, 2.2, -2.5), UIColor(red: 0.56, green: 0.96, blue: 0.88, alpha: 1), 920),
+        (SIMD3(0.0, 0.15, 3.2), UIColor(red: 1.0, green: 0.97, blue: 0.95, alpha: 1), 380),
+      ]
+      for (pos, color, intensity) in lights {
+        let light = DirectionalLight()
+        light.light.color = color
+        light.light.intensity = intensity
+        light.look(at: cameraTarget, from: pos, relativeTo: nil)
+        stageAnchor.addChild(light)
+      }
+    }
+    if avatarRoot.parent !== stageAnchor {
+      stageAnchor.addChild(avatarRoot)
+    }
+    if stageAnchor.parent !== worldAnchor {
+      worldAnchor.addChild(stageAnchor)
+    }
+  }
+
+  #if os(iOS)
+  func installScene(into arView: ARView) {
+    self.arView = arView
+    ensureCameraAndLights()
+    if worldAnchor.scene !== arView.scene {
+      worldAnchor.removeFromParent()
+      arView.scene.addAnchor(worldAnchor)
+    }
+    updateSub?.cancel()
+    updateSub = arView.scene.subscribe(to: SceneEvents.Update.self) { [weak self] event in
+      MainActor.assumeIsolated {
+        self?.stepFrame(dt: event.deltaTime)
+      }
+    }
+  }
+
+  func uninstallScene(from view: ARView) {
+    guard self.arView === view || self.arView == nil else { return }
+    self.arView = nil
+    uninstallScene()
+  }
+  #endif
 
   func installScene(into content: inout RealityViewCameraContent) {
     #if os(iOS)
       content.camera = .virtual
     #endif
     guard stageAnchor.scene == nil else { return }
+    ensureCameraAndLights()
+    content.add(worldAnchor)
 
-    let camera = PerspectiveCamera()
-    camera.camera.fieldOfViewInDegrees = 36
-    cameraEntity = camera
-    stageAnchor.addChild(camera)
-    updateCameraTransform(force: true)
-
-    // Balanced portrait 3-point lighting with controlled specular so skin and dark polo shirt read naturally.
-    let lights: [(SIMD3<Float>, UIColor, Float)] = [
-      (SIMD3(-1.9, 2.5, 3.2), UIColor(red: 1.0, green: 0.95, blue: 0.89, alpha: 1), 1250),
-      (SIMD3(2.2, 1.0, 2.7), UIColor(red: 0.86, green: 0.93, blue: 1.0, alpha: 1), 780),
-      (SIMD3(0.7, 2.2, -2.5), UIColor(red: 0.56, green: 0.96, blue: 0.88, alpha: 1), 920),
-      (SIMD3(0.0, 0.15, 3.2), UIColor(red: 1.0, green: 0.97, blue: 0.95, alpha: 1), 380),
-    ]
-    for (pos, color, intensity) in lights {
-      let light = DirectionalLight()
-      light.light.color = color
-      light.light.intensity = intensity
-      light.look(at: cameraTarget, from: pos, relativeTo: nil)
-      stageAnchor.addChild(light)
-    }
-
-    if avatarRoot.parent !== stageAnchor {
-      stageAnchor.addChild(avatarRoot)
-    }
-    content.add(stageAnchor)
-
-    updateSub = content.subscribe(to: SceneEvents.Update.self) { [weak self] event in
+    contentUpdateSub?.cancel()
+    contentUpdateSub = content.subscribe(to: SceneEvents.Update.self) { [weak self] event in
       MainActor.assumeIsolated {
         self?.stepFrame(dt: event.deltaTime)
       }
@@ -313,11 +402,181 @@ private final class VRMStageController: ObservableObject {
   }
 
   func uninstallScene() {
+    if let cont = nextRenderContinuation {
+      nextRenderContinuation = nil
+      cont.resume()
+    }
     updateSub?.cancel()
     updateSub = nil
-    stageAnchor.removeFromParent()
+    contentUpdateSub?.cancel()
+    contentUpdateSub = nil
+    worldAnchor.removeFromParent()
     // Keep the installed rig in the controller so a transient view removal can reuse it.
+    cameraEntity = nil
     for child in Array(stageAnchor.children) where child !== avatarRoot { child.removeFromParent() }
+  }
+
+  // MARK: - SignStageExportHandler (GIF & WhatsApp MP4 Capture)
+
+  var canExportCurrentSign: Bool {
+    guard !isLoading, vrmEntity != nil, arView != nil else { return false }
+    return currentSignDurationSeconds > 0
+  }
+
+  var currentSignDurationSeconds: Double {
+    if let motion, motion.frameCount > 0 {
+      return Double(motion.frameCount) / Double(motion.ledger.start.fps)
+    }
+    if let clip, clip.durationSeconds > 0 {
+      return clip.durationSeconds
+    }
+    return 0
+  }
+
+  private func waitForNextRenderTick() async {
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      if let prev = nextRenderContinuation {
+        prev.resume()
+      }
+      nextRenderContinuation = cont
+      // Guard against paused display links (e.g., backgrounded app) so capture never deadlocks.
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: 65_000_000)
+        if let self, let pending = self.nextRenderContinuation {
+          self.nextRenderContinuation = nil
+          pending.resume()
+        }
+      }
+    }
+  }
+
+  private func captureARSnapshot(from view: ARView) async throws -> CGImage {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<CGImage, Error>) in
+      view.snapshot(saveToHDR: false) { image in
+        if let cg = image?.cgImage {
+          cont.resume(returning: cg)
+        } else {
+          cont.resume(throwing: SignExportError.snapshotFailed)
+        }
+      }
+    }
+  }
+
+  func exportCurrentSign(
+    options: SignExportOptions,
+    onProgress: @MainActor @escaping (Double) -> Void
+  ) async throws -> SignExportResult {
+    #if os(iOS)
+    guard !isLoading, vrmEntity != nil, let arView else {
+      throw SignExportError.stageUnavailable
+    }
+    let sourceDuration = currentSignDurationSeconds
+    guard sourceDuration > 0 else {
+      throw SignExportError.noPlayableMotion
+    }
+
+    let plan = SignExportCompositor.samplingPlan(
+      sourceDurationSeconds: sourceDuration,
+      speed: options.speed,
+      format: options.format,
+      fitForWhatsAppGIF: options.fitForWhatsAppGIF
+    )
+    SignMediaExporter.cleanupOldExports()
+    let outputURL = SignMediaExporter.makeExportURL(caption: options.caption, format: options.format)
+
+    // Snapshot live state and pause normal stepping during deterministic frame-by-frame capture.
+    let savedPlaying = isPlayingBinding?.wrappedValue ?? false
+    let savedV3Time = v3PlaybackTime
+    let savedElapsed = elapsed
+    let savedProgress = progressBinding?.wrappedValue ?? 0
+    isExportCapturing = true
+    arView.environment.background = .color(
+      SignExportCompositor.stageBackgroundColor(isLightSurface: options.isLightSurface)
+    )
+    resetForearms()
+
+    defer {
+      arView.environment.background = .color(.clear)
+      v3PlaybackTime = savedV3Time
+      elapsed = savedElapsed
+      progressBinding?.wrappedValue = savedProgress
+      isPlayingBinding?.wrappedValue = savedPlaying
+      resetForearms()
+      isExportCapturing = false
+      stepFrame(dt: 0)
+    }
+
+    let gifWriter: SignGIFStreamWriter?
+    let mp4Writer: SignMP4StreamWriter?
+    switch options.format {
+    case .animatedGIF:
+      gifWriter = try SignGIFStreamWriter(
+        fileURL: outputURL, fps: options.format.fps, expectedFrameCount: plan.frameCount)
+      mp4Writer = nil
+    case .whatsappMP4:
+      gifWriter = nil
+      mp4Writer = try SignMP4StreamWriter(
+        fileURL: outputURL, size: options.format.canvasSize, fps: options.format.fps)
+    }
+
+    let dt = 1.0 / Double(options.format.fps)
+    do {
+      for idx in 0..<plan.frameCount {
+        try Task.checkCancellation()
+        let sourceTime = min(sourceDuration, (Double(idx) / Double(options.format.fps)) * plan.effectiveRate)
+        if let motion, motion.frameCount > 0 {
+          let fps = Double(motion.ledger.start.fps)
+          _ = applyMotionV3Pose(motion: motion, framePosition: sourceTime * fps, dt: dt)
+        } else if let clip, clip.durationSeconds > 0 {
+          elapsed = sourceTime
+          applyCurrentPose(dt: dt, overrideProgress: min(1.0, max(0.0, sourceTime / clip.durationSeconds)))
+        }
+        await waitForNextRenderTick()
+        let rawSnap = try await captureARSnapshot(from: arView)
+        guard let composed = SignExportCompositor.composeCardFrame(
+          avatarSnapshot: rawSnap,
+          canvasSize: options.format.canvasSize,
+          caption: options.caption,
+          languageBadge: options.languageBadge,
+          includeCaption: options.includeCaption,
+          isLightSurface: options.isLightSurface
+        ) else {
+          throw SignExportError.frameAppendFailed
+        }
+        if let gifWriter {
+          gifWriter.append(frame: composed)
+        } else if let mp4Writer {
+          try await mp4Writer.append(frame: composed)
+        }
+        onProgress(Double(idx + 1) / Double(plan.frameCount))
+      }
+
+      let byteSize: Int64
+      if let gifWriter {
+        byteSize = try gifWriter.finalize()
+      } else if let mp4Writer {
+        byteSize = try await mp4Writer.finalize()
+      } else {
+        throw SignExportError.writerInitFailed("No writer")
+      }
+      return SignExportResult(
+        fileURL: outputURL,
+        format: options.format,
+        durationSeconds: plan.outputDuration,
+        frameCount: plan.frameCount,
+        fileSizeBytes: byteSize
+      )
+    } catch {
+      mp4Writer?.cancel()
+      try? FileManager.default.removeItem(at: outputURL)
+      if error is CancellationError {
+        throw SignExportError.cancelled
+      }
+      throw error
+    }
+    #else
+    throw SignExportError.stageUnavailable
+    #endif
   }
 
   private func updateCameraTransform(force: Bool = false) {
@@ -701,7 +960,12 @@ private final class VRMStageController: ObservableObject {
   }
 
   private func stepFrame(dt: TimeInterval) {
-    guard !isLoading, updateSub != nil else { return }
+    if let cont = nextRenderContinuation {
+      nextRenderContinuation = nil
+      cont.resume()
+    }
+    if isExportCapturing { return }
+    guard !isLoading, (updateSub != nil || contentUpdateSub != nil) else { return }
     guard vrmEntity != nil, rig != nil, v3Rig != nil else {
       if let motion, finishedGeneration != motion.generation {
         finishedGeneration = motion.generation
@@ -1042,14 +1306,14 @@ private final class VRMStageController: ObservableObject {
     ownedExpressions = current
   }
 
-  private func applyCurrentPose(dt: TimeInterval) {
+  private func applyCurrentPose(dt: TimeInterval, overrideProgress: Double? = nil) {
     guard let entity = vrmEntity, let rig else { return }
     if activeDriver != .v1 {
       activeDriver = .v1
       resetV3BonesToBind()
     }
     let activeClip = clip ?? StarterClips.hello
-    let pVal = clip == nil ? 0 : (progressBinding?.wrappedValue ?? 0)
+    let pVal = overrideProgress ?? (clip == nil ? 0 : (progressBinding?.wrappedValue ?? 0))
     let timeMs = pVal * activeClip.durationSeconds * 1000
     lastRenderedClipID = activeClip.id
     lastRenderedProgress = pVal
