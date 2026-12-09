@@ -780,13 +780,20 @@ def _resolve_v3_clause_plans(command: MotionV3SynthesisCommand) -> tuple[ClauseP
 def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dict:
     plan_items = command.plan or []
     force_high_stakes = bool(command.is_high_stakes) or any(item.is_high_stakes for item in plan_items)
-    research_open_domain = os.getenv("OPENDEAF_V3_RESEARCH_OPEN_DOMAIN", "").strip().lower() in {
+    allow_all_words = os.getenv("OPENDEAF_V3_ALLOW_ALL_WORDS", "").strip().lower() in {
         "1",
         "true",
         "yes",
     }
-    max_chars = 320 if research_open_domain else 240
-    max_tokens = 200 if research_open_domain else MAX_NEURAL_TEXT_TOKENS
+    research_open_domain = allow_all_words or (
+        os.getenv("OPENDEAF_V3_RESEARCH_OPEN_DOMAIN", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+    )
+    max_chars = 600 if allow_all_words else (320 if research_open_domain else 240)
+    max_tokens = 400 if allow_all_words else (200 if research_open_domain else MAX_NEURAL_TEXT_TOKENS)
     root_elig = evaluate_neural_slg_eligibility(
         command.text,
         sign_language=command.sign_language,
@@ -796,7 +803,14 @@ def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dic
         max_tokens=max_tokens,
         force_high_stakes=force_high_stakes,
     )
-    if research_open_domain and not root_elig["eligible"] and not root_elig["is_high_stakes"]:
+    if allow_all_words and not root_elig["eligible"] and root_elig["status"] in {"blocked_high_stakes", "caption_only"}:
+        root_elig = {
+            **root_elig,
+            "eligible": True,
+            "status": "eligible",
+            "reason": "All-words family mode enabled.",
+        }
+    elif research_open_domain and not root_elig["eligible"] and not root_elig["is_high_stakes"]:
         if root_elig["status"] == "caption_only":
             root_elig = {
                 **root_elig,
@@ -816,7 +830,14 @@ def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dic
             max_tokens=max_tokens,
             force_high_stakes=force_high_stakes or item.is_high_stakes,
         )
-        if research_open_domain and not clause_elig["eligible"] and not clause_elig["is_high_stakes"]:
+        if allow_all_words and not clause_elig["eligible"] and clause_elig["status"] in {"blocked_high_stakes", "caption_only"}:
+            clause_elig = {
+                **clause_elig,
+                "eligible": True,
+                "status": "eligible",
+                "reason": "All-words family mode enabled.",
+            }
+        elif research_open_domain and not clause_elig["eligible"] and not clause_elig["is_high_stakes"]:
             if clause_elig["status"] == "caption_only":
                 clause_elig = {
                     **clause_elig,

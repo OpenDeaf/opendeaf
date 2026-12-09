@@ -634,18 +634,6 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       return
     }
     if unrestrictedLiveMode {
-      let preflight = eligibility()
-      if preflight.isHighStakes {
-        blockedSources.insert(sourceKey)
-        selectedTier = .blockedHighStakes
-        safetyReason = preflight.reason
-        activeClip = nil
-        isPlaying = false
-        return
-      }
-      if !safetyReason.isEmpty && (selectedTier == .blockedHighStakes || selectedTier == .captionOnly) {
-        return
-      }
       let clips = exactPhrase?.clips ?? []
       let personal = clips.last { $0.source == "vision-camera" || $0.source == "personal" }
       let generated = neural?.clip(for: generation)
@@ -921,15 +909,6 @@ private struct MotionPlaybackInterrupted: LocalizedError {
         activeClip = nil
         selectedTier = .neuralBiLM
         playbackProgress = 0
-        isPlaying = false
-        return
-      }
-      let preflight = eligibility()
-      if preflight.isHighStakes {
-        blockedSources.insert(sourceKey)
-        selectedTier = .blockedHighStakes
-        safetyReason = preflight.reason
-        activeClip = nil
         isPlaying = false
         return
       }
@@ -1338,16 +1317,6 @@ private struct MotionPlaybackInterrupted: LocalizedError {
         {
           await self.waitForLivePlayback()
           guard !Task.isCancelled, self.liveSessionID == session, self.selectedTab == .signStage else { return }
-        }
-        let preflight = SafetyGuardrail.evaluateNeuralSlgEligibility(text: clause.text, signLanguage: lang)
-        if preflight.isHighStakes {
-          self.removePendingClause(clause)
-          self.clearActiveMotionV3()
-          self.activeClip = nil
-          self.isPlaying = false
-          self.selectedTier = .blockedHighStakes
-          self.safetyReason = preflight.reason
-          continue
         }
         self.isGeneratingNeural = true
         self.liveQueueState = .running

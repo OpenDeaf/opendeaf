@@ -770,3 +770,12 @@ def test_both_synthesis_routes_gate_before_model_or_fallback(client, monkeypatch
     assert parsed_http.stream_kind == "diagnostic_sample"
     assert parsed_http.sample_fallback is False
     assert client.get("/api/v3/samples/nonexistent/provenance").status_code == 404
+
+
+def test_allow_all_words_env_unlocks_dosage_money_and_long_sentences(monkeypatch):
+    monkeypatch.setenv("OPENDEAF_V3_ALLOW_ALL_WORDS", "1")
+    for text in ("爸爸記得食兩粒藥", "飲返一匙藥水", "去街市買$50菜", "take 500 mg", "call 999"):
+        cmd = main.MotionV3SynthesisCommand(type="synthesize", text=text, sign_language="hksl")
+        elig = main._evaluate_v3_synthesis_eligibility(cmd)
+        assert elig["eligible"] is True, (text, elig)
+        assert elig["status"] == "eligible", (text, elig)
