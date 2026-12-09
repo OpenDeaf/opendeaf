@@ -98,6 +98,7 @@ def evaluate_caption_intervention(
     anchor_latents: torch.Tensor | None = None, anchor_mask: torch.Tensor | None = None,
     vae: MotionVAE | str | Path | None = None, embed_motion: Callable[[CFMSampleOutput], torch.Tensor] | None = None,
     minimal_pair_targets: dict[str, torch.Tensor] | None = None,
+    observed_channels: torch.Tensor | None = None,
     require_equal_length: bool = True,
     num_steps: int = 8, seed: int = 0, velocity_std: float = 1.0, faithfulness_threshold: float = 0.90,
 ) -> dict[str, float | bool]:
@@ -195,6 +196,10 @@ def evaluate_caption_intervention(
         if a.shape != target_velocity.shape:
             raise ValueError("target_velocity must match the model's velocity shape")
         def mse_per_clip(delta):
+            if observed_channels is not None:
+                ch_mask = observed_channels.to(device=delta.device, dtype=delta.dtype) * observed.unsqueeze(-1).to(delta.dtype)
+                denom = ch_mask.sum(dim=(1, 2)).clamp_min(1.0)
+                return (delta.square() * ch_mask).sum(dim=(1, 2)) / denom
             return (delta.square().mean(-1) * observed).sum(1) / observed.sum(1)
 
         true_error = mse_per_clip(a - target_velocity)

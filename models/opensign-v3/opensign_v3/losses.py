@@ -289,6 +289,21 @@ def fk_position_and_velocity_loss(
         hand_err = F.smooth_l1_loss(pred_hands, tgt_hands, beta=huber_beta, reduction="none")
         hand_loss = _masked_mean(hand_err, hand_mask * tip_weights, sample_weight=sample_weight)
 
+        # Head-relative wrist placement loss so mouth/face/roof sign locations are explicitly supervised
+        wrist_idx = (LEFT_HAND_IDX, RIGHT_HAND_IDX)
+        pred_hw = pred_pos[..., wrist_idx, :] - pred_pos[..., HEAD_IDX : HEAD_IDX + 1, :]
+        tgt_hw = target_pos[..., wrist_idx, :] - target_pos[..., HEAD_IDX : HEAD_IDX + 1, :]
+        hw_obs = bmask[..., wrist_idx] * bmask[..., HEAD_IDX : HEAD_IDX + 1]
+        head_rel_wrist_loss = _masked_mean(
+            F.smooth_l1_loss(pred_hw, tgt_hw, beta=huber_beta, reduction="none"),
+            hw_obs.unsqueeze(-1) * axis_mask,
+            sample_weight=sample_weight,
+        )
+        head_rel_wrist_mm = _masked_mean(
+            torch.linalg.vector_norm((pred_hw - tgt_hw) * axis_mask, dim=-1) * 1000.0,
+            hw_obs,
+        )
+
         # Calibrated millimeter MPJPE diagnostics (common units across body and hands)
         body_l2 = torch.sqrt((((pred_body - tgt_body) * axis_mask) ** 2).sum(dim=-1) + 1e-12)
         hand_l2 = torch.linalg.vector_norm((pred_hands - tgt_hands) * axis_mask, dim=-1)
@@ -343,7 +358,7 @@ def fk_position_and_velocity_loss(
         total = (
             root_weight * root_loss
             + body_weight * body_loss
-            + hand_weight * (hand_loss + pinch_loss)
+            + hand_weight * (hand_loss + pinch_loss + 0.5 * head_rel_wrist_loss)
             + velocity_weight * vel_loss
             + jerk_weight * jerk_loss
         )
@@ -352,12 +367,14 @@ def fk_position_and_velocity_loss(
             "root_pos": root_loss,
             "body_pos": body_loss,
             "hand_pos": hand_loss,
+            "head_rel_wrist_pos": head_rel_wrist_loss,
             "pinch": pinch_loss,
             "pinch_mae_mm": 1000 * _masked_mean((pred_pinches - tgt_pinches).abs(), pinch_mask),
             "velocity": vel_loss,
             "jerk": jerk_loss,
             "body_mpjpe_mm": body_mpjpe_mm,
             "hand_mpjpe_mm": hand_mpjpe_mm,
+            "head_rel_wrist_mm": head_rel_wrist_mm,
         }
 
 

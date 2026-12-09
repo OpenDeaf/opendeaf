@@ -266,6 +266,9 @@ _FALLBACK_YUE_PHRASES = (
 )
 
 
+_YUE_LEXICAL_CHARS = frozenset("食飲瞓睇搵畀喺返嚟唞嘢咗唔咁嘅佢哋邊度點解")
+
+
 def infer_caption_field(
     text: str,
     sign_language: str,
@@ -290,6 +293,11 @@ def infer_caption_field(
     if lang == "hksl":
         if not _CJK_RE.search(text):
             return "text_en"
+        default_reg = os.getenv("OPENDEAF_V3_DEFAULT_HKSL_REGISTER", "").strip().lower()
+        if default_reg in {"yue", "zh_hant", "text_yue", "text_zh_hant"}:
+            return default_reg if default_reg.startswith("text_") else f"text_{default_reg}"
+        if any(ch in _YUE_LEXICAL_CHARS for ch in text):
+            return "text_yue"
         try:
             from opendeaf_data.cjk_text import detect_script_mix
 

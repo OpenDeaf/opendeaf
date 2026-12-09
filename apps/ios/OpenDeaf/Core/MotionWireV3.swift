@@ -418,6 +418,88 @@ public enum MotionWireV3 {
     return (simd_normalize(lower * twist), simd_normalize(twist.inverse * hand))
   }
 
+  /// Canonical `opensign.vrm55.v1` upper-body rest offsets (indices 0..13, meters, Y-up +Z-forward).
+  public static let canonicalUpperRestOffsets: [SIMD3<Float>] = [
+    SIMD3<Float>(0.0, 0.0, 0.0),      // 0 hips
+    SIMD3<Float>(0.0, 0.10, 0.0),     // 1 spine
+    SIMD3<Float>(0.0, 0.14, 0.0),     // 2 chest
+    SIMD3<Float>(0.0, 0.13, 0.0),     // 3 upperChest
+    SIMD3<Float>(0.0, 0.11, 0.0),     // 4 neck
+    SIMD3<Float>(0.0, 0.09, 0.0),     // 5 head
+    SIMD3<Float>(0.05, 0.075, 0.0),   // 6 leftShoulder
+    SIMD3<Float>(0.13, 0.0, 0.0),     // 7 leftUpperArm
+    SIMD3<Float>(0.28, 0.0, 0.0),     // 8 leftLowerArm
+    SIMD3<Float>(0.25, 0.0, 0.0),     // 9 leftHand
+    SIMD3<Float>(-0.05, 0.075, 0.0),  // 10 rightShoulder
+    SIMD3<Float>(-0.13, 0.0, 0.0),    // 11 rightUpperArm
+    SIMD3<Float>(-0.28, 0.0, 0.0),    // 12 rightLowerArm
+    SIMD3<Float>(-0.25, 0.0, 0.0),    // 13 rightHand
+  ]
+
+  /// Evaluates canonical upper-body world positions (indices 0..13) from local bone delta quaternions.
+  public static func canonicalUpperBodyPositions(rotations: [simd_quatf]) -> [SIMD3<Float>] {
+    let ident = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    var pos = [SIMD3<Float>](repeating: .zero, count: 14)
+    var wrot = [simd_quatf](repeating: ident, count: 14)
+    wrot[0] = rotations.isEmpty ? ident : rotations[0]
+    for j in 1..<14 {
+      let p = parentIndices[j]
+      pos[j] = pos[p] + wrot[p].act(canonicalUpperRestOffsets[j])
+      let local = j < rotations.count ? rotations[j] : ident
+      wrot[j] = simd_normalize(wrot[p] * local)
+    }
+    return pos
+  }
+
+  /// Closed-form 2-bone analytic arm IK in stage space.
+  /// Returns `(upperDelta, lowerDelta)` stage-space swing quaternions moving `wrist` to `targetWrist`
+  /// while preserving the natural elbow plane and keeping world hand orientation invariant.
+  public static func solveTwoBoneArmIK(
+    shoulder: SIMD3<Float>,
+    elbow: SIMD3<Float>,
+    wrist: SIMD3<Float>,
+    targetWrist: SIMD3<Float>
+  ) -> (upperDelta: simd_quatf, lowerDelta: simd_quatf)? {
+    let uVec = elbow - shoulder
+    let lVec = wrist - elbow
+    let l1 = simd_length(uVec)
+    let l2 = simd_length(lVec)
+    guard l1 > 1e-4, l2 > 1e-4 else { return nil }
+
+    let vec = targetWrist - shoulder
+    let dRaw = simd_length(vec)
+    guard dRaw > 1e-4 else { return nil }
+    let minD = abs(l1 - l2) + 0.02 * (l1 + l2)
+    let maxD = (l1 + l2) * 0.992
+    let d = min(max(dRaw, minD), maxD)
+    let dirSW = vec / dRaw
+    let clampedTarget = shoulder + dirSW * d
+
+    // Keep natural elbow swivel plane from the posed elbow (fallback down/back if nearly collinear)
+    var proj = uVec - simd_dot(uVec, dirSW) * dirSW
+    var pn = simd_length(proj)
+    if pn < 1e-4 {
+      let fallback = SIMD3<Float>(0, -1, -0.3)
+      proj = fallback - simd_dot(fallback, dirSW) * dirSW
+      pn = simd_length(proj)
+    }
+    guard pn > 1e-5 else { return nil }
+    let bendDir = proj / pn
+
+    let cosA = min(1, max(-1, (l1 * l1 + d * d - l2 * l2) / (2 * l1 * d)))
+    let sinA = sqrt(max(0, 1 - cosA * cosA))
+    let newElbow = shoulder + (l1 * cosA) * dirSW + (l1 * sinA) * bendDir
+
+    let uOld = simd_normalize(uVec)
+    let uNew = simd_normalize(newElbow - shoulder)
+    let qUp = simd_normalize(simd_quatf(from: uOld, to: uNew))
+
+    let lOld = simd_normalize(lVec)
+    let lNew = simd_normalize(clampedTarget - newElbow)
+    let qLo = simd_normalize(simd_quatf(from: lOld, to: lNew))
+    return (qUp, qLo)
+  }
+
   /// Minimal-arc world-space thumb rest calibration mapping avatar's bind thumb axis onto
   /// canonical `opensign.vrm55.v1` `(±0.8, 0, 0.6)` (`36.8699°`, e.g., `+8.1301°` on OpenDeafHuman.vrm).
   public static func thumbCalibrationQuaternion(

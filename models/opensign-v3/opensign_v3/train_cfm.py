@@ -583,11 +583,29 @@ def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., te
 
 
 def _intervention_rows(val, max_pairs=16):
-    """Collect disjoint length-matched caption pairs, independently of DataLoader boundaries."""
+    """Collect disjoint length-matched caption pairs, interleaved across datasets & broadcasts."""
+    by_source: dict[str, list[int]] = {}
+    for i, rec in enumerate(val.records):
+        src = str(rec.meta.get("source_dataset") or "unknown")
+        by_source.setdefault(src, []).append(i)
+    ordered_indices: list[int] = []
+    source_lists = [by_source[k] for k in sorted(by_source)]
+    pos = 0
+    while True:
+        added = False
+        for lst in source_lists:
+            if pos < len(lst):
+                ordered_indices.append(lst[pos])
+                added = True
+        if not added:
+            break
+        pos += 1
+
     waiting, pairs = {}, []
     fallback = None
     first = None
-    for i, rec in enumerate(val.records):
+    for i in ordered_indices:
+        rec = val.records[i]
         row = val.cache.get(rec.meta["clip_id"])
         tokens = val.condition(row, rec.meta.get("nmm_tags", []))["cond_tokens"]
         if first is None:
@@ -644,11 +662,17 @@ def validate_cfm(model, vae, loader, intervention, device, samples_dir, sample_s
         target = CFMSampleOutput(duration_frames=b["duration_frames"], root_xyz=b["root_xyz"],
                                  rot6d=b["rot6d"], face_weights=b["face_weights"])
         foil = torch.arange(len(indices)).reshape(-1, 2).flip(1).flatten()
+        obs_ch = None
+        if model.config.mode == "euclidean_fk":
+            obs_ch = compute_c1_channel_mask(
+                b["bone_mask"], b["face_mask"], b["padding_mask"].shape, device,
+                torch.float32, vae=vae, latent_dim=obj["state_t"].shape[-1],
+            )
         metrics.update(eval_collapse.evaluate_caption_intervention(
             model, state_t=obj["state_t"], t=obj["t"], target_velocity=obj["target_velocity"],
             target_motion=target, cond_tokens=b["cond_tokens"], cond_mask=b["cond_mask"],
-            padding_mask=b["padding_mask"], foil_indices=foil, require_equal_length=matched,
-            vae=vae, num_steps=sample_steps, seed=seed))
+            padding_mask=b["padding_mask"], foil_indices=foil, observed_channels=obs_ch,
+            require_equal_length=matched, vae=vae, num_steps=sample_steps, seed=seed))
     return json_metrics(metrics)
 
 
