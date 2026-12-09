@@ -851,12 +851,24 @@ private final class VRMStageController: ObservableObject {
       let supported = provenance?.rootAxisSupport ?? Array(repeating: frame.boneMask & 1 != 0, count: 3)
       var delta = SIMD3<Float>.zero
       if let ref = v3RootRef {
+        // Keep seated/waist-up signing avatar framed cleanly (prevent OOD vertical root sink off-screen).
+        let axisLimits = SIMD3<Float>(0.06, 0.025, 0.05)
         for axis in 0..<3 where supported[axis] && rootSupport[axis] {
-          let limit: Float = axis == 2 ? 0.15 : 0.25
+          let limit = axisLimits[axis]
           delta[axis] = min(limit, max(-limit, frame.root[axis] - ref[axis]))
         }
       }
       hips.position = v3Rig.hipsRestPos + v3Rig.hipsParentStageInv.act(delta * v3Rig.hipsRootScale)
+    }
+
+    // Prevent extreme out-of-distribution hips/spine forward fold from dropping head out of portrait frame.
+    for (boneIdx, maxRad) in [(0, Float(0.314)), (1, Float(0.419))] {
+      var q = D[boneIdx]
+      if q.real < 0 { q = -q }
+      let angle = 2 * acos(min(1, max(-1, q.real)))
+      if angle > maxRad, simd_length_squared(q.imag) > 1e-8 {
+        D[boneIdx] = simd_quatf(angle: maxRad, axis: simd_normalize(q.imag))
+      }
     }
 
     let observedJaw = frame.boneMask & (1 << 24) != 0

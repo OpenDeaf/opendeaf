@@ -408,12 +408,15 @@ class OpenSignV3Engine:
             generator.manual_seed(seed)
         cache = HistoryKVCache(window_frames=window_frames)
         smoother = _default_smoother()
+        calm_clamp_root = os.getenv("OPENDEAF_V3_CALM_BODY_SMOOTH", "").strip().lower() in {"1", "true", "yes"}
+        root_anchor: torch.Tensor | None = None
         latent_history = id_history = None
         offset = chunk_id = 0
         for clause, last in _stream_clauses(text, plan):
             if _clause_field(clause, "discontinuity", False):
                 cache.reset()
                 smoother.reset()
+                root_anchor = None
                 latent_history = id_history = None
             phrase = clause if isinstance(clause, str) else _clause_field(clause, "text")
             if not isinstance(phrase, str) or not phrase.strip():
@@ -460,6 +463,11 @@ class OpenSignV3Engine:
                 else:
                     root, rot, face = out.root_xyz[0], out.rot6d[0], out.face_weights[0]
                 rot, root, face = smoother.filter_sequence(rot, root, face)
+                if calm_clamp_root and root.numel() > 0:
+                    if root_anchor is None:
+                        root_anchor = root[0].detach().clone()
+                    limits = torch.tensor((0.06, 0.025, 0.05), device=root.device, dtype=root.dtype)
+                    root = root_anchor + (root - root_anchor).clamp(-limits, limits)
                 frames = motion_frames(root, rot, _gate_tongue(face, rig_capability))
                 offset += n
                 chunk_id += 1
