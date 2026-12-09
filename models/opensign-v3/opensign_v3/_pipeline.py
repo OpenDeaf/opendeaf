@@ -40,6 +40,11 @@ class PrecisionFlowHead(ChunkFlowMatchingHead):
         with autocast(x_t.device, self.precision):
             return super().forward(x_t, *args, **kwargs).float()
 
+    def _run_chunk_with_cache(self, x_chunk, *args, **kwargs):
+        with autocast(x_chunk.device, self.precision):
+            vel, new_kvs, cur_pos, cur_valid = super()._run_chunk_with_cache(x_chunk, *args, **kwargs)
+        return vel.float(), new_kvs, cur_pos, cur_valid
+
     def predict_duration(self, cond_tokens, *args, **kwargs):
         with autocast(cond_tokens.device, self.precision):
             result = super().predict_duration(cond_tokens, *args, **kwargs)
@@ -102,7 +107,9 @@ class UnscalingVAEDecoderWrapper(torch.nn.Module):
 
     def encode(self, *args, **kwargs):
         # Intervention metrics re-encode both motions in the original frozen VAE space.
-        return self.vae.encode(*args, **kwargs)
+        dev = args[0].device if args and isinstance(args[0], torch.Tensor) else self.latent_mean.device
+        with autocast(dev, "bfloat16"):
+            return self.vae.encode(*args, **kwargs)
 
 
 def load_cfm(path, device, *, vae=None, dtype="bfloat16"):
@@ -139,11 +146,13 @@ def load_cfm(path, device, *, vae=None, dtype="bfloat16"):
     return head.to(device).requires_grad_(False).eval(), vae
 
 
-def make_loader(dataset, batch_size, *, shuffle=False, workers=0):
+def make_loader(dataset, batch_size, *, shuffle=False, workers=0, pin_memory=False):
     if len(dataset) == 0:
         raise ValueError(f"Empty {dataset.split} split")
+    kwargs = {"prefetch_factor": 4} if workers > 0 else {}
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=workers,
-                      persistent_workers=workers > 0, collate_fn=collate_od3m_batch)
+                      persistent_workers=workers > 0, pin_memory=pin_memory,
+                      collate_fn=collate_od3m_batch, **kwargs)
 
 
 def batches(loader):
@@ -152,7 +161,8 @@ def batches(loader):
 
 
 def on_device(batch, device):
-    batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+    nb = torch.device(device).type == "cuda"
+    batch = {k: v.to(device, non_blocking=nb) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
     if "cond_tokens" in batch:
         # State priors, teacher geometry and reductions use FP32 regardless of cache dtype.
         batch["cond_tokens"] = batch["cond_tokens"].float()
@@ -162,7 +172,12 @@ def on_device(batch, device):
 def optimizer_schedule(parameters, lr, weight_decay, steps, warmup_steps):
     if steps < 1 or warmup_steps < 0:
         raise ValueError("steps must be positive and warmup_steps nonnegative")
-    optimizer = torch.optim.AdamW(parameters, lr=lr, weight_decay=weight_decay)
+    params = list(parameters)
+    use_fused = bool(params) and all(p.is_cuda for p in params)
+    try:
+        optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, fused=use_fused)
+    except (TypeError, RuntimeError):
+        optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
 
     def factor(step):
         if step < warmup_steps:

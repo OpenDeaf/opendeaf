@@ -579,7 +579,7 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
               workers=0, device="auto", seed=0, release_track=None, sign_language=None,
               duration_use_length_feature=False, first_chunk_frames=None, window_frames=None,
               latent_layout=None, flow_forcing=None, supported_controls=None,
-              curriculum_preset=None, curriculum_json=None, init_cfm_dir=None):
+              curriculum_preset=None, curriculum_json=None, init_cfm_dir=None, log_every=1):
     if eval_every < 1 or sample_steps < 1:
         raise ValueError("eval_every and sample_steps must be positive")
     torch.manual_seed(seed)
@@ -595,17 +595,20 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
         raise ValueError("Pair loss needs at least two training clips per batch")
     curriculum_keyframes = load_curriculum_schedule(curriculum_preset, curriculum_json)
     curriculum_sampler = None
+    pin = device.type == "cuda"
     if curriculum_keyframes is not None:
         if len(train) == 0:
             raise ValueError("Empty train split")
         curriculum_sampler = CurriculumBatchSampler(
             train.records, batch_size=batch_size, steps=steps, keyframes=curriculum_keyframes, seed=seed
         )
+        dl_kwargs = {"prefetch_factor": 4} if workers > 0 else {}
         loader = DataLoader(train, batch_sampler=curriculum_sampler, num_workers=workers,
-                            persistent_workers=workers > 0, collate_fn=collate_od3m_batch)
+                            persistent_workers=workers > 0, pin_memory=pin,
+                            collate_fn=collate_od3m_batch, **dl_kwargs)
     else:
-        loader = make_loader(train, batch_size, shuffle=True, workers=workers)
-    val_loader = make_loader(val, batch_size, workers=workers)
+        loader = make_loader(train, batch_size, shuffle=True, workers=workers, pin_memory=pin)
+    val_loader = make_loader(val, batch_size, workers=workers, pin_memory=pin)
     vae = load_vae(vae_dir, device)
     encoder = train.cache.metadata
     if config is not None:
@@ -672,10 +675,13 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
         lr_now = optimizer.param_groups[0]["lr"]
         norm, reason = guarded_step(losses["total"], model, optimizer, schedule, grad_clip_norm)
         skipped += int(reason is not None)
-        metrics = json_metrics({"step": step, "grad_norm": norm, "lr": lr_now,
-                                "skip_reason": reason, "skipped_nonfinite_batches": skipped,
-                                **{k: v.item() for k, v in losses.items()}})
-        if step % eval_every == 0 or step == steps:
+        is_eval = (step % eval_every == 0 or step == steps)
+        should_log = is_eval or step == 1 or (log_every <= 1) or (step % log_every == 0)
+        if should_log:
+            metrics = json_metrics({"step": step, "grad_norm": norm, "lr": lr_now,
+                                    "skip_reason": reason, "skipped_nonfinite_batches": skipped,
+                                    **{k: v.item() for k, v in losses.items()}})
+        if is_eval:
             if curriculum_sampler is not None:
                 metrics["curriculum_bucket_counts"] = dict(window_bucket_counts)
                 window_bucket_counts = {b_name: 0 for b_name in CURRICULUM_BUCKETS}
@@ -691,7 +697,8 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
             if metrics["val_fm_loss"] < best:
                 best = metrics["val_fm_loss"]
                 save_checkpoint(out_dir / "best", model, "cfm", metrics, stats=stats, encoder=encoder)
-        log_step(out_dir, metrics)
+        if should_log:
+            log_step(out_dir, metrics)
     return metrics
 
 
@@ -714,6 +721,7 @@ def main():
     parser.add_argument("--curriculum-preset", choices=tuple(sorted(CURRICULUM_PRESETS)))
     parser.add_argument("--curriculum-json", type=Path)
     parser.add_argument("--init-cfm-dir", type=Path)
+    parser.add_argument("--log-every", type=int, default=1)
     args = vars(parser.parse_args())
     path = args.pop("model_config")
     config = TrainingCFMConfig.from_dict(json.loads(path.read_text())) if path else None
