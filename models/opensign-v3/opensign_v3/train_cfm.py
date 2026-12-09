@@ -593,12 +593,28 @@ def _sample_self_supervised_anchors(
             m[:ramp] = edge
             m[-ramp:] = torch.flip(edge, dims=(0,))
         if p >= 0.50 and p < 0.85 and t_len >= 28:
-            # Split-span co-articulation gap (6..14 unmasked frames in interior)
-            gap = int(torch.randint(6, min(15, max(7, t_len // 3)), ()).item())
-            lo = max(8, t_len // 5)
-            hi = max(lo + 1, t_len - gap - max(8, t_len // 5))
-            g0 = int(torch.randint(lo, hi, ()).item())
-            m[g0 : g0 + gap] = 0.0
+            # Split-span co-articulation gaps: 1 gap for short phrases (28..74f),
+            # and 2 interior gaps for multi-word sentences (>=75f) matching real LexiconBank chaining!
+            if t_len >= 75 and float(torch.rand((), device="cpu").item()) < 0.55:
+                gap1 = int(torch.randint(6, 13, ()).item())
+                gap2 = int(torch.randint(6, 13, ()).item())
+                c1 = max(10, t_len // 3 - gap1 // 2)
+                c2 = min(t_len - gap2 - 10, (2 * t_len) // 3 - gap2 // 2)
+                if c1 + gap1 + 8 < c2:
+                    m[c1 : c1 + gap1] = 0.0
+                    m[c2 : c2 + gap2] = 0.0
+                else:
+                    gap = int(torch.randint(6, min(15, max(7, t_len // 3)), ()).item())
+                    lo = max(8, t_len // 5)
+                    hi = max(lo + 1, t_len - gap - max(8, t_len // 5))
+                    g0 = int(torch.randint(lo, hi, ()).item())
+                    m[g0 : g0 + gap] = 0.0
+            else:
+                gap = int(torch.randint(6, min(15, max(7, t_len // 3)), ()).item())
+                lo = max(8, t_len // 5)
+                hi = max(lo + 1, t_len - gap - max(8, t_len // 5))
+                g0 = int(torch.randint(lo, hi, ()).item())
+                m[g0 : g0 + gap] = 0.0
         elif p >= 0.85 and t_len >= 24:
             # Partial prefix or suffix anchor (known word + unknown OOD tail/head)
             cut = int(torch.randint(t_len // 3, (2 * t_len) // 3, ()).item())
