@@ -312,12 +312,13 @@ def infer_caption_field(
 
 class OpenSignV3Engine:
     def __init__(self, vae, cfm, encoder, device, dtype, *, supported_controls=(), calibration_version=RIG_ID,
-                 include_language_prefix: bool = False):
+                 include_language_prefix: bool = False, lexicon_bank=None):
         self.vae, self.cfm, self.encoder = vae, cfm, encoder
         self.device, self.dtype = device, dtype
         self.supported_controls = canonical_controls(supported_controls)
         self.calibration_version = calibration_version
         self.include_language_prefix = bool(include_language_prefix)
+        self.lexicon_bank = lexicon_bank
         self.control_vectors = {}
         if self.supported_controls:
             vectors = encoder.encode(self.supported_controls)
@@ -331,7 +332,8 @@ class OpenSignV3Engine:
     @classmethod
     def from_checkpoints(cls, vae_dir: str | Path, cfm_dir: str | Path, *,
                          text_encoder_model: str | None = None, text_encoder_backend: str = "auto",
-                         device: str = "auto", dtype: str = "bfloat16") -> OpenSignV3Engine:
+                         device: str = "auto", dtype: str = "bfloat16",
+                         lexicon_bank_path: str | Path | None = None) -> OpenSignV3Engine:
         device = resolve_device(device)
         if dtype not in DTYPES:
             raise ValueError(f"Unsupported dtype {dtype}")
@@ -350,9 +352,17 @@ class OpenSignV3Engine:
         if encoder.cond_dim != config.cond_dim:
             raise ValueError("Text encoder width differs from checkpoint conditioning width")
         vae_metadata = json.loads((resolve_checkpoint_dir(vae_dir) / "vae_config.json").read_text())
+        bank = None
+        bank_src = lexicon_bank_path or os.getenv("OPENDEAF_V3_LEXICON_BANK", "").strip()
+        if bank_src:
+            bank_file = Path(bank_src)
+            if bank_file.is_file():
+                from .lexicon_bank import HKSLLexiconBank
+                bank = HKSLLexiconBank.load(bank_file)
         return cls(vae, head, encoder, device, head.precision, supported_controls=data.get("supported_controls", ()),
                    calibration_version=data.get("calibration_version", vae_metadata.get("calibration_version", RIG_ID)),
-                   include_language_prefix=bool(meta.get("include_language_prefix", False)))
+                   include_language_prefix=bool(meta.get("include_language_prefix", False)),
+                   lexicon_bank=bank)
 
     def info(self) -> dict[str, Any]:
         return {"ready": True, "device": str(self.device), "dtype": self.dtype,
@@ -362,6 +372,7 @@ class OpenSignV3Engine:
                 "latent_layout": self.vae.config.latent_layout, "supported_controls": list(self.supported_controls),
                 "calibration_version": self.calibration_version, "supports_incremental_streaming": True,
                 "include_language_prefix": self.include_language_prefix,
+                "lexicon_bank_keys": len(self.lexicon_bank) if self.lexicon_bank is not None else 0,
                 "text_encoder": self.encoder.model_name if self.encoder.backend == "hf" else "hashed_test"}
 
     def controls_applied(self, requested: Sequence[str]) -> tuple[str, ...]:
@@ -422,18 +433,28 @@ class OpenSignV3Engine:
             if not isinstance(phrase, str) or not phrase.strip():
                 raise ValueError("Each clause needs nonempty text")
             controls = _clause_field(clause, "controls_requested", _clause_field(clause, "nmm_tags", ()))
+            clause_lang = _clause_field(clause, "sign_language", sign_language)
             cond = self._conditioning(
                 phrase,
-                _clause_field(clause, "sign_language", sign_language),
+                clause_lang,
                 (*nmm_tags, *controls),
                 caption_register=_clause_field(clause, "caption_register", caption_register),
             )
+            anchor_plan = None
+            if self.lexicon_bank is not None and self.cfm.config.mode == "euclidean_fk":
+                anchor_plan = self.lexicon_bank.plan_anchors_for_text(
+                    phrase, sign_language=clause_lang, device=self.device, dtype=torch.float32
+                )
+            clause_start = offset
             if last and duration_frames is not None:
                 horizon = end = duration_frames
             else:
                 length = _clause_field(clause, "duration_frames")
                 if length is None:
-                    length = math.ceil(self.cfm.predict_duration(cond).mean_frames.item())
+                    if anchor_plan is not None:
+                        length = int(anchor_plan.total_frames)
+                    else:
+                        length = math.ceil(self.cfm.predict_duration(cond).mean_frames.item())
                 if type(length) is not int or length <= 0:
                     raise ValueError("Clause duration_frames must be a positive integer")
                 horizon = end = offset + length
@@ -445,8 +466,25 @@ class OpenSignV3Engine:
                     end = min(end, duration_frames)
             while offset < end:
                 n = min(first_chunk_frames if offset == 0 else steady_chunk_frames, end - offset)
+                a_lat = a_mask = None
+                if anchor_plan is not None:
+                    loc0 = offset - clause_start
+                    loc1 = loc0 + n
+                    t_ap = anchor_plan.total_frames
+                    if loc0 < t_ap:
+                        if loc1 <= t_ap:
+                            a_lat = anchor_plan.anchor_latents[:, loc0:loc1]
+                            a_mask = anchor_plan.anchor_mask[:, loc0:loc1]
+                        else:
+                            avail = t_ap - loc0
+                            a_lat = torch.zeros((1, n, anchor_plan.anchor_latents.shape[-1]),
+                                                device=self.device, dtype=torch.float32)
+                            a_mask = torch.zeros((1, n, 1), device=self.device, dtype=torch.float32)
+                            a_lat[:, :avail] = anchor_plan.anchor_latents[:, loc0:t_ap]
+                            a_mask[:, :avail] = anchor_plan.anchor_mask[:, loc0:t_ap]
                 out, cache = self.cfm.sample_chunk_cached(
                     cond, n, duration_frames or max(horizon, offset + n), kv_cache=cache, frame_offset=offset,
+                    anchor_latents=a_lat, anchor_mask=a_mask,
                     num_steps=num_steps, solver=solver,
                     cfg_scales=tuple(cfg_scales), window_frames=window_frames, generator=generator)
                 if out.latents is not None:

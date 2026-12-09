@@ -561,13 +561,75 @@ def _prepare_flow_forcing(model, vae, b, z, ids, enabled):
     return times, supervised, committed, replace_mask, valid
 
 
-def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., teacher=False, flow_forcing=False):
+def _sample_self_supervised_anchors(
+    z: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    anchor_prob: float = 0.65,
+    noise_std: float = 0.04,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Construct realistic self-supervised (anchor_latents, anchor_mask) matching HKSLLexiconBank.
+
+    Mixes three patterns across anchored rows while leaving ``(1 - anchor_prob)`` completely
+    unmasked so closed-book generation remains strong:
+      - 50% full-word feathered anchor (matches isolated word lookup e.g. 食 / 飯 / 食飯)
+      - 35% split-span with 6-14f unmasked co-articulation gap (teaches smooth word chaining!)
+      - 15% partial prefix/suffix anchor (teaches known + unknown OOD word blending!)
+    """
+    B, T, _ = z.shape
+    device = z.device
+    mask = torch.zeros((B, T, 1), device=device, dtype=torch.float32)
+    lens = valid.sum(dim=1).tolist()
+
+    for i, t_len_raw in enumerate(lens):
+        t_len = int(t_len_raw)
+        if t_len < 10 or float(torch.rand((), device="cpu").item()) >= anchor_prob:
+            continue
+        p = float(torch.rand((), device="cpu").item())
+        m = torch.ones((t_len,), device=device, dtype=torch.float32)
+        ramp = min(3, t_len // 4)
+        if ramp > 0:
+            edge = torch.linspace(0.25, 1.0, ramp + 1, device=device, dtype=torch.float32)[1:]
+            m[:ramp] = edge
+            m[-ramp:] = torch.flip(edge, dims=(0,))
+        if p >= 0.50 and p < 0.85 and t_len >= 28:
+            # Split-span co-articulation gap (6..14 unmasked frames in interior)
+            gap = int(torch.randint(6, min(15, max(7, t_len // 3)), ()).item())
+            lo = max(8, t_len // 5)
+            hi = max(lo + 1, t_len - gap - max(8, t_len // 5))
+            g0 = int(torch.randint(lo, hi, ()).item())
+            m[g0 : g0 + gap] = 0.0
+        elif p >= 0.85 and t_len >= 24:
+            # Partial prefix or suffix anchor (known word + unknown OOD tail/head)
+            cut = int(torch.randint(t_len // 3, (2 * t_len) // 3, ()).item())
+            if float(torch.rand(()).item()) < 0.5:
+                m[cut:] = 0.0
+            else:
+                m[:cut] = 0.0
+        mask[i, :t_len, 0] = m
+
+    anchors = z.detach().float()
+    if noise_std > 0.0:
+        anchors = anchors + torch.randn_like(anchors) * float(noise_std)
+    anchors = anchors * mask
+    return anchors.to(z.dtype), mask.to(z.dtype)
+
+
+def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., teacher=False,
+          flow_forcing=False, anchor_prob=0., anchor_noise_std=0.04):
     valid = b["padding_mask"]
     ids = build_explicit_chunk_ids(valid.shape[1], model.config.chunk_size, valid.device,
                                    first_chunk_frames=model.config.first_chunk_frames)
     z = vae.normalize(encode_batch(vae, b, chunk_ids=ids).mu) if model.config.mode == "euclidean_fk" else None
+    anchor_latents = anchor_mask = None
+    use_anchor_step = False
+    if anchor_prob > 0.0 and z is not None and float(torch.rand((), device="cpu").item()) < anchor_prob:
+        anchor_latents, anchor_mask = _sample_self_supervised_anchors(
+            z, valid, anchor_prob=1.0, noise_std=anchor_noise_std
+        )
+        use_anchor_step = True
     indices = None
-    if pair_weight and len(b["text"]) > 1:
+    if pair_weight and not use_anchor_step and len(b["text"]) > 1:
         indices = make_derangement_pair_indices(len(b["text"]), texts=b["text"])
     times, supervised, committed, replace_mask, attn_pad = _prepare_flow_forcing(model, vae, b, z, ids, flow_forcing)
     return model.compute_loss(
@@ -575,6 +637,7 @@ def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., te
         duration_censor_type=b["duration_censor_code"], caption_valid=b["caption_valid"],
         target_latents=z, target_root_xyz=b["root_xyz"], target_rot=b["rot6d"],
         target_face_weights=b["face_weights"], target_duration_frames=b["duration_frames"],
+        anchor_latents=anchor_latents, anchor_mask=anchor_mask,
         contact_word=b["contact_word"], bone_mask=b["bone_mask"], face_mask=b["face_mask"], has_3d=b["has_3d"],
         vae=vae, fk_loss_weight=fk_weight, duration_loss_weight=duration_weight, pair_weight=pair_weight,
         pair_indices=indices, pair_projection=model.pair_projection, pair_target_embeddings=b["pooled_embeddings"],
@@ -683,7 +746,7 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
               duration_use_length_feature=False, first_chunk_frames=None, window_frames=None,
               latent_layout=None, flow_forcing=None, supported_controls=None,
               curriculum_preset=None, curriculum_json=None, init_cfm_dir=None, log_every=1,
-              length_bucket_pool=1, compile_model=False):
+              length_bucket_pool=1, compile_model=False, anchor_prob=0.0, anchor_noise_std=0.04):
     if eval_every < 1 or sample_steps < 1:
         raise ValueError("eval_every and sample_steps must be positive")
     if length_bucket_pool < 1:
@@ -758,6 +821,7 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
                      flow_forcing=config.flow_forcing if flow_forcing is None else flow_forcing,
                      first_chunk_frames=first_chunk_frames, window_frames=window_frames,
                      cond_dim=encoder["cond_dim"], pair_embedding_dim=encoder["cond_dim"] if pair_weight else None,
+                     anchor_dropout_prob=0.0 if anchor_prob > 0.0 else config.anchor_dropout_prob,
                      duration_use_length_feature=config.duration_use_length_feature or bool(duration_use_length_feature))
     warm_state, warm_stats = (
         _load_warm_start_cfm(init_cfm_dir, config, vae.config.latent_dim)
@@ -792,7 +856,8 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
                 window_bucket_counts[classify_curriculum_bucket(meta_row)] += 1
         optimizer.zero_grad(set_to_none=True)
         losses = _loss(model, vae, b, fk_weight=fk_loss_weight, duration_weight=duration_loss_weight,
-                       pair_weight=pair_weight, flow_forcing=config.flow_forcing)
+                       pair_weight=pair_weight, flow_forcing=config.flow_forcing,
+                       anchor_prob=anchor_prob, anchor_noise_std=anchor_noise_std)
         lr_now = optimizer.param_groups[0]["lr"]
         norm, reason = guarded_step(losses["total"], model, optimizer, schedule, grad_clip_norm)
         skipped += int(reason is not None)
@@ -845,6 +910,8 @@ def main():
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--length-bucket-pool", type=int, default=1)
     parser.add_argument("--compile", dest="compile_model", action="store_true")
+    parser.add_argument("--anchor-prob", type=float, default=0.0)
+    parser.add_argument("--anchor-noise-std", type=float, default=0.04)
     args = vars(parser.parse_args())
     path = args.pop("model_config")
     config = TrainingCFMConfig.from_dict(json.loads(path.read_text())) if path else None
