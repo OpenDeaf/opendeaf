@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+import numpy as np
 import torch
 
 from opensign_v3.cfm import CFMConfig, ChunkFlowMatchingHead
 from opensign_v3.inference import OpenSignV3Engine
-from opensign_v3.lexicon_bank import HKSLLexiconBank
+from opensign_v3.lexicon_bank import (
+    HKSLLexiconBank,
+    detect_double_demo_cutoff,
+    extract_index_keys,
+)
 from opensign_v3.cache_embeddings import CaptionEncoder
 from opensign_v3.train_cfm import _sample_self_supervised_anchors
 from opensign_v3.vae import MotionVAE, MotionVAEConfig
@@ -28,20 +34,29 @@ def _make_dummy_bank(latent_dim: int = 16) -> HKSLLexiconBank:
     entries = {
         "食": [_entry("hku_eat", "HKU-HKSLLEX", "食", 40)],
         "飯": [_entry("hku_rice", "HKU-HKSLLEX", "飯", 42)],
-        "食飯": [_entry("slco_eatmeal", "CUHK-SLCO-Consented", "食飯", 66)],
+        "食飯": [_entry("slco_eatmeal", "CUHK-SLCO-Consented", "食飯", 62)],
         "返": [_entry("hku_return", "HKU-HKSLLEX", "返", 32)],
+        "去": [_entry("hku_go", "HKU-HKSLLEX", "去", 30)],
         "屋企": [_entry("hku_home", "HKU-HKSLLEX", "屋企", 54)],
         "飲": [_entry("hku_drink", "HKU-HKSLLEX", "飲", 48)],
         "水": [_entry("hku_water", "HKU-HKSLLEX", "水", 36)],
+        "我": [_entry("hku_me", "HKU-HKSLLEX", "我", 28)],
+        "你": [_entry("hku_you", "HKU-HKSLLEX", "你", 28)],
+        "今日": [_entry("hku_today", "HKU-HKSLLEX", "今日", 36)],
+        "聽日": [_entry("hku_tmrw", "HKU-HKSLLEX", "聽日", 36)],
+        "晚上": [_entry("hku_night", "HKU-HKSLLEX", "晚上", 38)],
+        "醫院": [_entry("hku_hosp", "HKU-HKSLLEX", "醫院", 44)],
+        "不": [_entry("hku_not", "HKU-HKSLLEX", "不", 30)],
+        "尚未": [_entry("hku_notyet", "HKU-HKSLLEX", "尚未", 34)],
+        "邊度": [_entry("hku_where", "HKU-HKSLLEX", "邊度", 36)],
+        "買": [_entry("hku_buy", "HKU-HKSLLEX", "買", 34)],
+        "菜": [_entry("hku_veg", "HKU-HKSLLEX", "菜", 34)],
+        "早晨/早安Goodmorning": [_entry("hku_gm", "HKU-HKSLLEX", "早晨/早安Goodmorning", 46)],
+        "返學/上學": [_entry("hku_school", "HKU-HKSLLEX", "返學/上學", 48)],
     }
     latents = {
-        "hku_eat": torch.full((40, latent_dim), 1.0, dtype=torch.float16),
-        "hku_rice": torch.full((42, latent_dim), 2.0, dtype=torch.float16),
-        "slco_eatmeal": torch.full((66, latent_dim), 3.0, dtype=torch.float16),
-        "hku_return": torch.full((32, latent_dim), 4.0, dtype=torch.float16),
-        "hku_home": torch.full((54, latent_dim), 5.0, dtype=torch.float16),
-        "hku_drink": torch.full((48, latent_dim), 6.0, dtype=torch.float16),
-        "hku_water": torch.full((36, latent_dim), 7.0, dtype=torch.float16),
+        e[0]["clip_id"]: torch.full((e[0]["num_frames"], latent_dim), float(i + 1), dtype=torch.float16)
+        for i, e in enumerate(entries.values())
     }
     return HKSLLexiconBank(entries=entries, latents_by_clip=latents, latent_dim=latent_dim)
 
@@ -51,12 +66,12 @@ def test_lexicon_bank_longest_match_and_aliases(tmp_path):
     saved = bank.save(tmp_path / "bank.pt")
     loaded = HKSLLexiconBank.load(saved)
 
-    # Longest-match prefers 食飯 (66f SLCO) over 食 + 飯!
+    # Longest-match prefers 食飯 (62f SLCO) over 食 + 飯!
     plan = loaded.plan_anchors_for_text("返屋企食飯", sign_language="hksl", gap_frames=8)
     assert plan is not None
     assert [s.matched_key for s in plan.spans] == ["返", "屋企", "食飯"]
     assert plan.spans[2].clip_id == "slco_eatmeal"
-    assert plan.total_frames == 32 + 8 + 54 + 8 + 66
+    assert plan.total_frames == 32 + 8 + 54 + 8 + 62
     assert plan.anchor_latents.shape == (1, plan.total_frames, 16)
     assert plan.anchor_mask.shape == (1, plan.total_frames, 1)
     # Transition gaps must be strictly unmasked (anchor_mask == 0) so CFM glides smoothly!
@@ -70,12 +85,79 @@ def test_lexicon_bank_longest_match_and_aliases(tmp_path):
     plan_mix = loaded.plan_anchors_for_text("吃飯嘅豆腐花", sign_language="hksl", gap_frames=8)
     assert plan_mix is not None
     assert [s.matched_key for s in plan_mix.spans] == ["食飯"]
-    assert plan_mix.total_frames > 66 + 8
-    assert float(plan_mix.anchor_mask[0, 74:, 0].abs().max()) == 0.0
+    assert plan_mix.total_frames > 62 + 8
+    assert float(plan_mix.anchor_mask[0, 70:, 0].abs().max()) == 0.0
 
     # Pure unknown or non-HKSL returns None -> seamless closed-book fallback
     assert loaded.plan_anchors_for_text("豆腐花", sign_language="hksl") is None
     assert loaded.plan_anchors_for_text("食飯", sign_language="asl") is None
+
+
+def test_extract_index_keys_and_hksl_grammar_reordering():
+    assert extract_index_keys("早晨/早安Goodmorning")[:2] == ["早晨", "早安"]
+    assert extract_index_keys("返學/上學") == ["返學", "上學"]
+    assert "西瓜" in extract_index_keys("西瓜Watermelon")
+    assert extract_index_keys("iPhone") == ["iPhone"]
+
+    bank = _make_dummy_bank(latent_dim=16)
+
+    # Slash & bilingual keys automatically searchable
+    assert bank.plan_anchors_for_text("早晨", sign_language="hksl") is not None
+    assert bank.plan_anchors_for_text("早安", sign_language="hksl") is not None
+    assert bank.plan_anchors_for_text("返學", sign_language="hksl") is not None
+
+    # HKSL Time-fronting + Clause-final Negation: 我聽日唔去醫院 -> 聽日 我 去 醫院 不
+    p_neg = bank.plan_anchors_for_text("我聽日唔去醫院", sign_language="hksl")
+    assert p_neg is not None
+    assert [s.matched_key for s in p_neg.spans] == ["聽日", "我", "去", "醫院", "不"]
+    assert p_neg.coverage == 1.0
+
+    # HKSL WH-final + skip locative 喺: 你喺邊度食飯 -> 你 食飯 邊度
+    p_wh = bank.plan_anchors_for_text("你喺邊度食飯", sign_language="hksl")
+    assert p_wh is not None
+    assert [s.matched_key for s in p_wh.spans] == ["你", "食飯", "邊度"]
+    assert p_wh.coverage == 1.0
+
+    # Aspect particle skipped + 未 -> 尚未: 你食咗飯未 -> 你 食飯 尚未
+    p_perf = bank.plan_anchors_for_text("你食咗飯未", sign_language="hksl")
+    assert p_perf is not None
+    assert [s.matched_key for s in p_perf.spans] == ["你", "食飯", "尚未"]
+    assert p_perf.coverage == 1.0
+
+    # Multi-gloss expansion: 今晚買餸去屋企 -> 今日 晚上 買 菜 去 屋企
+    p_multi = bank.plan_anchors_for_text("今晚買餸去屋企", sign_language="hksl")
+    assert p_multi is not None
+    assert [s.matched_key for s in p_multi.spans] == ["今日", "晚上", "買", "菜", "去", "屋企"]
+    assert p_multi.coverage == 1.0
+
+
+def test_detect_double_demo_cutoff_distinguishes_repeats_from_compounds():
+    def _make_frames(arm_seq: np.ndarray) -> list:
+        frames = []
+        for row in arm_seq:
+            rot = np.zeros((55, 6), dtype=np.float32)
+            rot[7:15] = row.reshape(8, 6)
+            frames.append(SimpleNamespace(rotations=rot))
+        return frames
+
+    # 1. Genuine 2x identical demonstration with mid-clip return to rest (110 frames)
+    t = np.linspace(0.0, np.pi, 55, dtype=np.float32)
+    bump = np.sin(t)[:, None]  # starts at 0, peaks at 1, returns to 0
+    pose_a = np.linspace(0.2, 1.0, 48, dtype=np.float32)[None, :]
+    double_demo = np.concatenate([bump * pose_a, bump * pose_a], axis=0)
+    cutoff = detect_double_demo_cutoff(_make_frames(double_demo))
+    assert cutoff is not None
+    assert 48 <= cutoff <= 62
+
+    # 2. Two-part compound sign with two orthogonal arm trajectories -> must NOT cut!
+    pose_b = np.concatenate([pose_a[:, :24], -pose_a[:, 24:]], axis=1)
+    compound = np.concatenate([bump * pose_a, bump * pose_b], axis=0)
+    assert detect_double_demo_cutoff(_make_frames(compound)) is None
+
+    # 3. Single sustained sign without mid-valley -> must NOT cut!
+    single_t = np.linspace(0.0, np.pi, 100, dtype=np.float32)
+    single = np.sin(single_t)[:, None] * pose_a
+    assert detect_double_demo_cutoff(_make_frames(single)) is None
 
 
 def test_self_supervised_anchors_and_streaming_with_bank():
@@ -111,4 +193,4 @@ def test_self_supervised_anchors_and_streaming_with_bank():
     engine = OpenSignV3Engine(vae, cfm, enc, torch.device("cpu"), "float32", lexicon_bank=bank)
     assert engine.info()["lexicon_bank_keys"] == len(bank)
     frames = [f for chunk in engine.stream_chunks("返屋企食飯", sign_language="hksl", num_steps=2, seed=42) for f in chunk]
-    assert len(frames) == 32 + 8 + 54 + 8 + 66
+    assert len(frames) == 32 + 8 + 54 + 8 + 62
