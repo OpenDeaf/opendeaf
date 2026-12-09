@@ -878,55 +878,6 @@ private final class VRMStageController: ObservableObject {
       bone.entity.transform.rotation = simd_normalize(bone.preQuat * delta * D[bone.wireIndex] * bone.postQuat)
     }
 
-    // Position-preserving 2-bone arm IK: match canonical head/chest-relative wrist placement
-    // on this VRM's actual bone proportions while keeping world hand/finger orientation exact.
-    if let headNode = v3Rig.boundByWire[5]?.entity,
-      let chestNode = v3Rig.boundByWire[2]?.entity
-    {
-      let canonPos = MotionWireV3.canonicalUpperBodyPositions(rotations: D)
-      let cHead = canonPos[5]
-      let cChest = canonPos[2]
-      let vHead = headNode.position(relativeTo: stageAnchor)
-      let vChest = chestNode.position(relativeTo: stageAnchor)
-      let cHC = max(1e-4, simd_length(cHead - cChest))
-      let vHC = simd_length(vHead - vChest)
-      let scaleHC = min(max(vHC / cHC, 0.5), 4.0)
-
-      for (upIdx, loIdx, haIdx) in [(7, 8, 9), (11, 12, 13)] {
-        let maskBits = (UInt64(1) << upIdx) | (UInt64(1) << loIdx) | (UInt64(1) << haIdx)
-        guard (frame.boneMask & maskBits) == maskBits,
-          let upNode = v3Rig.boundByWire[upIdx]?.entity,
-          let loNode = v3Rig.boundByWire[loIdx]?.entity,
-          let haNode = v3Rig.boundByWire[haIdx]?.entity
-        else { continue }
-
-        let vS = upNode.position(relativeTo: stageAnchor)
-        let vE = loNode.position(relativeTo: stageAnchor)
-        let vW = haNode.position(relativeTo: stageAnchor)
-        let l1 = simd_length(vE - vS)
-        let l2 = simd_length(vW - vE)
-        let scaleArm = min(max((l1 + l2) / 0.53, 0.5), 4.0)
-
-        let cRelHead = canonPos[haIdx] - cHead
-        let cRelChest = canonPos[haIdx] - cChest
-        let headDist = simd_length(cRelHead)
-        let wHead = min(max(1.0 - (headDist - 0.38) / 0.25, 0.0), 1.0)
-        let targetWrist =
-          wHead * (vHead + cRelHead * scaleHC) + (1.0 - wHead) * (vChest + cRelChest * scaleArm)
-
-        if let (qUp, qLo) = MotionWireV3.solveTwoBoneArmIK(
-          shoulder: vS, elbow: vE, wrist: vW, targetWrist: targetWrist)
-        {
-          let wUpOld = upNode.orientation(relativeTo: stageAnchor)
-          let wLoOld = loNode.orientation(relativeTo: stageAnchor)
-          let wHaOld = haNode.orientation(relativeTo: stageAnchor)
-          upNode.setOrientation(simd_normalize(qUp * wUpOld), relativeTo: stageAnchor)
-          loNode.setOrientation(simd_normalize(qLo * wLoOld), relativeTo: stageAnchor)
-          haNode.setOrientation(wHaOld, relativeTo: stageAnchor)
-        }
-      }
-    }
-
     if stageOwnsEyes {
       let leftEye = v3Rig.boundByWire[22]?.entity.position(relativeTo: stageAnchor)
       let rightEye = v3Rig.boundByWire[23]?.entity.position(relativeTo: stageAnchor)
