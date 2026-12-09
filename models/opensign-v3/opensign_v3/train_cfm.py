@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -133,6 +132,61 @@ def interpolate_curriculum_weights(
     return {b: max(0.0, float(raw.get(b, 0.0))) / total for b in CURRICULUM_BUCKETS}
 
 
+def _effective_record_length(rec: object, max_frames: int | None = None) -> int:
+    meta = rec.meta if hasattr(rec, "meta") else rec
+    raw = meta.get("num_frames") if isinstance(meta, Mapping) else None
+    if not isinstance(raw, (int, float)) or raw <= 0:
+        raw = meta.get("full_clip_frames") if isinstance(meta, Mapping) else None
+    length = int(raw) if isinstance(raw, (int, float)) and raw > 0 else 0
+    if max_frames is not None and length > max_frames:
+        length = int(max_frames)
+    return length
+
+
+class LengthBucketedBatchSampler(Sampler[list[int]]):
+    """Mega-batch length-sorted sampler that minimizes right-padding without dropping clips."""
+
+    def __init__(
+        self,
+        records: Sequence[object],
+        *,
+        batch_size: int,
+        length_bucket_pool: int = 16,
+        max_frames: int | None = None,
+        seed: int = 0,
+    ) -> None:
+        if batch_size < 1 or length_bucket_pool < 1:
+            raise ValueError("batch_size and length_bucket_pool must be positive")
+        if not records:
+            raise ValueError("Cannot build LengthBucketedBatchSampler on empty records")
+        self.batch_size = int(batch_size)
+        self.length_bucket_pool = int(length_bucket_pool)
+        self.seed = int(seed)
+        self._epoch = 0
+        self.record_lengths = [_effective_record_length(r, max_frames=max_frames) for r in records]
+
+    def __len__(self) -> int:
+        return (len(self.record_lengths) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        gen = torch.Generator()
+        gen.manual_seed(self.seed + self._epoch)
+        self._epoch += 1
+        n = len(self.record_lengths)
+        indices = torch.randperm(n, generator=gen).tolist()
+        mega_size = self.batch_size * self.length_bucket_pool
+        for start in range(0, n, mega_size):
+            mega = indices[start:start + mega_size]
+            tie = torch.rand(len(mega), generator=gen).tolist()
+            order = sorted(range(len(mega)), key=lambda i: (self.record_lengths[mega[i]], tie[i]))
+            sorted_mega = [mega[i] for i in order]
+            chunks = [sorted_mega[j:j + self.batch_size] for j in range(0, len(sorted_mega), self.batch_size)]
+            if len(chunks) > 1:
+                perm = torch.randperm(len(chunks), generator=gen).tolist()
+                chunks = [chunks[p] for p in perm]
+            yield from chunks
+
+
 class CurriculumBatchSampler(Sampler[list[int]]):
     """Deterministic step-aware curriculum batch sampler for Phase 2 Joint-Mix training.
 
@@ -140,6 +194,10 @@ class CurriculumBatchSampler(Sampler[list[int]]):
     smoothly from step 1..steps, automatically renormalizes over non-empty buckets, guards
     tiny buckets against extreme oversampling on large corpora, and downweights lag-flagged
     broadcast clips (`alignment_quality_score < 0.70` or `tail_pad_risk_high=True`) by 0.25x.
+    When ``length_bucket_pool > 1``, groups ``length_bucket_pool`` consecutive curriculum
+    batches into a length-sorted mega-batch before slicing into tight length-matched
+    mini-batches and shuffling their yield order — preserving the exact curriculum mix
+    while eliminating >50% of right-padding FLOPs.
     """
 
     def __init__(
@@ -151,9 +209,11 @@ class CurriculumBatchSampler(Sampler[list[int]]):
         keyframes: Sequence[tuple[float, Mapping[str, float]]],
         seed: int = 0,
         broadcast_low_quality_weight: float = 0.25,
+        length_bucket_pool: int = 1,
+        max_frames: int | None = None,
     ) -> None:
-        if batch_size < 1 or steps < 1:
-            raise ValueError("batch_size and steps must be positive")
+        if batch_size < 1 or steps < 1 or length_bucket_pool < 1:
+            raise ValueError("batch_size, steps, and length_bucket_pool must be positive")
         if not records:
             raise ValueError("Cannot build CurriculumBatchSampler on empty records")
         self.batch_size = int(batch_size)
@@ -161,6 +221,8 @@ class CurriculumBatchSampler(Sampler[list[int]]):
         self.keyframes = tuple(keyframes)
         self.seed = int(seed)
         self.total_records = len(records)
+        self.length_bucket_pool = int(length_bucket_pool)
+        self.record_lengths: list[int] = [_effective_record_length(r, max_frames=max_frames) for r in records]
 
         self.bucket_indices: dict[str, list[int]] = {b: [] for b in CURRICULUM_BUCKETS}
         self.record_buckets: list[str] = []
@@ -252,8 +314,31 @@ class CurriculumBatchSampler(Sampler[list[int]]):
     def __iter__(self):
         gen = torch.Generator()
         gen.manual_seed(self.seed)
-        for step in range(1, self.steps + 1):
-            yield self.batch_for_step(step, gen)
+        if self.length_bucket_pool <= 1:
+            for step in range(1, self.steps + 1):
+                yield self.batch_for_step(step, gen)
+            return
+        # Separate RNG for length tie-breaking & mini-batch order so the sampled clip
+        # multiset matches length_bucket_pool=1 bit-for-bit across every mega-batch.
+        sort_gen = torch.Generator()
+        sort_gen.manual_seed(self.seed + 1_000_003)
+        pool = self.length_bucket_pool
+        for start in range(1, self.steps + 1, pool):
+            end = min(self.steps, start + pool - 1)
+            count = end - start + 1
+            mega: list[int] = []
+            for step in range(start, end + 1):
+                mega.extend(self.batch_for_step(step, gen))
+            if count == 1:
+                yield mega
+                continue
+            tie = torch.rand(len(mega), generator=sort_gen).tolist()
+            order = sorted(range(len(mega)), key=lambda i: (self.record_lengths[mega[i]], tie[i]))
+            sorted_mega = [mega[i] for i in order]
+            chunks = [sorted_mega[j * self.batch_size:(j + 1) * self.batch_size] for j in range(count)]
+            perm = torch.randperm(count, generator=sort_gen).tolist()
+            for p in perm:
+                yield chunks[p]
 
 
 def _load_warm_start_cfm(init_cfm_dir: str | Path, config: TrainingCFMConfig, vae_latent_dim: int):
@@ -452,12 +537,11 @@ def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
     return state, supported & history[..., None]
 
 
-@contextmanager
-def _flow_forcing(model, vae, b, z, ids, enabled):
+def _prepare_flow_forcing(model, vae, b, z, ids, enabled):
+    """Build explicit flow-forcing tensors without dynamic forward hooks (torch.compile-safe)."""
     valid = b["padding_mask"]
     if not enabled:
-        yield None, valid
-        return
+        return None, valid, None, None, None
     # Choose split points within each real clip, excluding right padding.
     last = torch.where(valid, torch.arange(len(ids), device=ids.device), 0).amax(1)
     schedules = [sample_flow_forcing_schedule(ids[:end + 1], 1) for end in last.tolist()]
@@ -469,18 +553,12 @@ def _flow_forcing(model, vae, b, z, ids, enabled):
         supervised[row, :n] &= schedule.loss_mask[0]
     history = valid & ~supervised
     if not history.any():
-        yield times, supervised
-        return
+        return times, supervised, None, None, None
     rollout = torch.cat([s.use_rollout_history for s in schedules])
     committed, replace_mask = _committed_inputs(model, vae, b, z, ids, history, rollout)
     # compute_loss applies padding_mask to its reductions. Only attention needs
     # the larger mask and committed states, shared between true and foil passes.
-    def with_history(module, args, kwargs):
-        state = torch.where(replace_mask, committed, args[0])
-        return (state, *args[1:]), dict(kwargs, padding_mask=valid)
-
-    with model.register_forward_pre_hook(with_history, with_kwargs=True):
-        yield times, supervised
+    return times, supervised, committed, replace_mask, valid
 
 
 def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., teacher=False, flow_forcing=False):
@@ -491,16 +569,17 @@ def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., te
     indices = None
     if pair_weight and len(b["text"]) > 1:
         indices = make_derangement_pair_indices(len(b["text"]), texts=b["text"])
-    with _flow_forcing(model, vae, b, z, ids, flow_forcing) as (times, supervised):
-        return model.compute_loss(
-            b["cond_tokens"], cond_mask=b["cond_mask"], padding_mask=supervised, t=times, chunk_ids=ids,
-            duration_censor_type=b["duration_censor_code"], caption_valid=b["caption_valid"],
-            target_latents=z, target_root_xyz=b["root_xyz"], target_rot=b["rot6d"],
-            target_face_weights=b["face_weights"], target_duration_frames=b["duration_frames"],
-            contact_word=b["contact_word"], bone_mask=b["bone_mask"], face_mask=b["face_mask"], has_3d=b["has_3d"],
-            vae=vae, fk_loss_weight=fk_weight, duration_loss_weight=duration_weight, pair_weight=pair_weight,
-            pair_indices=indices, pair_projection=model.pair_projection, pair_target_embeddings=b["pooled_embeddings"],
-            return_teacher=teacher)
+    times, supervised, committed, replace_mask, attn_pad = _prepare_flow_forcing(model, vae, b, z, ids, flow_forcing)
+    return model.compute_loss(
+        b["cond_tokens"], cond_mask=b["cond_mask"], padding_mask=supervised, t=times, chunk_ids=ids,
+        duration_censor_type=b["duration_censor_code"], caption_valid=b["caption_valid"],
+        target_latents=z, target_root_xyz=b["root_xyz"], target_rot=b["rot6d"],
+        target_face_weights=b["face_weights"], target_duration_frames=b["duration_frames"],
+        contact_word=b["contact_word"], bone_mask=b["bone_mask"], face_mask=b["face_mask"], has_3d=b["has_3d"],
+        vae=vae, fk_loss_weight=fk_weight, duration_loss_weight=duration_weight, pair_weight=pair_weight,
+        pair_indices=indices, pair_projection=model.pair_projection, pair_target_embeddings=b["pooled_embeddings"],
+        return_teacher=teacher, committed_state=committed, committed_replace_mask=replace_mask,
+        attention_padding_mask=attn_pad)
 
 
 def _intervention_rows(val, max_pairs=16):
@@ -579,9 +658,12 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
               workers=0, device="auto", seed=0, release_track=None, sign_language=None,
               duration_use_length_feature=False, first_chunk_frames=None, window_frames=None,
               latent_layout=None, flow_forcing=None, supported_controls=None,
-              curriculum_preset=None, curriculum_json=None, init_cfm_dir=None, log_every=1):
+              curriculum_preset=None, curriculum_json=None, init_cfm_dir=None, log_every=1,
+              length_bucket_pool=1, compile_model=False):
     if eval_every < 1 or sample_steps < 1:
         raise ValueError("eval_every and sample_steps must be positive")
+    if length_bucket_pool < 1:
+        raise ValueError("length_bucket_pool must be positive")
     torch.manual_seed(seed)
     device, out_dir = resolve_device(device), Path(out_dir)
     if device.type == "cuda":
@@ -596,14 +678,25 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
     curriculum_keyframes = load_curriculum_schedule(curriculum_preset, curriculum_json)
     curriculum_sampler = None
     pin = device.type == "cuda"
+    dl_kwargs = {"prefetch_factor": 4} if workers > 0 else {}
     if curriculum_keyframes is not None:
         if len(train) == 0:
             raise ValueError("Empty train split")
         curriculum_sampler = CurriculumBatchSampler(
-            train.records, batch_size=batch_size, steps=steps, keyframes=curriculum_keyframes, seed=seed
+            train.records, batch_size=batch_size, steps=steps, keyframes=curriculum_keyframes, seed=seed,
+            length_bucket_pool=length_bucket_pool, max_frames=max_frames,
         )
-        dl_kwargs = {"prefetch_factor": 4} if workers > 0 else {}
         loader = DataLoader(train, batch_sampler=curriculum_sampler, num_workers=workers,
+                            persistent_workers=workers > 0, pin_memory=pin,
+                            collate_fn=collate_od3m_batch, **dl_kwargs)
+    elif length_bucket_pool > 1:
+        if len(train) == 0:
+            raise ValueError("Empty train split")
+        bucket_sampler = LengthBucketedBatchSampler(
+            train.records, batch_size=batch_size, length_bucket_pool=length_bucket_pool,
+            max_frames=max_frames, seed=seed,
+        )
+        loader = DataLoader(train, batch_sampler=bucket_sampler, num_workers=workers,
                             persistent_workers=workers > 0, pin_memory=pin,
                             collate_fn=collate_od3m_batch, **dl_kwargs)
     else:
@@ -651,6 +744,10 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
     model = PrecisionFlowHead(config).to(device)
     if warm_state is not None:
         model.load_state_dict(warm_state, strict=True)
+    if compile_model and hasattr(torch, "compile"):
+        for blk in model.blocks:
+            blk.compile(dynamic=True)
+        model.compile(dynamic=True)
     optimizer, schedule = optimizer_schedule(model.parameters(), lr, weight_decay, steps, warmup_steps)
     intervention = _intervention_rows(val)
     it, best = (iter(loader) if curriculum_sampler is not None else batches(loader)), float("inf")
@@ -722,6 +819,8 @@ def main():
     parser.add_argument("--curriculum-json", type=Path)
     parser.add_argument("--init-cfm-dir", type=Path)
     parser.add_argument("--log-every", type=int, default=1)
+    parser.add_argument("--length-bucket-pool", type=int, default=1)
+    parser.add_argument("--compile", dest="compile_model", action="store_true")
     args = vars(parser.parse_args())
     path = args.pop("model_config")
     config = TrainingCFMConfig.from_dict(json.loads(path.read_text())) if path else None

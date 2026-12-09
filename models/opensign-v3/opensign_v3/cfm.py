@@ -1820,6 +1820,9 @@ class ChunkFlowMatchingHead(nn.Module):
         pair_representation: Literal["velocity", "latent"] = "velocity",
         pair_target_embeddings: torch.Tensor | None = None,
         return_teacher: bool = False,
+        committed_state: torch.Tensor | None = None,
+        committed_replace_mask: torch.Tensor | None = None,
+        attention_padding_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute C1 or C2 flow matching, censored duration, and optional paired-caption supervision."""
         B = cond_tokens.shape[0]
@@ -1881,6 +1884,9 @@ class ChunkFlowMatchingHead(nn.Module):
         criterion = self.motion_criterion if motion_loss_weights is None else OpenSignMotionLoss(motion_loss_weights)
 
         def predict(state, tokens, mask):
+            if committed_state is not None and committed_replace_mask is not None:
+                state = torch.where(committed_replace_mask, committed_state.to(state.dtype), state)
+            attn_pad = padding_mask if attention_padding_mask is None else attention_padding_mask
             return self(
                 state,
                 t_in,
@@ -1890,7 +1896,7 @@ class ChunkFlowMatchingHead(nn.Module):
                 anchor_latents=anchor_latents,
                 anchor_mask=anchor_mask,
                 cond_mask=mask,
-                padding_mask=padding_mask,
+                padding_mask=attn_pad,
                 apply_anchor_dropout=True,
                 chunk_ids=chunk_ids,
             )

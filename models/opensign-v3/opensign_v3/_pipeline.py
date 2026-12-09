@@ -197,12 +197,18 @@ def log_step(directory, metrics):
         f.write(json.dumps(json_metrics(metrics), allow_nan=False) + "\n")
 
 
+def _clean_state_dict(model):
+    raw = getattr(model, "_orig_mod", model)
+    return {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in raw.state_dict().items()}
+
+
 def save_checkpoint(directory, model, stage, metrics, *, stats=None, encoder=None):
     directory.mkdir(parents=True, exist_ok=True)
-    files = {f"{stage}_config.json": model.config.to_dict(), "metrics.json": json_metrics(metrics)}
+    raw = getattr(model, "_orig_mod", model)
+    files = {f"{stage}_config.json": raw.config.to_dict(), "metrics.json": json_metrics(metrics)}
     if encoder is not None:
         files["text_encoder.json"] = encoder
-    tensors = {"model.safetensors": model.state_dict()}
+    tensors = {"model.safetensors": _clean_state_dict(model)}
     if stats is not None:
         tensors["latent_stats.safetensors"] = stats
     for name, payload in {**tensors, **files}.items():
