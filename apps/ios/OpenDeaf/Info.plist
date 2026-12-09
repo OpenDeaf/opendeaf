@@ -39,6 +39,10 @@
 	<string>OpenDeaf transcribes spoken speech into clear large captions before generating or matching any signs.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>OpenDeaf saves exported sign language GIFs and looping videos to your Photos library so you can send and keep them in WhatsApp or Messages.</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>whatsapp</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -508,7 +508,13 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
 
     let gifWriter: SignGIFStreamWriter?
     let mp4Writer: SignMP4StreamWriter?
+    var stickerFrames: [CGImage]?
     switch options.format {
+    case .whatsappSticker:
+      gifWriter = nil
+      mp4Writer = nil
+      stickerFrames = []
+      stickerFrames?.reserveCapacity(plan.frameCount)
     case .animatedGIF:
       gifWriter = try SignGIFStreamWriter(
         fileURL: outputURL, fps: options.format.fps, expectedFrameCount: plan.frameCount)
@@ -533,22 +539,36 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
         }
         await waitForNextRenderTick()
         let rawSnap = try await captureARSnapshot(from: arView)
-        guard let composed = SignExportCompositor.composeCardFrame(
-          avatarSnapshot: rawSnap,
-          canvasSize: options.format.canvasSize,
-          caption: options.caption,
-          languageBadge: options.languageBadge,
-          includeCaption: options.includeCaption,
-          isLightSurface: options.isLightSurface
-        ) else {
+        let composed: CGImage?
+        if options.format == .whatsappSticker {
+          composed = SignExportCompositor.composeStickerFrame(
+            avatarSnapshot: rawSnap,
+            caption: options.caption,
+            includeCaption: options.includeCaption,
+            isLightSurface: options.isLightSurface
+          )
+        } else {
+          composed = SignExportCompositor.composeCardFrame(
+            avatarSnapshot: rawSnap,
+            canvasSize: options.format.canvasSize,
+            caption: options.caption,
+            languageBadge: options.languageBadge,
+            includeCaption: options.includeCaption,
+            isLightSurface: options.isLightSurface
+          )
+        }
+        guard let composed else {
           throw SignExportError.frameAppendFailed
         }
         if let gifWriter {
           gifWriter.append(frame: composed)
         } else if let mp4Writer {
           try await mp4Writer.append(frame: composed)
+        } else {
+          stickerFrames?.append(composed)
         }
-        onProgress(Double(idx + 1) / Double(plan.frameCount))
+        let captureWeight = options.format == .whatsappSticker ? 0.85 : 1.0
+        onProgress((Double(idx + 1) / Double(plan.frameCount)) * captureWeight)
       }
 
       let byteSize: Int64
@@ -556,6 +576,11 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
         byteSize = try gifWriter.finalize()
       } else if let mp4Writer {
         byteSize = try await mp4Writer.finalize()
+      } else if let frames = stickerFrames {
+        let webpData = try AnimatedWebPEncoder.encode(frames: frames, fps: options.format.fps)
+        try webpData.write(to: outputURL, options: .atomic)
+        onProgress(1.0)
+        byteSize = Int64(webpData.count)
       } else {
         throw SignExportError.writerInitFailed("No writer")
       }

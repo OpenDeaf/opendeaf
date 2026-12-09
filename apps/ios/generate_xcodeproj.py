@@ -152,12 +152,17 @@ def generate_xcodeproj() -> None:
         register_in_group(rel, fid)
 
     vrmkit_pkg_id = _uid("pkg:https://github.com/tattn/VRMKit.git")
-    vrmkit_products = ["VRMKit", "VRMRealityKit"]
-    pkg_dep_ids: list[tuple[str, str]] = []
-    for prod in vrmkit_products:
+    libwebp_pkg_id = _uid("pkg:https://github.com/SDWebImage/libwebp-Xcode.git")
+    pkg_products = [
+        (vrmkit_pkg_id, "VRMKit", "VRMKit"),
+        (vrmkit_pkg_id, "VRMKit", "VRMRealityKit"),
+        (libwebp_pkg_id, "libwebp-Xcode", "libwebp"),
+    ]
+    pkg_dep_ids: list[tuple[str, str, str, str]] = []
+    for pkg_id, pkg_name, prod in pkg_products:
         dep_id = _uid(f"pkgdep:{prod}")
         bf_id = _uid(f"bf:Frameworks:{prod}")
-        pkg_dep_ids.append((dep_id, prod))
+        pkg_dep_ids.append((dep_id, prod, pkg_id, pkg_name))
         app_frameworks_ids.append((bf_id, prod))
         build_files.append(
             f'\t\t{bf_id} /* {prod} in Frameworks */ = {{isa = PBXBuildFile; productRef = {dep_id} /* {prod} */; }};'
@@ -254,15 +259,15 @@ def generate_xcodeproj() -> None:
         return "\n".join(f"\t\t\t\t{bid} /* {name} */," for bid, name in items)
 
     pkg_deps_list = "\n".join(
-        f"\t\t\t\t{did} /* {pname} */," for did, pname in pkg_dep_ids
+        f"\t\t\t\t{did} /* {pname} */," for did, pname, _, _ in pkg_dep_ids
     )
     pkg_deps_section = "\n".join(
         f"\t\t{did} /* {pname} */ = {{\n"
         f"\t\t\tisa = XCSwiftPackageProductDependency;\n"
-        f'\t\t\tpackage = {vrmkit_pkg_id} /* XCRemoteSwiftPackageReference "VRMKit" */;\n'
+        f'\t\t\tpackage = {pkg_id} /* XCRemoteSwiftPackageReference "{pkg_name}" */;\n'
         f"\t\t\tproductName = {pname};\n"
         f"\t\t}};"
-        for did, pname in pkg_dep_ids
+        for did, pname, pkg_id, pkg_name in pkg_dep_ids
     )
 
     pbxproj = f"""// !$*UTF8*$!
@@ -384,6 +389,7 @@ def generate_xcodeproj() -> None:
 \t\t\tmainGroup = {main_group_id};
 \t\t\tpackageReferences = (
 \t\t\t\t{vrmkit_pkg_id} /* XCRemoteSwiftPackageReference "VRMKit" */,
+\t\t\t\t{libwebp_pkg_id} /* XCRemoteSwiftPackageReference "libwebp-Xcode" */,
 \t\t\t);
 \t\t\tproductRefGroup = {products_group_id} /* Products */;
 \t\t\tprojectDirPath = "";
@@ -591,6 +597,14 @@ def generate_xcodeproj() -> None:
 \t\t\trequirement = {{
 \t\t\t\tkind = upToNextMajorVersion;
 \t\t\t\tminimumVersion = 0.11.0;
+\t\t\t}};
+\t\t}};
+\t\t{libwebp_pkg_id} /* XCRemoteSwiftPackageReference "libwebp-Xcode" */ = {{
+\t\t\tisa = XCRemoteSwiftPackageReference;
+\t\t\trepositoryURL = "https://github.com/SDWebImage/libwebp-Xcode.git";
+\t\t\trequirement = {{
+\t\t\t\tkind = upToNextMajorVersion;
+\t\t\t\tminimumVersion = 1.3.0;
 \t\t\t}};
 \t\t}};
 /* End XCRemoteSwiftPackageReference section */

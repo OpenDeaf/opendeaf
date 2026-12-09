@@ -3,14 +3,16 @@ import ImageIO
 import SwiftUI
 import UIKit
 
-/// Native modal sheet to export the currently displayed 3D sign as a WhatsApp-ready looping GIF/MP4
-/// or standalone Animated `.gif`, preview it inline, share to WhatsApp/Messages, or save to Photos.
+/// Native modal sheet to export the currently displayed 3D sign as:
+///   1) Native WhatsApp Animated Sticker (`512x512` Animated WebP < 500 KB -> 1-tap Add Pack to WhatsApp)
+///   2) WhatsApp GIF / Loop Video (silent H.264 MP4)
+///   3) Standalone Animated `.gif` (Photos, iMessage, Telegram, WeChat, AirDrop)
 struct SignExportSheet: View {
   @EnvironmentObject private var vm: AppViewModel
   @Environment(\.odTheme) private var theme
   @Environment(\.dismiss) private var dismiss
 
-  @State private var format: SignExportFormat = .whatsappMP4
+  @State private var format: SignExportFormat = .whatsappSticker
   @State private var includeCaption = false
   @State private var fitForWhatsAppGIF = true
 
@@ -24,7 +26,13 @@ struct SignExportSheet: View {
   @State private var savedToPhotos = false
   @State private var photosError: String?
 
+  @State private var savedToStickerPack = false
+  @State private var stickerStatusMessage: String?
+  @State private var stickerErrorMessage: String?
+
   @State private var exportTask: Task<Void, Never>?
+
+  private var stickerStore: WhatsAppStickerPackStore { vm.whatsappStickerStore }
 
   private var activeCaption: String {
     (vm.editedCaption ?? vm.displayCaption).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -51,9 +59,12 @@ struct SignExportSheet: View {
 
           previewCard
 
-          optionsCard
-
-          actionButtons
+          if format == .whatsappSticker {
+            stickerActionsAndPackCard
+          } else {
+            optionsCard
+            standardActionButtons
+          }
 
           whatsappTipCard
         }
@@ -93,18 +104,15 @@ struct SignExportSheet: View {
       exportTask?.cancel()
     }
     .onChange(of: format) { _, _ in
-      savedToPhotos = false
-      photosError = nil
+      resetFeedback()
       startExport()
     }
     .onChange(of: includeCaption) { _, _ in
-      savedToPhotos = false
-      photosError = nil
+      resetFeedback()
       startExport()
     }
     .onChange(of: fitForWhatsAppGIF) { _, _ in
-      savedToPhotos = false
-      photosError = nil
+      resetFeedback()
       startExport()
     }
     .sheet(isPresented: $showShareSheet) {
@@ -113,6 +121,14 @@ struct SignExportSheet: View {
           .ignoresSafeArea()
       }
     }
+  }
+
+  private func resetFeedback() {
+    savedToPhotos = false
+    photosError = nil
+    savedToStickerPack = false
+    stickerStatusMessage = nil
+    stickerErrorMessage = nil
   }
 
   // MARK: - Sections
@@ -144,8 +160,9 @@ struct SignExportSheet: View {
           switch result.format {
           case .whatsappMP4:
             LoopingVideoPreviewView(url: result.fileURL)
-          case .animatedGIF:
-            AnimatedGIFPreviewView(url: result.fileURL)
+          case .animatedGIF, .whatsappSticker:
+            AnimatedImagePreviewView(url: result.fileURL)
+              .padding(result.format == .whatsappSticker ? 10 : 0)
           }
         }
         .clipShape(cardShape)
@@ -203,9 +220,13 @@ struct SignExportSheet: View {
               .foregroundStyle(theme.textPrimary)
               .monospacedDigit()
           }
-          Text("Rendering 3D sign \(format.fileExtension.uppercased())…")
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(theme.textPrimary)
+          Text(
+            format == .whatsappSticker
+              ? "Encoding 512×512 Animated Sticker…"
+              : "Rendering 3D sign \(format.fileExtension.uppercased())…"
+          )
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(theme.textPrimary)
           Text("Capturing crisp frames from the 3D avatar")
             .font(.system(size: 12))
             .foregroundStyle(theme.textSecondary)
@@ -213,7 +234,7 @@ struct SignExportSheet: View {
         .padding(24)
       }
     }
-    .frame(height: 290)
+    .frame(height: 270)
     .overlay(cardShape.strokeBorder(theme.stroke, lineWidth: 1))
   }
 
@@ -251,7 +272,65 @@ struct SignExportSheet: View {
     .glassCard(cornerRadius: 20, padding: 14)
   }
 
-  private var actionButtons: some View {
+  private var stickerActionsAndPackCard: some View {
+    VStack(spacing: 12) {
+      // 1. Add current sign to local persistent sticker pack
+      Button {
+        addCurrentStickerToPack()
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: savedToStickerPack ? "checkmark.circle.fill" : "plus.circle.fill")
+            .font(.system(size: 17, weight: .bold))
+          Text(
+            savedToStickerPack
+              ? "Saved to Sticker Pack"
+              : "Save \"\(activeCaption.isEmpty ? "Sign" : activeCaption)\" to Pack"
+          )
+          .font(.system(size: 16, weight: .bold))
+          .lineLimit(1)
+        }
+        .foregroundStyle(Color.white)
+        .frame(maxWidth: .infinity)
+        .frame(height: 50)
+        .background(
+          RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(
+              savedToStickerPack
+                ? Color.green
+                : (result != nil && !isRendering ? theme.neural : theme.slate.opacity(0.45))
+            )
+        )
+      }
+      .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.97, haptic: nil))
+      .disabled(result == nil || isRendering || savedToStickerPack)
+
+      // 2. Persistent WhatsApp Sticker Pack tray (need >= 3 stickers for WhatsApp)
+      WhatsAppStickerPackTrayView(
+        store: stickerStore,
+        onSendToWhatsApp: {
+          sendStickerPackToWhatsApp()
+        }
+      )
+
+      if let stickerStatusMessage {
+        Text(stickerStatusMessage)
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundStyle(Color.green)
+          .multilineTextAlignment(.center)
+      }
+      if let stickerErrorMessage {
+        Text(stickerErrorMessage)
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(theme.crimsonInk)
+          .multilineTextAlignment(.center)
+      }
+
+      // Keep optional subtitle toggle right below pack card
+      optionsCard
+    }
+  }
+
+  private var standardActionButtons: some View {
     VStack(spacing: 10) {
       Button {
         OpenDeafHaptics.impact(.medium)
@@ -317,14 +396,10 @@ struct SignExportSheet: View {
         .font(.system(size: 15, weight: .semibold))
         .foregroundStyle(theme.neuralInk)
         .padding(.top, 2)
-      Text(
-        format == .whatsappMP4
-          ? "WhatsApp tip: Pick WhatsApp from Share, tap the \"GIF\" toggle in the top-right corner before sending, then long-press the sent GIF → Star / Add to Favorites to save it permanently in WhatsApp."
-          : "GIF tip: \"Save to Photos\" keeps the full looping animation in your Photos app, or share directly to WhatsApp, iMessage, Telegram, WeChat & AirDrop."
-      )
-      .font(.system(size: 12.5, weight: .medium))
-      .foregroundStyle(theme.textSecondary)
-      .fixedSize(horizontal: false, vertical: true)
+      Text(tipText)
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(theme.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
     }
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -336,6 +411,17 @@ struct SignExportSheet: View {
       RoundedRectangle(cornerRadius: 16, style: .continuous)
         .strokeBorder(theme.neural.opacity(0.24), lineWidth: 1)
     )
+  }
+
+  private var tipText: String {
+    switch format {
+    case .whatsappSticker:
+      return "WhatsApp Sticker Pack: Save any 3+ signs (e.g. 食飯, 屋企, 多謝晒) into your pack, then tap \"Add Pack to WhatsApp\" — WhatsApp imports all of them straight into your native animated sticker keyboard!"
+    case .whatsappMP4:
+      return "WhatsApp tip: Pick WhatsApp from Share, tap the \"GIF\" toggle in the top-right corner before sending, then long-press the sent GIF → Star / Add to Favorites to save it permanently in WhatsApp."
+    case .animatedGIF:
+      return "GIF tip: \"Save to Photos\" keeps the full looping animation in your Photos app, or share directly to WhatsApp, iMessage, Telegram, WeChat & AirDrop."
+    }
   }
 
   // MARK: - Actions
@@ -359,7 +445,6 @@ struct SignExportSheet: View {
 
     exportTask = Task { @MainActor in
       do {
-        // Brief yield so the sheet settles its presentation animation before capturing Metal snapshots.
         try await Task.sleep(nanoseconds: 120_000_000)
         let exported = try await vm.stageExportBridge.export(options: options) { progress in
           renderProgress = progress
@@ -373,6 +458,42 @@ struct SignExportSheet: View {
         isRendering = false
         errorMessage = error.localizedDescription
       }
+    }
+  }
+
+  private func addCurrentStickerToPack() {
+    guard let result, result.format == .whatsappSticker else { return }
+    stickerErrorMessage = nil
+    stickerStatusMessage = nil
+    do {
+      let data = try Data(contentsOf: result.fileURL)
+      let saved = try stickerStore.addSticker(
+        caption: activeCaption,
+        webpData: data,
+        durationSeconds: result.durationSeconds
+      )
+      savedToStickerPack = true
+      OpenDeafHaptics.impact(.medium)
+      if stickerStore.canSendToWhatsApp {
+        stickerStatusMessage = "Added \(saved.emoji) \(saved.caption)! Ready to add pack to WhatsApp."
+      } else {
+        let need = WhatsAppStickerPackStore.minStickersForWhatsApp - stickerStore.stickers.count
+        stickerStatusMessage = "Added \(saved.emoji) \(saved.caption)! Save \(need) more sign\(need == 1 ? "" : "s") to unlock WhatsApp Pack."
+      }
+    } catch {
+      stickerErrorMessage = error.localizedDescription
+    }
+  }
+
+  private func sendStickerPackToWhatsApp() {
+    stickerErrorMessage = nil
+    stickerStatusMessage = nil
+    do {
+      try stickerStore.sendPackToWhatsApp(packName: "OpenDeaf HKSL", publisher: "OpenDeaf")
+      OpenDeafHaptics.impact(.medium)
+      stickerStatusMessage = "Opening WhatsApp… tap Save to add your HKSL sticker pack!"
+    } catch {
+      stickerErrorMessage = error.localizedDescription
     }
   }
 
@@ -391,6 +512,102 @@ struct SignExportSheet: View {
         photosError = error.localizedDescription
       }
     }
+  }
+}
+
+// MARK: - WhatsApp Sticker Pack Tray
+
+private struct WhatsAppStickerPackTrayView: View {
+  @ObservedObject var store: WhatsAppStickerPackStore
+  @Environment(\.odTheme) private var theme
+  let onSendToWhatsApp: () -> Void
+
+  private let whatsappGreen = Color(red: 0.145, green: 0.788, blue: 0.408)
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        Label("My WhatsApp Sticker Pack", systemImage: "face.smiling.inverse")
+          .font(.system(size: 14, weight: .bold))
+          .foregroundStyle(theme.textPrimary)
+        Spacer()
+        Text("\(store.stickers.count) / 30")
+          .font(OpenDeafType.monoSmall)
+          .foregroundStyle(store.canSendToWhatsApp ? whatsappGreen : theme.textSecondary)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 3)
+          .background(Capsule().fill((store.canSendToWhatsApp ? whatsappGreen : theme.slate).opacity(0.14)))
+      }
+
+      if store.stickers.isEmpty {
+        Text("No stickers yet — tap \"Save to Pack\" above on any 3+ signs (e.g. 食飯, 屋企, 多謝晒) to create your personal animated WhatsApp sticker pack.")
+          .font(.system(size: 12.5))
+          .foregroundStyle(theme.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      } else {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 10) {
+            ForEach(store.stickers) { sticker in
+              VStack(spacing: 4) {
+                ZStack(alignment: .topTrailing) {
+                  AnimatedImagePreviewView(url: store.fileURL(for: sticker))
+                    .frame(width: 72, height: 72)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                      RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(theme.stroke, lineWidth: 1)
+                    )
+                  Button {
+                    OpenDeafHaptics.selection()
+                    store.removeSticker(id: sticker.id)
+                  } label: {
+                    Image(systemName: "xmark.circle.fill")
+                      .font(.system(size: 16))
+                      .foregroundStyle(theme.textSecondary, theme.card)
+                  }
+                  .offset(x: 5, y: -5)
+                }
+                Text("\(sticker.emoji) \(sticker.caption)")
+                  .font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(theme.textPrimary)
+                  .lineLimit(1)
+                  .frame(width: 76)
+                Text(sticker.formattedSize)
+                  .font(.system(size: 9.5, design: .monospaced))
+                  .foregroundStyle(theme.textTertiary)
+              }
+            }
+          }
+          .padding(.top, 4)
+          .padding(.horizontal, 2)
+        }
+      }
+
+      Button {
+        onSendToWhatsApp()
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "paperplane.fill")
+            .font(.system(size: 15, weight: .bold))
+          Text(
+            store.canSendToWhatsApp
+              ? "Add Pack to WhatsApp (\(store.stickers.count) stickers)"
+              : "Add to WhatsApp (Need \(max(0, 3 - store.stickers.count)) more)"
+          )
+          .font(.system(size: 15, weight: .bold))
+        }
+        .foregroundStyle(Color.white)
+        .frame(maxWidth: .infinity)
+        .frame(height: 48)
+        .background(
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(store.canSendToWhatsApp ? whatsappGreen : theme.slate.opacity(0.40))
+        )
+      }
+      .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.97, haptic: nil))
+      .disabled(!store.canSendToWhatsApp)
+    }
+    .glassCard(cornerRadius: 20, padding: 14)
   }
 }
 
@@ -450,7 +667,8 @@ private struct LoopingVideoPreviewView: UIViewRepresentable {
   }
 }
 
-private struct AnimatedGIFPreviewView: UIViewRepresentable {
+/// Decodes and plays both Animated `.gif` and Animated `.webp` cleanly via iOS ImageIO (`CGImageSource`).
+private struct AnimatedImagePreviewView: UIViewRepresentable {
   let url: URL
 
   func makeUIView(context: Context) -> UIImageView {
@@ -458,15 +676,15 @@ private struct AnimatedGIFPreviewView: UIViewRepresentable {
     view.contentMode = .scaleAspectFit
     view.clipsToBounds = true
     view.backgroundColor = .clear
-    view.image = Self.decodeAnimatedGIF(url: url)
+    view.image = Self.decodeAnimatedImage(url: url)
     return view
   }
 
   func updateUIView(_ uiView: UIImageView, context: Context) {
-    uiView.image = Self.decodeAnimatedGIF(url: url)
+    uiView.image = Self.decodeAnimatedImage(url: url)
   }
 
-  private static func decodeAnimatedGIF(url: URL) -> UIImage? {
+  private static func decodeAnimatedImage(url: URL) -> UIImage? {
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
     let count = CGImageSourceGetCount(source)
     guard count > 0 else { return nil }
@@ -476,15 +694,17 @@ private struct AnimatedGIFPreviewView: UIViewRepresentable {
     for idx in 0..<count {
       guard let cg = CGImageSourceCreateImageAtIndex(source, idx, nil) else { continue }
       images.append(UIImage(cgImage: cg))
-      if let props = CGImageSourceCopyPropertiesAtIndex(source, idx, nil) as? [CFString: Any],
-         let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any]
-      {
-        let delay = (gif[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
-          ?? (gif[kCGImagePropertyGIFDelayTime] as? Double)
-          ?? (1.0 / 15.0)
+      if let props = CGImageSourceCopyPropertiesAtIndex(source, idx, nil) as? [CFString: Any] {
+        let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        let webp = props[kCGImagePropertyWebPDictionary] as? [CFString: Any]
+        let delay = (webp?[kCGImagePropertyWebPUnclampedDelayTime] as? Double)
+          ?? (webp?[kCGImagePropertyWebPDelayTime] as? Double)
+          ?? (gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+          ?? (gif?[kCGImagePropertyGIFDelayTime] as? Double)
+          ?? (1.0 / 12.0)
         totalDuration += max(0.02, delay)
       } else {
-        totalDuration += 1.0 / 15.0
+        totalDuration += 1.0 / 12.0
       }
     }
     return UIImage.animatedImage(with: images, duration: max(0.2, totalDuration))

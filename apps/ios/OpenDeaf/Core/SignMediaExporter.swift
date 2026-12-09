@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 // MARK: - Export Format & Options
 
 public enum SignExportFormat: String, CaseIterable, Identifiable, Sendable {
+  case whatsappSticker
   case whatsappMP4
   case animatedGIF
 
@@ -16,6 +17,7 @@ public enum SignExportFormat: String, CaseIterable, Identifiable, Sendable {
 
   public var shortTitle: String {
     switch self {
+    case .whatsappSticker: return "Sticker"
     case .whatsappMP4: return "WhatsApp GIF"
     case .animatedGIF: return "GIF (.gif)"
     }
@@ -23,6 +25,7 @@ public enum SignExportFormat: String, CaseIterable, Identifiable, Sendable {
 
   public var detailSubtitle: String {
     switch self {
+    case .whatsappSticker: return "512×512 Animated WebP · Native WhatsApp Sticker Pack"
     case .whatsappMP4: return "Silent MP4 · WhatsApp GIF toggle"
     case .animatedGIF: return "Looping .gif · Photos & iMessage"
     }
@@ -30,6 +33,7 @@ public enum SignExportFormat: String, CaseIterable, Identifiable, Sendable {
 
   public var fileExtension: String {
     switch self {
+    case .whatsappSticker: return "webp"
     case .whatsappMP4: return "mp4"
     case .animatedGIF: return "gif"
     }
@@ -37,6 +41,7 @@ public enum SignExportFormat: String, CaseIterable, Identifiable, Sendable {
 
   public var fps: Int {
     switch self {
+    case .whatsappSticker: return 12
     case .whatsappMP4: return 24
     case .animatedGIF: return 15
     }
@@ -44,6 +49,7 @@ public enum SignExportFormat: String, CaseIterable, Identifiable, Sendable {
 
   public var canvasSize: CGSize {
     switch self {
+    case .whatsappSticker: return CGSize(width: 512, height: 512)
     case .whatsappMP4: return CGSize(width: 540, height: 640)
     case .animatedGIF: return CGSize(width: 480, height: 540)
     }
@@ -183,13 +189,141 @@ public enum SignExportCompositor {
       outDuration = 5.8
       effectiveRate = safeSource / outDuration
     }
-    let maxDuration = format == .animatedGIF ? 10.0 : 14.0
+    // WhatsApp animated stickers must stay <= 10.0s (<= 5.5s keeps 512x512 WebP super sharp < 500 KB).
+    if format == .whatsappSticker && outDuration > 5.5 {
+      outDuration = 5.5
+      effectiveRate = safeSource / outDuration
+    }
+    let maxDuration = format == .animatedGIF ? 10.0 : (format == .whatsappSticker ? 9.5 : 14.0)
     if outDuration > maxDuration {
       outDuration = maxDuration
       effectiveRate = safeSource / outDuration
     }
     let frameCount = min(300, max(6, Int(round(outDuration * Double(format.fps)))))
     return (frameCount, Double(frameCount) / Double(format.fps), effectiveRate)
+  }
+
+  /// Composites one captured 3D avatar snapshot into an exact 512x512 RGBA rounded WhatsApp sticker
+  /// with transparent outer corners so it floats cleanly inside WhatsApp chat bubbles.
+  public static func composeStickerFrame(
+    avatarSnapshot: CGImage,
+    caption: String,
+    includeCaption: Bool,
+    isLightSurface: Bool
+  ) -> CGImage? {
+    let size = CGSize(width: 512, height: 512)
+    let fullRect = CGRect(origin: .zero, size: size)
+    let insetRect = fullRect.insetBy(dx: 16, dy: 16)
+    let cornerRadius: CGFloat = 96
+
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1.0
+    format.opaque = false
+    let renderer = UIGraphicsImageRenderer(size: size, format: format)
+
+    let image = renderer.image { ctx in
+      let cg = ctx.cgContext
+      cg.clear(fullRect)
+
+      let clipPath = UIBezierPath(roundedRect: insetRect, cornerRadius: cornerRadius)
+      cg.saveGState()
+      clipPath.addClip()
+
+      // 1. Studio radial card surface inside the rounded sticker.
+      let bgColor = stageBackgroundColor(isLightSurface: isLightSurface)
+      bgColor.setFill()
+      cg.fill(insetRect)
+
+      let topGlow = isLightSurface
+        ? UIColor(red: 0.78, green: 0.96, blue: 0.91, alpha: 0.60)
+        : UIColor(red: 0.12, green: 0.45, blue: 0.42, alpha: 0.40)
+      if let gradient = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: [topGlow.cgColor, bgColor.withAlphaComponent(0).cgColor] as CFArray,
+        locations: [0.0, 1.0]
+      ) {
+        cg.drawRadialGradient(
+          gradient,
+          startCenter: CGPoint(x: insetRect.midX, y: insetRect.minY + insetRect.height * 0.22),
+          startRadius: 8,
+          endCenter: CGPoint(x: insetRect.midX, y: insetRect.minY + insetRect.height * 0.40),
+          endRadius: insetRect.width * 0.68,
+          options: []
+        )
+      }
+
+      // 2. Centered 3D avatar (aspect-fill inside the rounded sticker frame).
+      let srcW = CGFloat(avatarSnapshot.width)
+      let srcH = CGFloat(avatarSnapshot.height)
+      if srcW > 0 && srcH > 0 {
+        let scale = max(insetRect.width / srcW, insetRect.height / srcH)
+        let drawW = srcW * scale
+        let drawH = srcH * scale
+        let drawX = insetRect.midX - drawW * 0.5
+        let drawY = insetRect.midY - drawH * (includeCaption ? 0.53 : 0.49)
+        UIImage(cgImage: avatarSnapshot).draw(in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
+      }
+
+      // 3. Optional bottom caption only when user explicitly turns subtitle ON.
+      let trimmedCaption = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+      if includeCaption && !trimmedCaption.isEmpty {
+        let scrimH = insetRect.height * 0.26
+        let scrimRect = CGRect(
+          x: insetRect.minX,
+          y: insetRect.maxY - scrimH,
+          width: insetRect.width,
+          height: scrimH
+        )
+        let scrimSolid = isLightSurface
+          ? UIColor(red: 0.96, green: 0.99, blue: 0.985, alpha: 0.94)
+          : UIColor(red: 0.04, green: 0.07, blue: 0.11, alpha: 0.92)
+        if let scrimGrad = CGGradient(
+          colorsSpace: CGColorSpaceCreateDeviceRGB(),
+          colors: [scrimSolid.withAlphaComponent(0).cgColor, scrimSolid.cgColor] as CFArray,
+          locations: [0.0, 0.72]
+        ) {
+          cg.drawLinearGradient(
+            scrimGrad,
+            start: CGPoint(x: 0, y: scrimRect.minY),
+            end: CGPoint(x: 0, y: scrimRect.maxY),
+            options: []
+          )
+        }
+        let fontSize: CGFloat = trimmedCaption.count <= 5 ? 40 : (trimmedCaption.count <= 10 ? 32 : 25)
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        para.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [
+          .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
+          .foregroundColor: isLightSurface ? UIColor(red: 0.07, green: 0.11, blue: 0.15, alpha: 1.0) : UIColor.white,
+          .paragraphStyle: para,
+        ]
+        let maxW = insetRect.width - 40
+        let measured = (trimmedCaption as NSString).boundingRect(
+          with: CGSize(width: maxW, height: scrimH * 0.78),
+          options: [.usesLineFragmentOrigin, .usesFontLeading],
+          attributes: attrs,
+          context: nil
+        )
+        (trimmedCaption as NSString).draw(
+          with: CGRect(x: insetRect.minX + 20, y: insetRect.maxY - measured.height - 18, width: maxW, height: measured.height + 4),
+          options: [.usesLineFragmentOrigin, .usesFontLeading],
+          attributes: attrs,
+          context: nil
+        )
+      }
+
+      cg.restoreGState()
+
+      // 4. Crisp subtle sticker outline rim so it pops on both light and dark WhatsApp wallpapers.
+      let rimColor = isLightSurface
+        ? UIColor(red: 0.18, green: 0.76, blue: 0.69, alpha: 0.42)
+        : UIColor(red: 0.25, green: 0.85, blue: 0.78, alpha: 0.48)
+      rimColor.setStroke()
+      clipPath.lineWidth = 4.0
+      clipPath.stroke()
+    }
+    return image.cgImage
   }
 
   /// Composites one captured 3D avatar snapshot into a crisp export card frame with caption + badge.

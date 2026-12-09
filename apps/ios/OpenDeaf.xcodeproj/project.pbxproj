@@ -19,6 +19,7 @@
 		1BBD87B998539EB8C3F33C33 /* SignMediaExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B37A9EF18E78C7730FDDA9A /* SignMediaExporter.swift */; };
 		868415BB7F8C7B343FDFB596 /* SpeechEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AF1150278A54BF685A59849 /* SpeechEngine.swift */; };
 		EF8714A43CE00B8161C06055 /* VisionPoseRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA4CC098E6802EC84115E8AC /* VisionPoseRecorder.swift */; };
+		B45F214A6B81BF51D3103F08 /* WhatsAppStickerPack.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4BFD5F2DC46DC072903F991 /* WhatsAppStickerPack.swift */; };
 		B9F3D6AF6D13ED3A8AB0AF52 /* OpenDeafComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F3650E0C9C7E3ADD2149EB3 /* OpenDeafComponents.swift */; };
 		A3BA1084629FF5B45FE1698F /* OpenDeafTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84F57FF135B12180B7192616 /* OpenDeafTheme.swift */; };
 		61552299FA3677DB2364B2DB /* OpenDeafApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37276896E71AE3F9F8F978E8 /* OpenDeafApp.swift */; };
@@ -40,6 +41,7 @@
 		B02C8111C06EAC165734C450 /* safety-lexicon.json in Resources */ = {isa = PBXBuildFile; fileRef = 5366E224998420275B065545 /* safety-lexicon.json */; };
 		307EF3568E2200409D0701DA /* VRMKit in Frameworks */ = {isa = PBXBuildFile; productRef = 422869058A5FA4465307757C /* VRMKit */; };
 		0FFBAA909C838A378363E3D9 /* VRMRealityKit in Frameworks */ = {isa = PBXBuildFile; productRef = 20BA19769DFF77CA773992D2 /* VRMRealityKit */; };
+		93FBC65B244940D3557D204A /* libwebp in Frameworks */ = {isa = PBXBuildFile; productRef = A63291D926F96CBB3EFD2774 /* libwebp */; };
 		E2DDF29BACCB5AA45FA81F3A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3C9BA4D19A3E0A79CF49B24B /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -68,6 +70,7 @@
 		9B37A9EF18E78C7730FDDA9A /* SignMediaExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/SignMediaExporter.swift"; sourceTree = "<group>"; };
 		9AF1150278A54BF685A59849 /* SpeechEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/SpeechEngine.swift"; sourceTree = "<group>"; };
 		EA4CC098E6802EC84115E8AC /* VisionPoseRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/VisionPoseRecorder.swift"; sourceTree = "<group>"; };
+		C4BFD5F2DC46DC072903F991 /* WhatsAppStickerPack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/Core/WhatsAppStickerPack.swift"; sourceTree = "<group>"; };
 		6F3650E0C9C7E3ADD2149EB3 /* OpenDeafComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/DesignSystem/OpenDeafComponents.swift"; sourceTree = "<group>"; };
 		84F57FF135B12180B7192616 /* OpenDeafTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/DesignSystem/OpenDeafTheme.swift"; sourceTree = "<group>"; };
 		37276896E71AE3F9F8F978E8 /* OpenDeafApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpenDeaf/OpenDeafApp.swift"; sourceTree = "<group>"; };
@@ -98,6 +101,7 @@
 			files = (
 				307EF3568E2200409D0701DA /* VRMKit */,
 				0FFBAA909C838A378363E3D9 /* VRMRealityKit */,
+				93FBC65B244940D3557D204A /* libwebp */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -156,6 +160,7 @@
 				9B37A9EF18E78C7730FDDA9A /* SignMediaExporter.swift */,
 				9AF1150278A54BF685A59849 /* SpeechEngine.swift */,
 				EA4CC098E6802EC84115E8AC /* VisionPoseRecorder.swift */,
+				C4BFD5F2DC46DC072903F991 /* WhatsAppStickerPack.swift */,
 			);
 			sourceTree = "<group>";
 		};
@@ -235,6 +240,7 @@
 			packageProductDependencies = (
 				422869058A5FA4465307757C /* VRMKit */,
 				20BA19769DFF77CA773992D2 /* VRMRealityKit */,
+				A63291D926F96CBB3EFD2774 /* libwebp */,
 			);
 			productName = OpenDeaf;
 			productReference = 1E513B660586FD10DA4204D7 /* OpenDeaf.app */;
@@ -288,6 +294,7 @@
 			mainGroup = E3585FAD1AA41C8DE0C73551;
 			packageReferences = (
 				87D566BB9E9FCE7F929B1F00 /* XCRemoteSwiftPackageReference "VRMKit" */,
+				1643449351952EB5A66E016F /* XCRemoteSwiftPackageReference "libwebp-Xcode" */,
 			);
 			productRefGroup = FE09FC8ADF379301B19F0D84 /* Products */;
 			projectDirPath = "";
@@ -341,6 +348,7 @@
 				1BBD87B998539EB8C3F33C33 /* SignMediaExporter.swift */,
 				868415BB7F8C7B343FDFB596 /* SpeechEngine.swift */,
 				EF8714A43CE00B8161C06055 /* VisionPoseRecorder.swift */,
+				B45F214A6B81BF51D3103F08 /* WhatsAppStickerPack.swift */,
 				B9F3D6AF6D13ED3A8AB0AF52 /* OpenDeafComponents.swift */,
 				A3BA1084629FF5B45FE1698F /* OpenDeafTheme.swift */,
 				61552299FA3677DB2364B2DB /* OpenDeafApp.swift */,
@@ -526,6 +534,14 @@
 				minimumVersion = 0.11.0;
 			};
 		};
+		1643449351952EB5A66E016F /* XCRemoteSwiftPackageReference "libwebp-Xcode" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/SDWebImage/libwebp-Xcode.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.3.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 /* Begin XCSwiftPackageProductDependency section */
 		422869058A5FA4465307757C /* VRMKit */ = {
@@ -537,6 +553,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 87D566BB9E9FCE7F929B1F00 /* XCRemoteSwiftPackageReference "VRMKit" */;
 			productName = VRMRealityKit;
+		};
+		A63291D926F96CBB3EFD2774 /* libwebp */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 1643449351952EB5A66E016F /* XCRemoteSwiftPackageReference "libwebp-Xcode" */;
+			productName = libwebp;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
