@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -125,6 +126,12 @@ def estimate_readable_clause_frames(
     return max(min_frames, min(max_frames, est))
 
 
+def _default_smoother() -> CausalLieOneEuroFilter:
+    if os.getenv("OPENDEAF_V3_CALM_BODY_SMOOTH", "").strip().lower() in {"1", "true", "yes"}:
+        return CausalLieOneEuroFilter.calm_signing()
+    return CausalLieOneEuroFilter()
+
+
 def retime_and_smooth_clause(
     root_xyz: torch.Tensor,
     rot6d: torch.Tensor,
@@ -160,7 +167,7 @@ def retime_and_smooth_clause(
         face = face.expand(target_frames, -1).clone()
 
     if smooth_sigma > 0:
-        mats, root, face = CausalLieOneEuroFilter().filter_sequence(mats, root, face)
+        mats, root, face = _default_smoother().filter_sequence(mats, root, face)
 
     return root, matrix_to_rot6d(mats), face
 
@@ -392,7 +399,7 @@ class OpenSignV3Engine:
         else:
             generator.manual_seed(seed)
         cache = HistoryKVCache(window_frames=window_frames)
-        smoother = CausalLieOneEuroFilter()
+        smoother = _default_smoother()
         latent_history = id_history = None
         offset = chunk_id = 0
         for clause, last in _stream_clauses(text, plan):

@@ -1211,6 +1211,13 @@ class CausalLieOneEuroFilter:
         beta_oe: float = 11.0,
         f_d: float = 3.0,
         fps: float = float(CANONICAL_FPS),
+        *,
+        bone_f_min: Sequence[float] | None = None,
+        bone_beta_oe: Sequence[float] | None = None,
+        root_f_min: float | None = None,
+        root_beta_oe: float | None = None,
+        face_f_min: float | None = None,
+        face_beta_oe: float | None = None,
     ) -> None:
         if f_min <= 0.0 or beta_oe < 0.0 or f_d <= 0.0 or fps <= 0.0:
             raise ValueError("Expected positive f_min, f_d, fps and nonnegative beta_oe")
@@ -1218,6 +1225,12 @@ class CausalLieOneEuroFilter:
         self.beta_oe = float(beta_oe)
         self.f_d = float(f_d)
         self.default_dt = 1.0 / float(fps)
+        self.bone_f_min = None if bone_f_min is None else tuple(float(v) for v in bone_f_min)
+        self.bone_beta_oe = None if bone_beta_oe is None else tuple(float(v) for v in bone_beta_oe)
+        self.root_f_min = self.f_min if root_f_min is None else float(root_f_min)
+        self.root_beta_oe = self.beta_oe if root_beta_oe is None else float(root_beta_oe)
+        self.face_f_min = self.f_min if face_f_min is None else float(face_f_min)
+        self.face_beta_oe = self.beta_oe if face_beta_oe is None else float(face_beta_oe)
 
         self._generation: int | None = None
         self._r_prev: torch.Tensor | None = None
@@ -1226,6 +1239,39 @@ class CausalLieOneEuroFilter:
         self._droot_prev: torch.Tensor | None = None
         self._face_prev: torch.Tensor | None = None
         self._dface_prev: torch.Tensor | None = None
+
+    @classmethod
+    def calm_signing(cls, fps: float = float(CANONICAL_FPS)) -> "CausalLieOneEuroFilter":
+        """Zoned anti-shake filter: rock-steady torso/head/hips, smooth arms, crisp fingers."""
+        f_min_j = [2.8] * NUM_BONES
+        beta_j = [3.2] * NUM_BONES
+        # Hips, spine, chest, upperChest, neck, head (0..5)
+        for i in range(0, 6):
+            f_min_j[i], beta_j[i] = 1.1, 0.8
+        # Shoulders (6, 10)
+        for i in (6, 10):
+            f_min_j[i], beta_j[i] = 1.4, 1.2
+        # Upper/lower arms & wrists (7..9, 11..13)
+        for i in (7, 8, 9, 11, 12, 13):
+            f_min_j[i], beta_j[i] = 2.0, 2.2
+        # Legs & feet (14..21)
+        for i in range(14, 22):
+            f_min_j[i], beta_j[i] = 0.8, 0.5
+        # Eyes & jaw (22..24)
+        for i in (22, 23, 24):
+            f_min_j[i], beta_j[i] = 2.2, 2.0
+        return cls(
+            f_min=2.8,
+            beta_oe=3.2,
+            f_d=2.5,
+            fps=fps,
+            bone_f_min=f_min_j,
+            bone_beta_oe=beta_j,
+            root_f_min=0.9,
+            root_beta_oe=0.6,
+            face_f_min=2.2,
+            face_beta_oe=2.0,
+        )
 
     def reset(self, generation: int | None = None) -> None:
         """Clear filter state (call on discontinuity, seek, or generation change)."""
@@ -1243,13 +1289,16 @@ class CausalLieOneEuroFilter:
         x_prev: torch.Tensor | None,
         dx_prev: torch.Tensor | None,
         dt: float,
+        *,
+        f_min: float | None = None,
+        beta_oe: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if x_prev is None or dx_prev is None or x_prev.shape != x_raw.shape:
             return x_raw.clone(), torch.zeros_like(x_raw)
         alpha_d = float(_one_euro_alpha(self.f_d, dt))
         dx_raw = (x_raw - x_prev) / dt
         dx_hat = alpha_d * dx_raw + (1.0 - alpha_d) * dx_prev
-        f_c = self.f_min + self.beta_oe * dx_hat.abs()
+        f_c = (self.f_min if f_min is None else f_min) + (self.beta_oe if beta_oe is None else beta_oe) * dx_hat.abs()
         alpha = _one_euro_alpha(f_c, dt)
         x_filt = x_prev + alpha * (x_raw - x_prev)
         return x_filt, dx_hat
@@ -1295,7 +1344,15 @@ class CausalLieOneEuroFilter:
                 alpha_d = float(_one_euro_alpha(self.f_d, step_dt))
                 omega_hat = alpha_d * omega_raw + (1.0 - alpha_d) * omega_prev
                 speed = torch.linalg.vector_norm(omega_hat, dim=-1, keepdim=True)
-                f_c = self.f_min + self.beta_oe * speed
+                if self.bone_f_min is not None and len(self.bone_f_min) == R_raw.shape[-3]:
+                    f_min_t = torch.tensor(self.bone_f_min, device=R_raw.device, dtype=work_dtype).unsqueeze(-1)
+                else:
+                    f_min_t = self.f_min
+                if self.bone_beta_oe is not None and len(self.bone_beta_oe) == R_raw.shape[-3]:
+                    beta_t = torch.tensor(self.bone_beta_oe, device=R_raw.device, dtype=work_dtype).unsqueeze(-1)
+                else:
+                    beta_t = self.beta_oe
+                f_c = f_min_t + beta_t * speed
                 alpha_t = _one_euro_alpha(f_c, step_dt)
                 R_filt = torch.matmul(R_prev, so3_exp(alpha_t * delta))
                 # Re-orthonormalize via exact 6D rebuild so multi-thousand-frame drift stays < 1e-6
@@ -1312,6 +1369,8 @@ class CausalLieOneEuroFilter:
                     None if self._root_prev is None else self._root_prev.to(device=root.device, dtype=work_dtype),
                     None if self._droot_prev is None else self._droot_prev.to(device=root.device, dtype=work_dtype),
                     step_dt,
+                    f_min=self.root_f_min,
+                    beta_oe=self.root_beta_oe,
                 )
                 self._root_prev = rf.detach().clone()
                 self._droot_prev = drf.detach().clone()
@@ -1324,6 +1383,8 @@ class CausalLieOneEuroFilter:
                     None if self._face_prev is None else self._face_prev.to(device=face.device, dtype=work_dtype),
                     None if self._dface_prev is None else self._dface_prev.to(device=face.device, dtype=work_dtype),
                     step_dt,
+                    f_min=self.face_f_min,
+                    beta_oe=self.face_beta_oe,
                 )
                 self._face_prev = ff.detach().clone()
                 self._dface_prev = dff.detach().clone()
