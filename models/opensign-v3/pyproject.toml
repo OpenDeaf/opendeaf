@@ -9,6 +9,8 @@ description = "OpenDeaf v3.1 (OpenSign-World): Differentiable 55-bone FK, physic
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 dependencies = [
+    "jieba==0.42.1",
+    "opencc-purepy==1.5.3",
     "torch>=2.4.0",
     "pyyaml>=6.0.2",
     "safetensors>=0.4.5",

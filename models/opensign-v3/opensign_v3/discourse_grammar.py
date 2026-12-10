@@ -38,7 +38,7 @@ from .clause_compiler import modal_classes, source_negations
 
 LocusSlot = Literal["NONE", "SIGNER", "ADDRESSEE", "LOC_L", "LOC_R", "LOC_FAR_L", "LOC_FAR_R"]
 DiscourseRelation = Literal["NONE", "CONTRAST", "CONDITION", "CAUSE", "RESULT", "BEFORE", "SEQUENCE", "PURPOSE"]
-ModalPolarity = Literal["affirmative", "negative", "neg_modal", "prohibitive", "not_yet"]
+ModalPolarity = Literal["affirmative", "negative", "neg_modal", "prohibitive", "not_yet", "unresolved"]
 
 NMM_TOPIC_BROW_RAISE = "hksl_topic_brow_raise"
 
@@ -196,6 +196,8 @@ class ClauseSpatialDirective:
 def detect_modal_polarity(clause_text: str, base_polarity: str) -> ModalPolarity:
     """Refine coarse polarity into HKSL's 5-way modal/aspect distinction."""
     t = clause_text.strip()
+    if base_polarity == "unresolved":
+        return "unresolved"
     if base_polarity == "affirmative":
         return "affirmative"
     if base_polarity == "neg_modal":

@@ -32,8 +32,9 @@ import re
 from typing import Any, Literal, Mapping, Sequence
 
 from .hksl_numerals import QuantityObligation, extract_numeral_obligations
+from .modal_boundaries import ModalBoundaries, modal_boundaries
 
-Polarity = Literal["affirmative", "negative", "neg_modal"]
+Polarity = Literal["affirmative", "negative", "neg_modal", "unresolved"]
 QuestionType = Literal["none", "polar", "wh"]
 
 # Authentic HKSL NMM cue tags grounded in Sze (Lingua 2022) & Tang (CUHK 2006/2015)
@@ -267,10 +268,7 @@ _MODAL_PATTERN = "|".join(sorted(_MODAL_CLASS, key=len, reverse=True))
 _A_NOT_A_RE = re.compile(r"([\u4e00-\u9fff])(?:唔|不)\1|係咪|係唔係|有冇|有沒有|是不是")
 _NON_OPERATOR_WORD_RE = re.compile(
     "|".join(re.escape(word) for word in sorted(NON_NEGATIVE_IDIOMS, key=len, reverse=True))
-    + "|" + _A_NOT_A_RE.pattern + "|"
-    r"[特區区分類类級级性個个告離离識识辨鑑鉴判差訣诀永臨临組组國国][別别]"
-    r"|[別别][人個个的種种處处名稱称墅扭字離离樣样緻致]"
-    r"|(?<=唔)使用|(?<=不)可能"
+    + "|" + _A_NOT_A_RE.pattern
 )
 _NEG_LEX_RE = re.compile(_MODAL_PATTERN + r"|唔係|唔會|唔得|唔知|唔識|唔明|唔|冇|沒有|没有|未|不是|不會|不")
 _WH_RE = re.compile(r"點解|為什麼|點樣|怎樣|邊個|誰|邊度|哪裡|幾時|何時|幾點|幾多|多少|乜嘢|咩|什麼|甚麼")
@@ -365,15 +363,22 @@ class CompiledUtterance:
     grammar_meta: dict[str, Any] = field(default_factory=dict)
 
 
-def clean_non_negative_idioms(text: str) -> str:
-    """Mask idioms and A-not-A forms without changing source character offsets."""
-    def mask(m: re.Match[str]) -> str:
-        return " " * len(m.group())
-
-    s = _NON_OPERATOR_WORD_RE.sub(mask, text)
+def _source_words(text: str) -> tuple[str, ModalBoundaries]:
+    """Use identical source spans for operator detection and sign lookup."""
+    idioms = tuple(m.span() for m in _NON_OPERATOR_WORD_RE.finditer(text))
+    chars = list(text)
+    for a, b in idioms:
+        chars[a:b] = " " * (b - a)
+    boundaries = modal_boundaries("".join(chars))
+    for a, b in boundaries.lexical:
+        chars[a:b] = " " * (b - a)
     # Clause-final 未呀/未？ is a polar completion question ("have you yet?"), not declarative negation
-    s = re.sub(r"未[呀啊呢啦]?(?=$|[?？!！。，,\s])", mask, s)
-    return s
+    masked = re.sub(r"未[呀啊呢啦]?(?=$|[?？!！。，,\s])", lambda m: " " * len(m[0]), "".join(chars))
+    return masked, ModalBoundaries(idioms + boundaries.lexical, boundaries.unresolved)
+
+
+def clean_non_negative_idioms(text: str) -> str:
+    return _source_words(text)[0]
 
 
 def modal_classes(negation_ops: Sequence[str]) -> tuple[str, ...]:
@@ -447,12 +452,17 @@ def build_source_ledger(
     clauses = split_cantonese_clauses(text)
     ledgers: list[SourceClauseLedger] = []
     for idx, (c_start, c_end, c_text) in enumerate(clauses):
-        neg_matches = tuple(m.group() for m in source_negations(c_text))
+        masked, boundaries = _source_words(c_text)
+        neg_matches = tuple(m.group() for m in _NEG_LEX_RE.finditer(masked)
+                            if m.start() not in boundaries.unresolved)
         modalities = modal_classes(neg_matches)
         is_prohibitive = "prohibitive" in modalities
 
-        if "neg_modal" in modalities and not is_prohibitive:
-            polarity: Polarity = "neg_modal"
+        if boundaries.unresolved:
+            polarity: Polarity = "unresolved"
+            is_prohibitive = False
+        elif "neg_modal" in modalities and not is_prohibitive:
+            polarity = "neg_modal"
         elif neg_matches:
             polarity = "negative"
         else:
@@ -615,6 +625,12 @@ def compile_hksl_utterance(
 
     for ledger, spatial in zip(ledgers, spatial_directives):
         c_text = ledger.text
+        if ledger.polarity == "unresolved":
+            token = CompiledToken(c_text, c_text, None, None, None, "oov")
+            compiled_clauses.append(CompiledClause(
+                ledger, (token,), c_text, (), "unresolved", 0, (c_text,),
+            ))
+            continue
         # Authentic HKSL Figure-Ground spatial ordering (Tang 2015): Ground before Figure!
         if spatial.figure_ground_reordered and spatial.gloss_override:
             raw_tokens = [resolve_single_gloss(g, g, "compound") for g in spatial.gloss_override]
@@ -643,10 +659,11 @@ def compile_hksl_utterance(
         }
         # Keep source operators intact even if a longer bank label spans the boundary,
         # or if the bank has only a prohibitive sign for an optional instruction.
-        lexical_words = {m.start(): m for m in _NON_OPERATOR_WORD_RE.finditer(c_text)}
-        word_interiors = {j for m in lexical_words.values() for j in range(m.start() + 1, m.end())}
+        masked, boundaries = _source_words(c_text)
+        lexical_words = dict(boundaries.lexical)
+        word_interiors = {j for a, b in lexical_words.items() for j in range(a + 1, b)}
         operator_spans = {
-            m.start(): m for m in source_negations(c_text)
+            m.start(): m for m in _NEG_LEX_RE.finditer(masked)
             if m.group() in _MODAL_CLASS or m.end() in lexical_words
         }
 
@@ -740,9 +757,10 @@ def compile_hksl_utterance(
 
             if i in lexical_words:
                 flush_oov()
-                word = lexical_words[i]
-                raw_tokens.append(resolve_single_gloss(word.group(), word.group(), "oov", allow_semantic=False))
-                i = word.end()
+                end = lexical_words[i]
+                word = c_text[i:end]
+                raw_tokens.append(resolve_single_gloss(word, word, "oov", allow_semantic=False))
+                i = end
                 continue
 
             # 4. Filler particle vs OOV character accumulation
@@ -852,6 +870,10 @@ def verify_compiled_utterance(
 
     # 1. THM-POL-1: Bidirectional scoped polarity equality
     for c in clauses:
+        if c.ledger.polarity == "unresolved":
+            pol_ok = False
+            violations.append(f"clause[{c.ledger.clause_index}] unresolved source operator boundary")
+            continue
         if c.polarity != c.ledger.polarity:
             pol_ok = False
             violations.append(
@@ -877,6 +899,12 @@ def verify_compiled_utterance(
         elif expected and getattr(c.spatial, "modal_polarity", None) != expected[0]:
             pol_ok = False
             violations.append(f"clause[{c.ledger.clause_index}] spatial directive lost source modality")
+        elif not expected and getattr(c.spatial, "modal_polarity", None) in ("prohibitive", "neg_modal"):
+            pol_ok = False
+            violations.append(f"clause[{c.ledger.clause_index}] spatial directive invented source modality")
+        if c.ledger.polarity == "affirmative" and NMM_NEG_BACKWARD_TILT in c.nmm_cues:
+            pol_ok = False
+            violations.append(f"clause[{c.ledger.clause_index}] negative facial cue on affirmative source")
 
     # 2. THM-TEMP-1: Monotonic cross-clause temporal order
     prev_end = -1
