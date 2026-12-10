@@ -490,6 +490,14 @@ class HKSLLexiconBank:
         self.latent_dim = int(latent_dim)
         self.metadata = dict(metadata or {})
         self._max_key_len = max((len(k) for k in self.entries), default=0)
+        self.semantic_retriever: Any | None = None
+
+    def attach_semantic_retriever(self, retriever: Any | None) -> None:
+        self.semantic_retriever = retriever
+
+    def attach_semantic_encoder(self, encoder: Any | None) -> None:
+        if self.semantic_retriever is not None and encoder is not None:
+            self.semantic_retriever.attach_encoder(encoder)
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -510,18 +518,30 @@ class HKSLLexiconBank:
                 cid: z.to(torch.float16).contiguous() for cid, z in self.latents_by_clip.items()
             },
         }
+        if self.semantic_retriever is not None and hasattr(self.semantic_retriever, "to_state_dict"):
+            payload["semantic_index"] = self.semantic_retriever.to_state_dict()
         torch.save(payload, out)
         return out
 
     @classmethod
     def load(cls, path: str | Path) -> "HKSLLexiconBank":
-        payload = torch.load(Path(path), map_location="cpu", weights_only=False)
-        return cls(
+        src = Path(path)
+        payload = torch.load(src, map_location="cpu", weights_only=False)
+        bank = cls(
             entries=payload["entries"],
             latents_by_clip=payload["latents_by_clip"],
             latent_dim=int(payload["latent_dim"]),
             metadata=payload.get("metadata") or {},
         )
+        sem_state = payload.get("semantic_index")
+        if sem_state is None:
+            sidecar = src.with_suffix(".semantic_index.pt")
+            if sidecar.is_file():
+                sem_state = torch.load(sidecar, map_location="cpu", weights_only=False)
+        if sem_state is not None:
+            from .semantic_retriever import QwenSemanticRetriever
+            bank.semantic_retriever = QwenSemanticRetriever.from_state_dict(sem_state)
+        return bank
 
     def _lookup_key(self, token: str) -> tuple[str, dict[str, Any]] | None:
         norm = _normalize_key(token)
@@ -747,10 +767,11 @@ class HKSLLexiconBank:
             return None
         from .clause_compiler import compile_hksl_utterance
 
+        effective_retriever = self.semantic_retriever if semantic_retriever is None else semantic_retriever
         compiled = compile_hksl_utterance(
             text,
             self,
-            semantic_retriever=semantic_retriever,
+            semantic_retriever=effective_retriever,
             two_digit_style=two_digit_style,  # type: ignore[arg-type]
             reorder_hksl=reorder_hksl,
         )

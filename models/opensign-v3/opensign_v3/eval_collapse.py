@@ -234,7 +234,9 @@ def evaluate_caption_intervention(
                 valid_frames = torch.arange(true[0].shape[1], device=device) < duration[:, None]
                 hand_tips = [15, 16, 17, 18, 19, 35, 36, 37, 38, 39]
                 deltas = {
-                    "locus": (true[0] - swapped[0])[..., [LEFT_HAND_IDX, RIGHT_HAND_IDX], 0].abs() * 1000,
+                    # Full 3D Euclidean locus displacement (X, Y, Z) so vertical forehead/chin/chest
+                    # and depth contrasts are faithfully measured (fixes prior X-axis-only blind spot).
+                    "locus": (true[0] - swapped[0])[..., [LEFT_HAND_IDX, RIGHT_HAND_IDX], :].norm(dim=-1) * 1000,
                     "tip": (true[1] - swapped[1])[..., hand_tips, :].norm(dim=-1) * 1000,
                     "nmm": (true_motion.face_weights - foil_motion.face_weights).abs(),
                 }

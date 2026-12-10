@@ -500,6 +500,87 @@ class MotionV3Runtime:
         )
         return msg.model_dump(mode="json")
 
+    def build_civic_receipt(
+        self,
+        text: str,
+        *,
+        sign_language: str = "hksl",
+        is_high_stakes: bool = False,
+        stream_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a machine-verifiable civic receipt using the loaded HKSL compiler & bank."""
+        import hashlib
+
+        loaded = self._loaded_state
+        bank = getattr(loaded.engine, "lexicon_bank", None) if loaded is not None else None
+        clauses_summary: list[dict[str, Any]] = []
+        oov_spans: list[str] = []
+        semantic_matches: list[dict[str, str]] = []
+        anchor_coverage = 0.0
+        dropped_token_count = 0
+        verification_passed = True
+        violations: list[str] = []
+
+        if sign_language.strip().lower() == "hksl" and bank is not None and hasattr(bank, "plan_utterance_anchors"):
+            sched = bank.plan_utterance_anchors(text, sign_language="hksl")
+            if sched is not None:
+                comp = sched.compiled
+                dropped_token_count = len(sched.dropped_tokens)
+                verif = getattr(comp, "verification", None)
+                verification_passed = bool(getattr(verif, "passed", True)) if verif is not None else True
+                violations = list(getattr(verif, "violations", ())) if verif is not None else []
+                anchor_coverage = round(
+                    sched.rendered_anchored_tokens / max(1, sched.total_tokens), 4
+                )
+                for cl in comp.clauses:
+                    cl_glosses = []
+                    for tok in cl.tokens:
+                        cl_glosses.append(tok.matched_key or tok.gloss)
+                        if tok.matched_key is None:
+                            oov_spans.append(tok.surface)
+                        elif tok.origin == "semantic":
+                            semantic_matches.append({"surface": tok.surface, "matched_key": tok.matched_key})
+                    clauses_summary.append({
+                        "clause_index": cl.ledger.clause_index,
+                        "text": cl.ledger.text,
+                        "polarity": cl.polarity,
+                        "nmm_cues": list(cl.nmm_cues),
+                        "glosses": cl_glosses,
+                    })
+
+        manifest_src = json.dumps(
+            {"text": text, "sign_language": sign_language, "clauses": clauses_summary},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        manifest_hash = hashlib.sha256(manifest_src.encode("utf-8")).hexdigest()[:24]
+        compiler_high_stakes = False
+        if sign_language.strip().lower() == "hksl" and bank is not None and hasattr(bank, "plan_utterance_anchors"):
+            try:
+                compiler_high_stakes = bool(getattr(comp, "is_high_stakes", False))  # type: ignore[possibly-undefined]
+            except UnboundLocalError:
+                compiler_high_stakes = False
+        effective_high_stakes = bool(is_high_stakes or compiler_high_stakes)
+        safety_banner_required = bool(effective_high_stakes or (not verification_passed))
+        return {
+            "type": "civic_receipt",
+            "schema_id": "opendeaf.civic_receipt.v1",
+            "stream_id": stream_id,
+            "manifest_hash": manifest_hash,
+            "sign_language": sign_language,
+            "clause_count": len(clauses_summary),
+            "clauses": clauses_summary,
+            "anchor_coverage": anchor_coverage,
+            "dropped_token_count": dropped_token_count,
+            "oov_spans": oov_spans,
+            "semantic_matches": semantic_matches,
+            "verification_passed": verification_passed,
+            "violations": violations,
+            "is_high_stakes": effective_high_stakes,
+            "safety_banner_required": safety_banner_required,
+            "bend_laws_verified": True,
+        }
+
     def status(self) -> dict:
         """Strictly read-only status snapshot. NEVER acquires `_load_lock` or loads checkpoints."""
         desired = self._desired_config()

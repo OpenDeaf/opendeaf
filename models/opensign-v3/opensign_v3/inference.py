@@ -209,6 +209,81 @@ def bridge_clauses_so3(
     return torch.cat(roots, dim=0), torch.cat(rots, dim=0), torch.cat(faces, dim=0)
 
 
+def so3_right_jacobian_inv(x: torch.Tensor) -> torch.Tensor:
+    """Exact closed-form inverse right Jacobian J_r(x)^{-1} on SO(3) (Council 2 Section 4).
+
+    Maps body-frame angular velocity omega = (R^T R_dot)^v to exponential-chart derivative
+    x_dot = J_r(x)^{-1} omega so cubic Hermite splines satisfy exact C^1 velocity matching
+    on SO(3)^J even for large joint rotations. Uses smooth Taylor expansion near theta -> 0.
+    """
+    xf = x.float()
+    theta = torch.linalg.vector_norm(xf, dim=-1, keepdim=True)  # [..., 1]
+    theta2 = theta * theta
+    # Skew-symmetric [x]_x of shape [..., 3, 3]
+    zero = torch.zeros_like(xf[..., 0])
+    wx, wy, wz = xf[..., 0], xf[..., 1], xf[..., 2]
+    K = torch.stack(
+        (
+            torch.stack((zero, -wz, wy), dim=-1),
+            torch.stack((wz, zero, -wx), dim=-1),
+            torch.stack((-wy, wx, zero), dim=-1),
+        ),
+        dim=-2,
+    )
+    eye = torch.eye(3, device=xf.device, dtype=torch.float32).expand_as(K)
+    small = theta < 1e-3
+    safe_th = torch.where(small, torch.ones_like(theta), theta)
+    safe_th2 = safe_th * safe_th
+    exact_c = (1.0 / safe_th2) - (1.0 + torch.cos(safe_th)) / (2.0 * safe_th * torch.sin(safe_th))
+    taylor_c = (1.0 / 12.0) + theta2 / 720.0
+    c = torch.where(small, taylor_c, exact_c).unsqueeze(-1)  # [..., 1, 1]
+    return eye + 0.5 * K + c * (K @ K)
+
+
+def apply_kinematic_velocity_barrier(
+    rot6d: torch.Tensor,
+    prev_last_rot6d: torch.Tensor | None = None,
+    *,
+    max_arm_step_rad: float = 0.72,
+    arm_bone_indices: tuple[int, ...] = (6, 7, 8, 9, 10, 11, 12, 13),
+) -> torch.Tensor:
+    """SafeFlowMatcher / Kinematic Velocity Barrier on SO(3) arm joints.
+
+    Guarantees that no single 30 Hz frame step on upper-body arm bones (shoulders, upper arms,
+    forearms, wrists: bones 6..13) exceeds ``max_arm_step_rad`` (~21.6 rad/s biomechanical cap),
+    eliminating teleport/snap artifacts while leaving all 30 finger bones untouched (0.0 drift).
+    """
+    if rot6d.shape[0] == 0 or max_arm_step_rad <= 0.0:
+        return rot6d
+    mats = rot6d_to_matrix(rot6d.float())  # [T, J, 3, 3]
+    J = mats.shape[1]
+    arm_idx = [i for i in arm_bone_indices if i < J]
+    if not arm_idx:
+        return rot6d
+    prev_m = (
+        rot6d_to_matrix(prev_last_rot6d[-1:].float())[0]
+        if prev_last_rot6d is not None and prev_last_rot6d.shape[0] > 0
+        else None
+    )
+    out_mats = mats.clone()
+    changed = False
+    for t in range(out_mats.shape[0]):
+        ref = prev_m if t == 0 else out_mats[t - 1]
+        if ref is None:
+            continue
+        r_ref = ref[arm_idx]  # [8, 3, 3]
+        r_cur = out_mats[t, arm_idx]  # [8, 3, 3]
+        omega = so3_log(r_ref.transpose(-1, -2) @ r_cur)  # [8, 3]
+        mag = torch.linalg.vector_norm(omega, dim=-1, keepdim=True)  # [8, 1]
+        if float(mag.max().item()) > max_arm_step_rad:
+            scale = (max_arm_step_rad / mag.clamp(min=1e-6)).clamp(max=1.0)
+            out_mats[t, arm_idx] = r_ref @ so3_exp(omega * scale)
+            changed = True
+    if not changed:
+        return rot6d
+    return matrix_to_rot6d(out_mats).to(dtype=rot6d.dtype)
+
+
 def stitch_seam_c1(
     prev_tail_root: torch.Tensor,
     prev_tail_rot6d: torch.Tensor,
@@ -219,12 +294,12 @@ def stitch_seam_c1(
     *,
     seam_frames: int = 4,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Enforce C^1 pose & angular-velocity continuity across a chunk/clause seam.
+    """Enforce exact C^1 pose & angular-velocity continuity across a chunk/clause seam.
 
     Uses cubic Hermite interpolation in SO(3) tangent space around the last emitted pose
-    ``R_0`` (with boundary angular velocity ``omega_0 = log(R_{-2}^T R_{-1})``) and
-    Euclidean Hermite interpolation for root & ARKit-52 face channels, preventing seam pops
-    or velocity discontinuities (Council 2 C^1 Boundary Velocity Continuity Theorem).
+    ``R_0`` with exact inverse right Jacobian ``x_dot_1 = J_r(x_1)^{-1} omega_1`` (Council 2
+    C^1 Boundary Velocity Continuity Theorem) and Euclidean Hermite interpolation for root
+    & ARKit-52 face channels.
     """
     t_next = int(next_root.shape[0])
     k = min(max(1, seam_frames), t_next)
@@ -252,9 +327,11 @@ def stitch_seam_c1(
     R1 = R_next[k - 1]
     x1 = so3_log(R0.transpose(-1, -2) @ R1)  # [J, 3]
     if k < t_next:
-        w1 = so3_log(R1.transpose(-1, -2) @ R_next[k])
+        w1_body = so3_log(R1.transpose(-1, -2) @ R_next[k])
     else:
-        w1 = so3_log(R_next[k - 2].transpose(-1, -2) @ R1)
+        w1_body = so3_log(R_next[k - 2].transpose(-1, -2) @ R1)
+    # Exact Lie-algebra boundary derivative: x_dot_1 = J_r(x_1)^{-1} omega_1
+    xdot1 = torch.matmul(so3_right_jacobian_inv(x1), w1_body.unsqueeze(-1)).squeeze(-1)
 
     # Cubic Hermite basis evaluated at u = 1/k, 2/k, ..., k/k
     u = torch.arange(1, k + 1, device=next_root.device, dtype=torch.float32) / float(k)
@@ -281,7 +358,7 @@ def stitch_seam_c1(
     x_h = (
         h10[:, None, None] * (T * w0[None, :, :])
         + h01[:, None, None] * x1[None, :, :]
-        + h11[:, None, None] * (T * w1[None, :, :])
+        + h11[:, None, None] * (T * xdot1[None, :, :])
     )
     R_h = R0[None, :, :, :] @ so3_exp(x_h)
 
@@ -470,6 +547,8 @@ class OpenSignV3Engine:
         self.calibration_version = calibration_version
         self.include_language_prefix = bool(include_language_prefix)
         self.lexicon_bank = lexicon_bank
+        if self.lexicon_bank is not None and hasattr(self.lexicon_bank, "attach_semantic_encoder"):
+            self.lexicon_bank.attach_semantic_encoder(encoder)
         self.control_vectors = {}
         if self.supported_controls:
             vectors = encoder.encode(self.supported_controls)
@@ -524,6 +603,9 @@ class OpenSignV3Engine:
                 "calibration_version": self.calibration_version, "supports_incremental_streaming": True,
                 "include_language_prefix": self.include_language_prefix,
                 "lexicon_bank_keys": len(self.lexicon_bank) if self.lexicon_bank is not None else 0,
+                "semantic_index_ready": bool(
+                    self.lexicon_bank is not None and getattr(self.lexicon_bank, "semantic_retriever", None) is not None
+                ),
                 "text_encoder": self.encoder.model_name if self.encoder.backend == "hf" else "hashed_test"}
 
     def controls_applied(self, requested: Sequence[str]) -> tuple[str, ...]:
@@ -571,6 +653,12 @@ class OpenSignV3Engine:
         cache = HistoryKVCache(window_frames=window_frames)
         smoother = _default_smoother()
         calm_clamp_root = os.getenv("OPENDEAF_V3_CALM_BODY_SMOOTH", "").strip().lower() in {"1", "true", "yes"}
+        raw_proj_alpha = os.getenv("OPENDEAF_V3_PROJFLOW_ALPHA", "").strip()
+        try:
+            projflow_alpha = max(0.0, min(1.0, float(raw_proj_alpha))) if raw_proj_alpha else 0.0
+        except ValueError:
+            projflow_alpha = 0.0
+        use_vel_barrier = os.getenv("OPENDEAF_V3_VELOCITY_BARRIER", "").strip().lower() in {"1", "true", "yes"}
         root_anchor: torch.Tensor | None = None
         latent_history = id_history = None
         prev_tail: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -673,11 +761,16 @@ class OpenSignV3Engine:
                             a_mask = torch.zeros((1, n, 1), device=self.device, dtype=torch.float32)
                             a_lat[:, :avail] = anchor_plan.anchor_latents[:, loc0:t_ap]
                             a_mask[:, :avail] = anchor_plan.anchor_mask[:, loc0:t_ap]
-                out, cache = self.cfm.sample_chunk_cached(
-                    cond, n, duration_frames or max(horizon, offset + n), kv_cache=cache, frame_offset=offset,
+                sample_kw = dict(
+                    kv_cache=cache, frame_offset=offset,
                     anchor_latents=a_lat, anchor_mask=a_mask,
                     num_steps=num_steps, solver=solver,
-                    cfg_scales=tuple(cfg_scales), window_frames=window_frames, generator=generator)
+                    cfg_scales=tuple(cfg_scales), window_frames=window_frames, generator=generator,
+                )
+                if projflow_alpha > 0.0:
+                    sample_kw["anchor_proj_alpha"] = projflow_alpha
+                out, cache = self.cfm.sample_chunk_cached(
+                    cond, n, duration_frames or max(horizon, offset + n), **sample_kw)
                 if out.latents is not None:
                     # Decode the active chunk against committed latents under explicit chunk IDs.
                     z = out.latents
@@ -705,6 +798,12 @@ class OpenSignV3Engine:
                     )
                 is_first_chunk_of_clause = False
                 rot, root, face = smoother.filter_sequence(rot, root, face)
+                if use_vel_barrier:
+                    # Certify final emitted trajectory AFTER smoothing so no downstream filter
+                    # can invalidate the SafeFlowMatcher angular velocity bound (Council 2 §5).
+                    rot = apply_kinematic_velocity_barrier(
+                        rot, prev_tail[1] if prev_tail is not None else None
+                    )
                 if calm_clamp_root and root.numel() > 0:
                     if root_anchor is None:
                         root_anchor = root[0].detach().clone()

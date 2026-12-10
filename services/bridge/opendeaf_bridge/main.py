@@ -730,6 +730,29 @@ def motion_v3_sample_provenance(name: str):
         raise HTTPException(404, "OD3M sample not found.") from exc
 
 
+class CivicVerifyRequest(BaseModel):
+    text: Text
+    sign_language: Code = "hksl"
+    is_high_stakes: bool = False
+
+
+@app.post("/api/v3/civic/verify")
+def motion_v3_civic_verify(req: CivicVerifyRequest):
+    elig = evaluate_neural_slg_eligibility(
+        req.text,
+        sign_language=req.sign_language,
+        supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
+        force_high_stakes=req.is_high_stakes,
+    )
+    receipt = motion_v3_runtime.build_civic_receipt(
+        req.text,
+        sign_language=req.sign_language,
+        is_high_stakes=bool(elig.get("is_high_stakes", False) or req.is_high_stakes),
+    )
+    receipt["eligibility_status"] = elig.get("status")
+    return receipt
+
+
 def _resolve_v3_clause_plans(command: MotionV3SynthesisCommand) -> tuple[ClausePlan, ...]:
     if not command.plan:
         return build_clause_plans(
@@ -804,10 +827,15 @@ def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dic
         force_high_stakes=force_high_stakes,
     )
     if allow_all_words and not root_elig["eligible"] and root_elig["status"] in {"blocked_high_stakes", "caption_only"}:
+        if root_elig["status"] == "blocked_high_stakes":
+            logging.warning(
+                "OPENDEAF_V3_ALLOW_ALL_WORDS overriding high-stakes safety gate; civic safety banner required"
+            )
         root_elig = {
             **root_elig,
             "eligible": True,
             "status": "eligible",
+            "safety_banner_required": bool(root_elig.get("is_high_stakes", False)),
             "reason": "All-words family mode enabled.",
         }
     elif research_open_domain and not root_elig["eligible"] and not root_elig["is_high_stakes"]:
@@ -909,17 +937,37 @@ def _motion_v3_synthesis_payload(
     return (start, provenance, loci, chunks), remaining_chunks
 
 
+def _v3_send_timeout_s() -> float:
+    raw = os.getenv("OPENDEAF_V3_SEND_TIMEOUT_S", "").strip()
+    if not raw:
+        return 2.5
+    try:
+        return max(0.05, float(raw))
+    except ValueError:
+        return 2.5
+
+
+async def _send_bytes_bounded(websocket: WebSocket, chunk: bytes, timeout_s: float) -> None:
+    with anyio.fail_after(timeout_s):
+        await websocket.send_bytes(chunk)
+
+
 async def _send_motion_v3_payload(
     websocket: WebSocket, start: dict, provenance: dict | None, loci: dict | None, chunks: Iterable[bytes],
+    *, send_timeout_s: float | None = None, civic_receipt: dict | None = None,
 ):
+    timeout_s = _v3_send_timeout_s() if send_timeout_s is None else float(send_timeout_s)
     await anyio.lowlevel.checkpoint_if_cancelled()
-    await websocket.send_json(start)
-    if provenance is not None:
-        await websocket.send_json(provenance)
-    if loci is not None:
-        await websocket.send_json(loci)
+    with anyio.fail_after(timeout_s):
+        await websocket.send_json(start)
+        if provenance is not None:
+            await websocket.send_json(provenance)
+        if loci is not None:
+            await websocket.send_json(loci)
+        if civic_receipt is not None:
+            await websocket.send_json(civic_receipt)
     for chunk in chunks:
-        await websocket.send_bytes(chunk)
+        await _send_bytes_bounded(websocket, chunk, timeout_s)
 
 
 async def _send_motion_v3(
@@ -928,14 +976,16 @@ async def _send_motion_v3(
     clause_plans: tuple[ClausePlan, ...],
 ):
     source_span_ids = [clause.source_span_id for clause in clause_plans if clause.source_span_id] or None
+    send_timeout_s = _v3_send_timeout_s()
     if isinstance(command, MotionV3SampleCommand) or command.mode == "sample":
         payload = await anyio.to_thread.run_sync(
             _motion_v3_sample_payload, command, source_span_ids, command.name, False,
         )
-        await _send_motion_v3_payload(websocket, *payload)
+        await _send_motion_v3_payload(websocket, *payload, send_timeout_s=send_timeout_s)
         return
 
     wants_incremental = "incremental_commits_v1" in command.capabilities
+    wants_civic_receipt = "civic_receipt_v1" in command.capabilities
     # iOS sends the historical chunk_size=6 default even when negotiating incremental commits.
     default_first_size = 3 if wants_incremental and command.chunk_size == DEFAULT_V3_CHUNK_FRAMES else command.chunk_size
     first_size = command.first_chunk_frames or default_first_size
@@ -959,20 +1009,63 @@ async def _send_motion_v3(
                 _motion_v3_synthesis_payload, command, source_span_ids, engine_info, controls_applied,
                 motion, first_size, steady_size,
             )
+            civic_receipt = (
+                motion_v3_runtime.build_civic_receipt(
+                    command.text,
+                    sign_language=command.sign_language.lower(),
+                    is_high_stakes=bool(command.is_high_stakes),
+                    stream_id=payload[0].get("stream_id"),
+                )
+                if wants_civic_receipt
+                else None
+            )
             if remaining_chunks is not None:
                 started = True
-                await _send_motion_v3_payload(websocket, *payload)
-                while (chunk := await anyio.to_thread.run_sync(next, remaining_chunks, None)) is not None:
-                    await anyio.lowlevel.checkpoint_if_cancelled()
-                    await websocket.send_bytes(chunk)
+                await _send_motion_v3_payload(
+                    websocket, *payload, send_timeout_s=send_timeout_s, civic_receipt=civic_receipt,
+                )
+                # THM-SLA-4: Producer-consumer decoupling via bounded buffer (K=8) + per-send deadline
+                send_ch, recv_ch = anyio.create_memory_object_stream[bytes | None](max_buffer_size=8)
+
+                async def _producer() -> None:
+                    async with send_ch:
+                        while True:
+                            chunk = await anyio.to_thread.run_sync(next, remaining_chunks, None)
+                            if chunk is None:
+                                await send_ch.send(None)
+                                return
+                            await send_ch.send(chunk)
+
+                async def _consumer() -> None:
+                    async with recv_ch:
+                        async for chunk in recv_ch:
+                            if chunk is None:
+                                return
+                            await _send_bytes_bounded(websocket, chunk, send_timeout_s)
+
+                try:
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(_producer)
+                        tg.start_soon(_consumer)
+                except BaseExceptionGroup as eg:
+                    # Unwrap task-group exception so callers handle exact domain errors (e.g. ModelUnavailableError, TimeoutError)
+                    if len(eg.exceptions) == 1:
+                        raise eg.exceptions[0] from eg
+                    for exc in eg.exceptions:
+                        if isinstance(exc, (TimeoutError, WebSocketDisconnect, ModelUnavailableError, ModelBusyError)):
+                            raise exc from eg
+                    raise
                 return
+    except TimeoutError:
+        logging.warning("Evicting slow V3 motion WebSocket client after %.2fs send timeout", send_timeout_s)
+        raise WebSocketDisconnect(code=1008)
     except ModelUnavailableError:
         if started or not command.fallback_sample:
             raise
         name = command.name if command.fallback_sample is True else command.fallback_sample
         payload = await anyio.to_thread.run_sync(_motion_v3_sample_payload, command, source_span_ids, name, True)
 
-    await _send_motion_v3_payload(websocket, *payload)
+    await _send_motion_v3_payload(websocket, *payload, send_timeout_s=send_timeout_s)
 
 
 @app.websocket("/api/v3/motion/stream")

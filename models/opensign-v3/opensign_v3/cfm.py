@@ -1486,6 +1486,7 @@ class ChunkFlowMatchingHead(nn.Module):
         discourse_state: torch.Tensor | None = None,
         anchor_latents: torch.Tensor | None = None,
         anchor_mask: torch.Tensor | None = None,
+        anchor_proj_alpha: float = 0.0,
         cond_mask: torch.Tensor | None = None,
         vae: MotionVAE | None = None,
         cfg_scales: tuple[float, ...] = (1.6, 3.2, 3.2, 2.2),
@@ -1646,7 +1647,20 @@ class ChunkFlowMatchingHead(nn.Module):
                         )
 
             if self.config.mode == "euclidean_fk":
-                z = torch.randn(B, chunk_frames, self.config.latent_dim, device=device, dtype=ode_dtype, generator=generator)
+                z0 = torch.randn(B, chunk_frames, self.config.latent_dim, device=device, dtype=ode_dtype, generator=generator)
+                z = z0
+                proj_alpha = float(max(0.0, min(1.0, anchor_proj_alpha)))
+                use_projflow = (
+                    proj_alpha > 0.0
+                    and anchor_latents is not None
+                    and anchor_mask is not None
+                )
+                if use_projflow:
+                    a_lat_f = anchor_latents.to(device=device, dtype=ode_dtype)
+                    a_msk_f = anchor_mask.to(device=device, dtype=ode_dtype).clamp(0.0, 1.0)
+                    if a_msk_f.ndim == 2:
+                        a_msk_f = a_msk_f.unsqueeze(-1)
+                    proj_w = (proj_alpha * a_msk_f).clamp(0.0, 1.0)
                 for step in range(num_steps):
                     t_val = step / float(num_steps)
                     v0 = _velocity(z, t_val)
@@ -1656,6 +1670,12 @@ class ChunkFlowMatchingHead(nn.Module):
                         z_mid = z + (0.5 * dt) * v0
                         v_mid = _velocity(z_mid, (step + 0.5) / float(num_steps))
                         z = z + dt * v_mid
+                    if use_projflow:
+                        # ProjFlow (CVPR 2026): project anchored subspace onto exact linear flow path
+                        # z_tau^anc = (1 - tau) z_0 + tau z_anchor; at alpha=1.0, m=1.0 => z(1) == z_anchor exactly!
+                        t_next = (step + 1) / float(num_steps)
+                        z_anc_path = (1.0 - t_next) * z0 + t_next * a_lat_f
+                        z = (1.0 - proj_w) * z + proj_w * z_anc_path
 
                 if commit_to_cache:
                     _commit_chunk(z.to(dtype))

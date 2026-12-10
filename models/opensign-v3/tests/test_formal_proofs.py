@@ -357,3 +357,134 @@ def test_thm_bench_1_all_24_civic_cases_pass_formal_invariants():
     med_utt = compile_hksl_utterance("每日食兩次，每次一粒五百毫克，唔好空肚食", bank)
     assert med_utt.is_high_stakes is True
     assert med_utt.clauses[-1].polarity == "negative"
+
+
+# =====================================================================
+# WAVE 2 FORMAL THEOREM UNIT TESTS
+# =====================================================================
+
+
+def test_thm_sem_1_antonym_and_polarity_exclusion_barrier():
+    from opensign_v3.semantic_retriever import (
+        QwenSemanticRetriever,
+        is_antonym_conflict,
+        is_semantic_query_eligible,
+    )
+
+    # Polarity flips and antonyms MUST be strictly rejected
+    for q, c in [
+        ("有", "冇"),
+        ("有時間", "冇時間"),
+        ("可以", "唔可以"),
+        ("大風", "細風"),
+        ("開門", "關門"),
+        ("上車", "落車"),
+        ("同意", "反對"),
+        ("安全", "危險"),
+        ("食飯", "唔食飯"),
+    ]:
+        assert is_antonym_conflict(q, c) is True, f"Failed to block antonym {q} -> {c}"
+        assert is_antonym_conflict(c, q) is True, f"Failed to block reverse antonym {c} -> {q}"
+
+    # Proper nouns & digits MUST be ineligible for neural semantic retrieval
+    assert is_semantic_query_eligible("56") is False
+    assert is_semantic_query_eligible("一百") is False
+    assert is_semantic_query_eligible("瑪麗") is False
+    assert is_semantic_query_eligible("MTR") is False
+    assert is_semantic_query_eligible("颱風") is True
+    assert is_semantic_query_eligible("急症室") is True
+
+    # Even if a mocked encoder puts an antonym at cosine=1.0, the retriever MUST block it!
+    class _AdversarialEncoder:
+        backend = "hashed_test"
+        cond_dim = 8
+
+        def encode(self, prompts):
+            v = torch.ones(8) / (8.0 ** 0.5)
+            return [(v.unsqueeze(0), v) for _ in prompts]
+
+    enc = _AdversarialEncoder()
+    # Build synthetic index containing "冇時間" (antonym of "有時間") and "時間"
+    keys = ["冇時間", "反對", "唔可以", "醫院", "發燒"]
+    embs = torch.eye(5, 8)
+    mu = torch.zeros(8)
+    pcs = torch.zeros((0, 8))
+    ret = QwenSemanticRetriever(keys, embs, mean_vec=mu, top_pcs=pcs, tau_accept=0.5, delta_margin=0.0, encoder=enc)
+    # Force query vector identical to index 0 ("冇時間")
+    ret._whiten = lambda _: embs[0]  # type: ignore[method-assign]
+    m = ret.query("有時間")
+    assert m.accepted is False or m.matched_key != "冇時間"
+    assert m.matched_key != "冇時間"
+
+
+def test_thm_so3_right_jacobian_inverse_and_velocity_barrier():
+    from opensign_v3.inference import apply_kinematic_velocity_barrier, so3_right_jacobian_inv
+    from opensign_v3.rig import matrix_to_rot6d, rot6d_to_matrix, so3_exp, so3_log
+
+    # 1. Exact J_r(x) @ J_r(x)^{-1} == I for small, moderate, and large rotations
+    torch.manual_seed(7)
+    x = torch.cat([torch.zeros(2, 3), torch.randn(10, 3) * 0.0005, torch.randn(20, 3) * 1.1], dim=0)
+    Jr_inv = so3_right_jacobian_inv(x)
+    assert torch.isfinite(Jr_inv).all()
+    # Verify finite-difference derivative d/ds log(exp(x)^T exp(x + s*Jr_inv@w))|_{s=0} == w
+    w = torch.randn_like(x)
+    xdot = torch.matmul(Jr_inv, w.unsqueeze(-1)).squeeze(-1)
+    eps = 1e-4
+    R0 = so3_exp(x)
+    R1 = so3_exp(x + eps * xdot)
+    w_recovered = so3_log(R0.transpose(-1, -2) @ R1) / eps
+    max_err = (w_recovered - w).abs().max().item()
+    assert max_err < 2e-2, f"J_r^{{-1}} Lie-algebra consistency error too high: {max_err}"
+
+    # 2. SafeFlowMatcher velocity barrier caps arm step <= 0.50 rad and perturbs fingers by EXACTLY 0.0
+    T, J = 8, 55
+    rot_m = torch.eye(3).view(1, 1, 3, 3).expand(T, J, 3, 3).clone()
+    # Inject a huge 2.0 rad snap on rightUpperArm (bone 11) and rightIndexProximal (bone 40)
+    rot_m[3:, 11] = so3_exp(torch.tensor([2.0, 0.0, 0.0]))
+    rot_m[3:, 40] = so3_exp(torch.tensor([1.2, 0.0, 0.0]))
+    rot6d = matrix_to_rot6d(rot_m)
+    capped = apply_kinematic_velocity_barrier(rot6d, max_arm_step_rad=0.50)
+
+    # Finger bone 40 MUST have exact 0.0 difference
+    assert torch.equal(capped[:, 25:], rot6d[:, 25:]), "Velocity barrier must NEVER touch finger bones!"
+    # Arm bone 11 step between frames MUST be <= 0.501 rad
+    cap_m = rot6d_to_matrix(capped)
+    for t in range(1, T):
+        step_rad = so3_log(cap_m[t - 1, 11].T @ cap_m[t, 11]).norm().item()
+        assert step_rad <= 0.501, f"Arm bone step {step_rad} exceeded barrier 0.50"
+
+
+def test_thm_projflow_exact_anchor_subspace_equality():
+    from opensign_v3.cfm import CFMConfig, ChunkFlowMatchingHead
+
+    cfg = CFMConfig(
+        mode="euclidean_fk",
+        latent_dim=32,
+        cond_dim=16,
+        d_model=32,
+        d_ff=64,
+        num_layers=1,
+        n_heads=2,
+    )
+    cfm = ChunkFlowMatchingHead(cfg).eval()
+    cond = torch.randn(1, 4, 16)
+    anchor_lat = torch.randn(1, 6, 32)
+    anchor_mask = torch.ones(1, 6, 1)
+    anchor_mask[:, 4:, :] = 0.0  # Last 2 frames free, first 4 frames hard-anchored
+
+    out, _ = cfm.sample_chunk_cached(
+        cond,
+        6,
+        duration_frames=6,
+        anchor_latents=anchor_lat,
+        anchor_mask=anchor_mask,
+        anchor_proj_alpha=1.0,
+        num_steps=4,
+        solver="midpoint",
+        cfg_scales=(1.0, 1.0, 1.0, 1.0),
+    )
+    assert out.latents is not None
+    # At alpha=1.0 and mask=1.0, ProjFlow guarantees EXACT coordinate equality z(1) == z_anchor!
+    err = (out.latents[:, :4] - anchor_lat[:, :4]).abs().max().item()
+    assert err < 1e-5, f"ProjFlow alpha=1.0 violated exact anchor coordinate equality: {err}"
+

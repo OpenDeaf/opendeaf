@@ -66,7 +66,7 @@ class ErrorMetric:
                     observed_frames=self.observed_frames, observed_joints=self.observed_joints)
 
 
-_GROUPS = ("body", "left_hand", "right_hand", "hands", "fingertips", "head_rel_wrists")
+_GROUPS = ("body", "left_hand", "right_hand", "hands", "fingertips", "head_rel_wrists", "head_rel_fingertips")
 
 
 def _new_scores():
@@ -107,6 +107,7 @@ def _geometry(root, rot):
     parts["hands"] = torch.cat((parts["left_hand"], parts["right_hand"]), dim=1)
     parts["fingertips"] = torch.cat(wrist_tips, dim=1)
     parts["head_rel_wrists"] = pos[:, (rig.LEFT_HAND_IDX, rig.RIGHT_HAND_IDX)] - pos[:, rig.HEAD_IDX, None]
+    parts["head_rel_fingertips"] = torch.cat((tips[0], tips[1]), dim=1) - pos[:, rig.HEAD_IDX, None]
     return parts, pos
 
 
@@ -122,6 +123,7 @@ def _score_motion(scores, generated, target, bones, faces, has_3d):
     masks["hands"] = torch.cat((masks["left_hand"], masks["right_hand"]), dim=1)
     masks["fingertips"] = torch.cat(tip_masks, dim=1)
     masks["head_rel_wrists"] = bones[:, (rig.LEFT_HAND_IDX, rig.RIGHT_HAND_IDX)] & bones[:, rig.HEAD_IDX, None]
+    masks["head_rel_fingertips"] = masks["fingertips"] & bones[:, rig.HEAD_IDX, None]
     # The upper-arm pivots are the outer shoulder landmarks of this rig.
     left, right = rig.BONE_INDEX["leftUpperArm"], rig.BONE_INDEX["rightUpperArm"]
     span = (gt_pos[:, left, :2] - gt_pos[:, right, :2]).norm(dim=-1)
@@ -346,6 +348,8 @@ def verify_checkpoint_accuracy(
             result[key] = oracle[key]
         result.update(body_mpjpe_mm=oracle["metrics_3d"]["body"]["value"],
                       hand_mpjpe_mm=oracle["metrics_3d"]["hands"]["value"],
+                      head_rel_wrists_mm=oracle["metrics_3d"]["head_rel_wrists"]["value"],
+                      head_rel_fingertips_mm=oracle["metrics_3d"]["head_rel_fingertips"]["value"],
                       duration_mae_frames=_mean([dur_errs[i] for i in indices if dur_errs[i] is not None]))
         return result
 
