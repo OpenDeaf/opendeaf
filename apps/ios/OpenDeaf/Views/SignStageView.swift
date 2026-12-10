@@ -19,6 +19,8 @@ struct SignStageView: View {
 
                 StageControlStrip(showExportSheet: $showExportSheet)
 
+                CivicReceiptRibbon()
+
                 FingerLabRibbon()
 
                 QuickPhraseRibbon()
@@ -45,6 +47,156 @@ struct SignStageView: View {
                 .odPresentationChrome(theme)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
+        }
+    }
+}
+
+// MARK: - Civic Receipt & High-Stakes Safety Banner
+
+private struct CivicReceiptRibbon: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+    @State private var expanded = false
+
+    var body: some View {
+        if let receipt = vm.activeCivicReceipt {
+            VStack(spacing: 8) {
+                if receipt.safetyBannerRequired {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 32, height: 32)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.crimson))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("高風險醫療／政務提醒")
+                                .font(.system(size: 13, weight: .heavy))
+                                .foregroundStyle(theme.crimsonInk)
+                            Text("此句涉及劑量、醫療或緊急資訊，請同時核對原文或由註冊手語傳譯員確認。")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(theme.crimson.opacity(theme.isLight ? 0.08 : 0.14))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(theme.crimson.opacity(0.35), lineWidth: 1)
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        OpenDeafHaptics.impact(.light)
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                            expanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: receipt.verificationPassed ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(receipt.verificationPassed ? theme.neural : theme.amber)
+
+                            Text(receipt.bendLawsVerified ? "Bend 10/10 ✓" : "Civic Receipt")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(theme.textPrimary)
+
+                            Text("· \(Int((receipt.anchorCoverage * 100).rounded()))% 詞庫 · \(receipt.droppedTokenCount) 丟詞")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            Text("#\(String(receipt.manifestHash.prefix(6)))")
+                                .font(OpenDeafType.monoSmall)
+                                .foregroundStyle(theme.textTertiary)
+
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if expanded {
+                        Divider().overlay(theme.stroke)
+
+                        if !receipt.semanticMatches.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("語義配對")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(theme.textTertiary)
+                                ForEach(receipt.semanticMatches) { match in
+                                    Text("\(match.surface) → \(match.matchedKey)")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(theme.neural)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(theme.neural.opacity(0.12)))
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(receipt.clauses) { clause in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(polarityLabel(clause.polarity))
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(clause.polarity == "affirmative" ? theme.neural : theme.crimsonInk)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            Capsule().fill(
+                                                (clause.polarity == "affirmative" ? theme.neural : theme.crimson)
+                                                    .opacity(0.14)
+                                            )
+                                        )
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(clause.text)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(theme.textPrimary)
+                                        Text(clause.glosses.joined(separator: " · "))
+                                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                            .foregroundStyle(theme.textSecondary)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !receipt.oovSpans.isEmpty {
+                            Text("未收錄詞條：\(receipt.oovSpans.joined(separator: "、"))")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(theme.card.opacity(theme.isLight ? 1 : 0.85))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(theme.stroke, lineWidth: 1)
+                )
+            }
+            .transition(.opacity.combined(with: .move(edge: .top)))
+        }
+    }
+
+    private func polarityLabel(_ polarity: String) -> String {
+        switch polarity {
+        case "negative": return "否定"
+        case "neg_modal": return "無須"
+        default: return "肯定"
         }
     }
 }

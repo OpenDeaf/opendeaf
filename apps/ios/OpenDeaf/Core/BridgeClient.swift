@@ -79,10 +79,45 @@ public struct MotionV3StreamError: Decodable, LocalizedError, Sendable {
   public var errorDescription: String? { message }
 }
 
+public struct CivicReceiptClause: Decodable, Sendable, Equatable, Identifiable {
+  public let clauseIndex: Int
+  public let text: String
+  public let polarity: String
+  public let nmmCues: [String]
+  public let glosses: [String]
+  public var id: Int { clauseIndex }
+}
+
+public struct CivicSemanticMatch: Decodable, Sendable, Equatable, Identifiable {
+  public let surface: String
+  public let matchedKey: String
+  public var id: String { "\(surface)->\(matchedKey)" }
+}
+
+public struct CivicReceiptMessage: Decodable, Sendable, Equatable {
+  public let type: String
+  public let schemaId: String
+  public let streamId: String?
+  public let manifestHash: String
+  public let signLanguage: String
+  public let clauseCount: Int
+  public let clauses: [CivicReceiptClause]
+  public let anchorCoverage: Double
+  public let droppedTokenCount: Int
+  public let oovSpans: [String]
+  public let semanticMatches: [CivicSemanticMatch]
+  public let verificationPassed: Bool
+  public let violations: [String]
+  public let isHighStakes: Bool
+  public let safetyBannerRequired: Bool
+  public let bendLawsVerified: Bool
+}
+
 public enum MotionStreamEvent: Sendable {
   case start(MotionWireV3.StartMessage)
   case loci(MotionWireV3.LociMessage)
   case provenance(MotionWireV3.ProvenanceMessage)
+  case civicReceipt(CivicReceiptMessage)
   case chunk(MotionWireV3.RawChunk)
   case terminalError(MotionV3StreamError)
 
@@ -90,6 +125,11 @@ public enum MotionStreamEvent: Sendable {
     let bytes = Data(json.utf8)
     if let error = try? JSONDecoder().decode(MotionV3StreamError.self, from: bytes), error.type == "error" {
       return .terminalError(error)
+    }
+    let snakeDecoder = JSONDecoder()
+    snakeDecoder.keyDecodingStrategy = .convertFromSnakeCase
+    if let receipt = try? snakeDecoder.decode(CivicReceiptMessage.self, from: bytes), receipt.type == "civic_receipt" {
+      return .civicReceipt(receipt)
     }
     switch try MotionWireV3.decodeControlMessage(bytes) {
     case .start(let message): return .start(message)

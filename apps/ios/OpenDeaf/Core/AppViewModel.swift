@@ -136,6 +136,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   @Published public private(set) var activeDiagnosticFixture: DiagnosticFixture3D?
   @Published public private(set) var activeBridgeSampleName: String?
   @Published public private(set) var activeMotionV3: MotionPlayback?
+  @Published public private(set) var activeCivicReceipt: CivicReceiptMessage?
   public let stageExportBridge = SignStageExportBridge()
   public let whatsappStickerStore = WhatsAppStickerPackStore()
   @Published public var stageCameraYawDegrees: Float = 0
@@ -406,7 +407,10 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   private func playMotionV3(_ request: MotionV3StreamRequest, onStart: () -> Void = {}) async throws {
     let requestID = UUID()
     let supported = ["provenance_v1", "clause_plan_v1", "incremental_commits_v1"]
-    let capabilities = supported.filter { motionV3Status?.capabilities.contains($0) == true }
+    var capabilities = supported.filter { motionV3Status?.capabilities.contains($0) == true }
+    if !capabilities.contains("civic_receipt_v1") {
+      capabilities.append("civic_receipt_v1")
+    }
     let retryDelays = [150, 300, 600]
     for attempt in 0...retryDelays.count {
       try Task.checkCancellation()
@@ -438,6 +442,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
             accepted = generation
             onStart()
             activeClip = nil
+            activeCivicReceipt = nil
             activeMotionV3 = MotionPlayback(generation: generation, ledger: ledger)
             selectedTier = .neuralBiLM
             safetyReason = ""
@@ -456,6 +461,11 @@ private struct MotionPlaybackInterrupted: LocalizedError {
               throw MotionWireV3.WireError.invalidControlMessage
             }
             try activeMotionV3.ledger.register(message)
+          case .civicReceipt(let receipt):
+            guard let activeMotionV3, accepted == activeMotionV3.generation else {
+              throw MotionWireV3.WireError.invalidControlMessage
+            }
+            activeCivicReceipt = receipt
           case .chunk(let chunk):
             guard let playback = activeMotionV3, accepted == playback.generation else {
               throw MotionWireV3.WireError.invalidControlMessage

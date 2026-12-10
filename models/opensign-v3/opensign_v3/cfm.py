@@ -123,6 +123,10 @@ class CFMConfig:
     window_frames: int | None = None
     latent_layout: Literal["4group", "6group"] = "4group"
     latent_6group_dims: tuple[int, int, int, int, int, int] = (32, 32, 32, 12, 3, 1)
+    # Wave 3 Shortcut Distillation settings (ICLR 2025 Shortcut Models + Council 2 §6)
+    use_shortcut_step_embed: bool = False
+    shortcut_distilled_cfg: bool = False
+    shortcut_default_steps: int | None = None
 
     @property
     def state_in_dim(self) -> int:
@@ -1086,6 +1090,17 @@ class ChunkFlowMatchingHead(nn.Module):
             nn.SiLU(),
             nn.Linear(D, D),
         )
+        self.step_size_mlp: nn.Sequential | None = None
+        if c.use_shortcut_step_embed:
+            self.step_size_mlp = nn.Sequential(
+                nn.Linear(D, D),
+                nn.SiLU(),
+                nn.Linear(D, D),
+            )
+            with torch.no_grad():
+                # Zero-init output projection so student(x, t, h) == teacher(x, t) at step 0!
+                self.step_size_mlp[2].weight.zero_()
+                self.step_size_mlp[2].bias.zero_()
         self.phase_proj = nn.Linear(D, D)
 
         # Motion state + SignRR soft-core anchor input projection:
@@ -1192,8 +1207,9 @@ class ChunkFlowMatchingHead(nn.Module):
         *,
         frame_offset: int = 0,
         phase_frame_offset: int | torch.Tensor | None = None,
+        step_size: torch.Tensor | float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """P0-04 FP32 island for timestep, log-duration, ``frame_idx``, and phase embeddings."""
+        """P0-04 FP32 island for timestep, log-duration, optional shortcut step h, and phase embeddings."""
         B, T, _ = x_t.shape
         device, dtype = x_t.device, x_t.dtype
         with _autocast_disabled(x_t):
@@ -1209,6 +1225,14 @@ class ChunkFlowMatchingHead(nn.Module):
                 t_sin = sinusoidal_embedding(t_f * 1000.0, self.config.d_model)  # [B, D]
                 per_frame_t = False
 
+            h_sin: torch.Tensor | None = None
+            if self.step_size_mlp is not None and step_size is not None:
+                if isinstance(step_size, (int, float)):
+                    h_f = torch.full((B,), float(step_size), device=device, dtype=torch.float32)
+                else:
+                    h_f = step_size.reshape(B).to(device=device, dtype=torch.float32)
+                h_sin = sinusoidal_embedding(h_f * 1000.0, self.config.d_model)  # [B, D]
+
             # Strict FP32 frame_idx eliminates BF16 >256 integer ties (0/599 ties!)
             phase_off = frame_offset if phase_frame_offset is None else phase_frame_offset
             if isinstance(phase_off, torch.Tensor):
@@ -1221,10 +1245,12 @@ class ChunkFlowMatchingHead(nn.Module):
 
         t_emb = self.time_mlp(t_sin.to(dtype))
         d_emb = self.duration_mlp(d_sin.to(dtype))
+        h_emb = self.step_size_mlp(h_sin.to(dtype)) if (self.step_size_mlp is not None and h_sin is not None) else None
         if per_frame_t:
-            c_global = t_emb + (d_emb + disc_hidden).unsqueeze(1)  # [B, T, D]
+            extra = d_emb + disc_hidden + (h_emb if h_emb is not None else 0)
+            c_global = t_emb + extra.unsqueeze(1)  # [B, T, D]
         else:
-            c_global = t_emb + d_emb + disc_hidden  # [B, D]
+            c_global = t_emb + d_emb + disc_hidden + (h_emb if h_emb is not None else 0)  # [B, D]
         phase_emb = self.phase_proj(phase_sin.to(dtype))
         return c_global, phase_emb
 
@@ -1245,6 +1271,7 @@ class ChunkFlowMatchingHead(nn.Module):
         first_chunk_frames: int | None = None,
         window_frames: int | None = None,
         frame_offset: int = 0,
+        step_size: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
         """Predict flow velocity ``v_hat`` (Euclidean latent or SO(3) tangent space)."""
         B, T, S = x_t.shape
@@ -1259,7 +1286,7 @@ class ChunkFlowMatchingHead(nn.Module):
         disc_hidden = self._encode_discourse(B, discourse_state, device, dtype)
 
         c_global, phase_emb = self._compute_conditioning_embeddings(
-            x_t, t, duration_frames, disc_hidden, frame_offset=frame_offset
+            x_t, t, duration_frames, disc_hidden, frame_offset=frame_offset, step_size=step_size
         )
 
         masked_anchor, mask_feat = self._prepare_anchor_inputs(
@@ -1306,6 +1333,7 @@ class ChunkFlowMatchingHead(nn.Module):
         anchor_mask: torch.Tensor | None = None,
         cond_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
+        step_size: torch.Tensor | float | None = None,
         return_kv: bool = False,
     ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor, torch.Tensor]:
         B, T_cur, S = x_chunk.shape
@@ -1329,6 +1357,7 @@ class ChunkFlowMatchingHead(nn.Module):
             disc_hidden,
             frame_offset=offset,
             phase_frame_offset=phase_frame_offset,
+            step_size=step_size,
         )
 
         masked_anchor, mask_feat = self._prepare_anchor_inputs(x_chunk, anchor_latents, anchor_mask, apply_dropout=False)
@@ -1450,6 +1479,7 @@ class ChunkFlowMatchingHead(nn.Module):
         anchor_mask: torch.Tensor | None = None,
         cond_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
+        step_size: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
         """Clash 1: Predict velocity for the active chunk attending to invariant ``HistoryKVCache``."""
         vel, _, _, _ = self._run_chunk_with_cache(
@@ -1466,6 +1496,7 @@ class ChunkFlowMatchingHead(nn.Module):
             anchor_mask=anchor_mask,
             cond_mask=cond_mask,
             padding_mask=padding_mask,
+            step_size=step_size,
             return_kv=False,
         )
         return vel
@@ -1528,11 +1559,18 @@ class ChunkFlowMatchingHead(nn.Module):
                 else:
                     cur_idx = torch.arange(int(phase_off), int(phase_off) + chunk_frames, device=device).unsqueeze(0)
                 chunk_pad = cur_idx < torch.ceil(dur_vec).long().unsqueeze(1)
-            dt = 1.0 / float(num_steps)
+            eff_steps = num_steps
+            eff_solver = solver
+            if self.config.use_shortcut_step_embed and self.config.shortcut_distilled_cfg:
+                if self.config.shortcut_default_steps is not None and num_steps >= 8:
+                    eff_steps = int(self.config.shortcut_default_steps)
+                eff_solver = "euler"
+            dt = 1.0 / float(eff_steps)
+            step_h = dt if self.config.use_shortcut_step_embed else None
             scales = self._guidance_scales(cond_tokens, cfg_scales, vae).to(ode_dtype)
             valid = _caption_mask(cond_tokens, cond_mask)
             zero_valid = torch.zeros_like(valid)
-            use_cfg_any = not all(w == 1.0 for w in cfg_scales)
+            use_cfg_any = (not all(w == 1.0 for w in cfg_scales)) and (not self.config.shortcut_distilled_cfg)
             if use_cfg_any and cache.uncond is None:
                 cache.uncond = HistoryKVCache(window_frames=cache.window_frames)
 
@@ -1600,7 +1638,8 @@ class ChunkFlowMatchingHead(nn.Module):
                 st_in = state.to(dtype)
                 if not (0.08 - 1e-9 <= t_val <= 0.95 + 1e-9) or not use_cfg_any:
                     return self.forward_chunk_cached(
-                        st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid, **shared
+                        st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid,
+                        step_size=step_h, **shared
                     ).to(ode_dtype)
                 if can_fuse_cfg and fused_cache is not None:
                     v_both = self.forward_chunk_cached(
@@ -1610,15 +1649,18 @@ class ChunkFlowMatchingHead(nn.Module):
                         dur_2,
                         kv_cache=fused_cache,
                         cond_mask=mask_2,
+                        step_size=step_h,
                         **shared_2,
                     ).to(ode_dtype)
                     v_cond, v_uncond = v_both[:B], v_both[B:]
                     return v_uncond + scales * (v_cond - v_uncond)
                 v_cond = self.forward_chunk_cached(
-                    st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid, **shared
+                    st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache, cond_mask=valid,
+                    step_size=step_h, **shared
                 ).to(ode_dtype)
                 v_uncond = self.forward_chunk_cached(
-                    st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache.uncond, cond_mask=zero_valid, **shared
+                    st_in, t_vec, cond_tokens, dur_vec, kv_cache=cache.uncond, cond_mask=zero_valid,
+                    step_size=step_h, **shared
                 ).to(ode_dtype)
                 return v_uncond + scales * (v_cond - v_uncond)
 
@@ -1661,19 +1703,19 @@ class ChunkFlowMatchingHead(nn.Module):
                     if a_msk_f.ndim == 2:
                         a_msk_f = a_msk_f.unsqueeze(-1)
                     proj_w = (proj_alpha * a_msk_f).clamp(0.0, 1.0)
-                for step in range(num_steps):
-                    t_val = step / float(num_steps)
+                for step in range(eff_steps):
+                    t_val = step / float(eff_steps)
                     v0 = _velocity(z, t_val)
-                    if solver == "euler":
+                    if eff_solver == "euler":
                         z = z + dt * v0
                     else:
                         z_mid = z + (0.5 * dt) * v0
-                        v_mid = _velocity(z_mid, (step + 0.5) / float(num_steps))
+                        v_mid = _velocity(z_mid, (step + 0.5) / float(eff_steps))
                         z = z + dt * v_mid
                     if use_projflow:
                         # ProjFlow (CVPR 2026): project anchored subspace onto exact linear flow path
                         # z_tau^anc = (1 - tau) z_0 + tau z_anchor; at alpha=1.0, m=1.0 => z(1) == z_anchor exactly!
-                        t_next = (step + 1) / float(num_steps)
+                        t_next = (step + 1) / float(eff_steps)
                         z_anc_path = (1.0 - t_next) * z0 + t_next * a_lat_f
                         z = (1.0 - proj_w) * z + proj_w * z_anc_path
 

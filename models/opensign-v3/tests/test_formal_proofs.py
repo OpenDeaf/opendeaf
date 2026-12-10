@@ -488,3 +488,60 @@ def test_thm_projflow_exact_anchor_subspace_equality():
     err = (out.latents[:, :4] - anchor_lat[:, :4]).abs().max().item()
     assert err < 1e-5, f"ProjFlow alpha=1.0 violated exact anchor coordinate equality: {err}"
 
+
+def test_thm_shortcut_zero_init_identity_and_baked_cfg_euler():
+    from opensign_v3.cfm import CFMConfig, ChunkFlowMatchingHead
+
+    base_cfg = CFMConfig(
+        mode="euclidean_fk",
+        latent_dim=32,
+        cond_dim=16,
+        d_model=32,
+        d_ff=64,
+        num_layers=1,
+        n_heads=2,
+    )
+    teacher = ChunkFlowMatchingHead(base_cfg).eval()
+
+    sc_cfg = CFMConfig(
+        mode="euclidean_fk",
+        latent_dim=32,
+        cond_dim=16,
+        d_model=32,
+        d_ff=64,
+        num_layers=1,
+        n_heads=2,
+        use_shortcut_step_embed=True,
+        shortcut_distilled_cfg=True,
+        shortcut_default_steps=4,
+    )
+    student = ChunkFlowMatchingHead(sc_cfg).eval()
+    student.load_state_dict(teacher.state_dict(), strict=False)
+
+    torch.manual_seed(0)
+    xt = torch.randn(2, 6, 32)
+    t = torch.tensor([0.25, 0.75])
+    cond = torch.randn(2, 4, 16)
+    dur = torch.tensor([6.0, 6.0])
+    # Zero-init theorem: at initialization, student(x, t, h=0.25) == teacher(x, t) identically!
+    v_t = teacher(xt, t, cond, dur)
+    v_s = student(xt, t, cond, dur, step_size=0.25)
+    assert (v_s - v_t).abs().max().item() < 1e-6
+
+    # Verify baked-in CFG shortcut runs exact 4 Euler steps (4 forward calls, not 40!)
+    calls = []
+    orig_fwd = student.forward_chunk_cached
+
+    def _spy(*args, **kwargs):
+        calls.append(kwargs.get("step_size"))
+        return orig_fwd(*args, **kwargs)
+
+    student.forward_chunk_cached = _spy  # type: ignore[method-assign]
+    out, _ = student.sample_chunk_cached(
+        cond[:1], 6, duration_frames=6, num_steps=10, solver="midpoint", cfg_scales=(1.6, 3.2, 3.2, 2.2)
+    )
+    assert out.latents is not None and torch.isfinite(out.latents).all()
+    assert len(calls) == 4, f"Expected 4 baked-CFG Euler calls, got {len(calls)}"
+    assert all(abs(h - 0.25) < 1e-6 for h in calls)
+
+
