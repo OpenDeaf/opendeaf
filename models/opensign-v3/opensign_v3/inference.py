@@ -397,6 +397,7 @@ def apply_hksl_nmm_overlay(
         "hksl_wh_brow_raise_gaze",
         "hksl_conditional_brow_forward",
         "hksl_neg_backward_tilt",
+        "hksl_topic_brow_raise",
     }
     if not relevant:
         return face, rot6d
@@ -410,6 +411,12 @@ def apply_hksl_nmm_overlay(
     out_face = face.clone()
     out_rot = rot6d.clone()
     head_pitch = torch.zeros((n,), device=face.device, dtype=torch.float32)
+
+    if "hksl_topic_brow_raise" in relevant:
+        # Topic-comment fronting cue concentrates smoothly over first 40% of the clause
+        topic_env = torch.sin(math.pi * (phase / 0.40).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        for slot in (2, 3, 4):
+            out_face[:, slot] = (out_face[:, slot].float() + 0.24 * topic_env).clamp(0.0, 1.0).to(out_face.dtype)
 
     if "hksl_polar_brow_raise" in relevant or "hksl_wh_brow_raise_gaze" in relevant:
         boost = 0.36 * env
@@ -435,6 +442,71 @@ def apply_hksl_nmm_overlay(
         out_rot[:, 5] = matrix_to_rot6d(head_m @ delta_m).to(out_rot.dtype)
 
     return out_face, out_rot
+
+
+def apply_hksl_discourse_spatial_overlay(
+    rot6d: torch.Tensor,
+    spatial: Any | None,
+    *,
+    local_start: int,
+    clause_length: int,
+) -> torch.Tensor:
+    """Apply smooth C^1 HKSL Role-Shift & Directional-Verb spatial yaw to upper-body/head ONLY.
+
+    Grounded in DiscoSign (2026) & Tang (2006/2015):
+      - Role-shift (`role_shift_locus` in LOC_L / LOC_R / LOC_FAR_L / LOC_FAR_R):
+        gently rotates chest (bone 2: 35%), upperChest (bone 3: 35%), and head (bone 5: 30%)
+        toward the attributed speaker's spatial locus with a C^1 boundary-zero bell.
+      - Directional / Agreeing Verb (`actor_locus -> recipient_locus`, distinct loci):
+        sweeps subtle upper-body yaw from actor locus (first half) to recipient locus (second half),
+        making "我俾你" vs "你俾我" and "特首幫市民" visually distinct.
+      - **Formal Law 13 (Bend v2)**: Exact `0.0` perturbation to all 30 finger bones (25..54)
+        and all arm/wrist handshape bones (6..13)!
+    """
+    if spatial is None or rot6d.shape[0] == 0 or clause_length <= 0 or rot6d.shape[1] <= 5:
+        return rot6d
+    from .discourse_grammar import LOCUS_YAW_RAD
+
+    role_loc = getattr(spatial, "role_shift_locus", "NONE")
+    actor_loc = getattr(spatial, "actor_locus", "NONE")
+    recip_loc = getattr(spatial, "recipient_locus", "NONE")
+    has_role = role_loc in LOCUS_YAW_RAD and abs(LOCUS_YAW_RAD[role_loc]) > 1e-4
+    has_dir = (
+        actor_loc in LOCUS_YAW_RAD
+        and recip_loc in LOCUS_YAW_RAD
+        and actor_loc != "NONE"
+        and recip_loc != "NONE"
+        and actor_loc != recip_loc
+    )
+    if not has_role and not has_dir:
+        return rot6d
+
+    n = int(rot6d.shape[0])
+    idx = torch.arange(local_start, local_start + n, device=rot6d.device, dtype=torch.float32)
+    phase = (idx / float(max(1, clause_length - 1))).clamp(0.0, 1.0)
+    env = torch.sin(math.pi * phase).clamp(0.0, 1.0)
+
+    total_yaw = torch.zeros((n,), device=rot6d.device, dtype=torch.float32)
+    if has_role:
+        total_yaw = total_yaw + LOCUS_YAW_RAD[role_loc] * env
+    if has_dir:
+        a_yaw = LOCUS_YAW_RAD[actor_loc]
+        r_yaw = LOCUS_YAW_RAD[recip_loc]
+        # If signer <-> addressee (both yaw 0), express forward/backward directional pitch instead
+        if abs(a_yaw - r_yaw) > 1e-4:
+            dir_arc = (1.0 - phase) * a_yaw + phase * r_yaw
+            total_yaw = total_yaw + 0.55 * dir_arc * env
+
+    if float(total_yaw.abs().max().item()) <= 1e-5:
+        return rot6d
+
+    out_rot = rot6d.clone()
+    for bone_idx, weight in ((2, 0.35), (3, 0.35), (5, 0.30)):
+        bm = rot6d_to_matrix(out_rot[:, bone_idx].float())  # [n, 3, 3]
+        aa = torch.zeros((n, 3), device=rot6d.device, dtype=torch.float32)
+        aa[:, 1] = total_yaw * weight  # Y-axis yaw
+        out_rot[:, bone_idx] = matrix_to_rot6d(bm @ so3_exp(aa)).to(out_rot.dtype)
+    return out_rot
 
 
 def canonical_controls(tags):
@@ -549,6 +621,13 @@ class OpenSignV3Engine:
         self.lexicon_bank = lexicon_bank
         if self.lexicon_bank is not None and hasattr(self.lexicon_bank, "attach_semantic_encoder"):
             self.lexicon_bank.attach_semantic_encoder(encoder)
+        if (
+            self.lexicon_bank is not None
+            and hasattr(self.lexicon_bank, "attach_grammar_compiler")
+            and os.getenv("OPENDEAF_V3_LLM_GRAMMAR", "").strip().lower() in {"1", "true", "yes"}
+        ):
+            from .discourse_grammar import QwenHKSLGrammarCompiler
+            self.lexicon_bank.attach_grammar_compiler(QwenHKSLGrammarCompiler(encoder))
         self.control_vectors = {}
         if self.supported_controls:
             vectors = encoder.encode(self.supported_controls)
@@ -605,6 +684,11 @@ class OpenSignV3Engine:
                 "lexicon_bank_keys": len(self.lexicon_bank) if self.lexicon_bank is not None else 0,
                 "semantic_index_ready": bool(
                     self.lexicon_bank is not None and getattr(self.lexicon_bank, "semantic_retriever", None) is not None
+                ),
+                "llm_grammar_ready": bool(
+                    self.lexicon_bank is not None
+                    and getattr(self.lexicon_bank, "grammar_compiler", None) is not None
+                    and getattr(self.lexicon_bank.grammar_compiler, "ready", False)
                 ),
                 "text_encoder": self.encoder.model_name if self.encoder.backend == "hf" else "hashed_test"}
 
@@ -716,6 +800,7 @@ class OpenSignV3Engine:
                 else phrase
             )
             clause_nmm_cues = tuple(getattr(anchor_plan, "nmm_cues", ())) if anchor_plan is not None else ()
+            clause_spatial = getattr(anchor_plan, "spatial", None) if anchor_plan is not None else None
             cond = self._conditioning(
                 cond_phrase,
                 clause_lang,
@@ -787,6 +872,12 @@ class OpenSignV3Engine:
                 if clause_nmm_cues:
                     face, rot = apply_hksl_nmm_overlay(
                         face, rot, clause_nmm_cues,
+                        local_start=offset - clause_start,
+                        clause_length=clause_total_len,
+                    )
+                if clause_spatial is not None:
+                    rot = apply_hksl_discourse_spatial_overlay(
+                        rot, clause_spatial,
                         local_start=offset - clause_start,
                         clause_length=clause_total_len,
                     )

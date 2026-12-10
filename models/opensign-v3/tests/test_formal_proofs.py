@@ -545,3 +545,60 @@ def test_thm_shortcut_zero_init_identity_and_baked_cfg_euler():
     assert all(abs(h - 0.25) < 1e-6 for h in calls)
 
 
+def test_thm_path_d_discosign_grammar_role_shift_directional_and_figure_ground():
+    from opensign_v3.clause_compiler import compile_hksl_utterance
+    from opensign_v3.discourse_grammar import (
+        ClauseSpatialDirective,
+        _verify_llm_clause_safety,
+        extract_figure_ground_glosses,
+    )
+    from opensign_v3.inference import apply_hksl_discourse_spatial_overlay
+    from opensign_v3.rig import matrix_to_rot6d
+
+    bank = _make_synthetic_bank(
+        ["政府", "領導", "醫院", "錢", "市民", "夠", "不", "幫", "我", "你", "枱", "書", "上面", "計劃"],
+        frames=40,
+    )
+
+    # 1. Multi-speaker policy discourse: injective loci LOC_L(特首) != LOC_R(市民) + role shift
+    utt = compile_hksl_utterance("特首話會加醫療券，但係市民覺得唔夠", bank)
+    assert len(utt.clauses) == 2
+    assert utt.loci_anchors.get("LOC_L") == "特首"
+    assert utt.loci_anchors.get("LOC_R") == "市民"
+    assert utt.clauses[0].spatial.role_shift_locus == "LOC_L"
+    assert utt.clauses[1].spatial.role_shift_locus == "LOC_R"
+    assert utt.clauses[0].polarity == "affirmative"
+    assert utt.clauses[1].polarity == "negative"
+
+    # 2. Directional / agreeing verb contrast: 我幫你 (SIGNER->ADDRESSEE) vs 你幫我 (ADDRESSEE->SIGNER)
+    u_a = compile_hksl_utterance("我幫你", bank)
+    u_b = compile_hksl_utterance("你幫我", bank)
+    assert (u_a.clauses[0].spatial.actor_locus, u_a.clauses[0].spatial.recipient_locus) == ("SIGNER", "ADDRESSEE")
+    assert (u_b.clauses[0].spatial.actor_locus, u_b.clauses[0].spatial.recipient_locus) == ("ADDRESSEE", "SIGNER")
+
+    # 3. Authentic HKSL Figure-Ground ordering (Tang 2015): Ground before Figure
+    assert extract_figure_ground_glosses("本書擺喺張枱上面") == ("枱", "書", "上面")
+    u_fg = compile_hksl_utterance("本書擺喺張枱上面", bank)
+    assert [t.gloss for t in u_fg.clauses[0].tokens] == ["枱", "書", "上面"]
+
+    # 4. Bidirectional LLM safety verifier rejects polarity flip & locus collision
+    ok_flip, reason_flip = _verify_llm_clause_safety(
+        "affirmative", set(), {"glosses": ["進步"], "polarity": "negative", "actor_locus": "NONE", "recipient_locus": "NONE"}
+    )
+    assert ok_flip is False and "polarity_mismatch" in reason_flip
+    ok_col, reason_col = _verify_llm_clause_safety(
+        "affirmative", set(), {"glosses": ["幫"], "polarity": "affirmative", "actor_locus": "LOC_L", "recipient_locus": "LOC_L"}
+    )
+    assert ok_col is False and "locus_collision" in reason_col
+
+    # 5. Bend Law 12: spatial role-shift overlay perturbs arms (6..13) and fingers (25..54) by EXACTLY 0.0
+    T, J = 16, 55
+    rot6d = matrix_to_rot6d(torch.eye(3).view(1, 1, 3, 3).expand(T, J, 3, 3).clone())
+    sp = ClauseSpatialDirective(clause_index=0, role_shift_locus="LOC_L", actor_locus="LOC_L", recipient_locus="LOC_R")
+    out = apply_hksl_discourse_spatial_overlay(rot6d, sp, local_start=0, clause_length=T)
+    assert torch.equal(out[:, 6:14], rot6d[:, 6:14]), "Spatial overlay must NEVER touch arm/wrist bones!"
+    assert torch.equal(out[:, 25:], rot6d[:, 25:]), "Spatial overlay must NEVER touch finger bones!"
+    assert not torch.equal(out[:, 2], rot6d[:, 2]), "Chest yaw must reflect active LOC_L role shift"
+
+
+

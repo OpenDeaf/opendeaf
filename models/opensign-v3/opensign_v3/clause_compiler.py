@@ -138,6 +138,29 @@ PROTECTED_CANTONESE_COMPOUNDS: dict[str, tuple[str, ...]] = {
     "天文台": ("天文台",),
     "烈風": ("大風",),
     "暴風": ("大風",),
+    # Civic policy, discourse & directional compounds (Path D)
+    "施政報告": ("政府", "計劃"),
+    "醫療券": ("醫院", "錢"),
+    "特首": ("政府", "領導"),
+    "立法會": ("政府", "開會"),
+    "公屋": ("政府", "屋企"),
+    "交通費": ("車", "錢"),
+    "津貼": ("幫", "錢"),
+    "福利": ("好", "幫"),
+    "長者": ("老人",),
+    "老人家": ("老人",),
+    "預算案": ("政府", "錢", "計劃"),
+    "點知": ("但是",),
+    "唔夠": ("夠", "不"),
+    "反對": ("反對",),
+    "支持": ("支持",),
+    "提醒": ("提醒",),
+    "話俾": ("告訴",),
+    "交俾": ("給",),
+    "送俾": ("送",),
+    "借俾": ("借",),
+    "擺喺": ("放",),
+    "放喺": ("放",),
     "八號風球": ("八", "號", "颱風"),
     "黑色暴雨": ("黑", "大", "雨"),
     "暴雨警告": ("大", "雨", "警告"),
@@ -296,6 +319,7 @@ class CompiledClause:
     rendered_anchor_count: int
     oov_tokens: tuple[str, ...]
     dropped_tokens: tuple[str, ...] = ()
+    spatial: Any | None = None  # ClauseSpatialDirective
 
 
 @dataclass(frozen=True)
@@ -324,6 +348,8 @@ class CompiledUtterance:
     anchored_tokens: int
     oov_tokens: int
     dropped_tokens: int
+    loci_anchors: dict[str, str | None] = field(default_factory=dict)
+    grammar_meta: dict[str, Any] = field(default_factory=dict)
 
 
 def clean_non_negative_idioms(text: str) -> str:
@@ -487,11 +513,21 @@ def compile_hksl_utterance(
     bank: Any,
     *,
     semantic_retriever: Any | None = None,
+    llm_compiler: Any | None = None,
+    use_llm_grammar: bool = False,
     two_digit_style: Literal["place_value", "digits"] = "place_value",
     reorder_hksl: bool = True,
 ) -> CompiledUtterance:
     """Compile any Cantonese/Traditional Chinese utterance into verified HKSL clauses."""
+    from .discourse_grammar import build_utterance_discourse_directives
+
     ledgers = build_source_ledger(text, two_digit_style=two_digit_style)
+    discourse_state, spatial_directives, grammar_meta = build_utterance_discourse_directives(
+        text,
+        ledgers,
+        llm_compiler=llm_compiler,
+        use_llm_grammar=use_llm_grammar,
+    )
     compiled_clauses: list[CompiledClause] = []
 
     max_compound_len = max((len(k) for k in PROTECTED_CANTONESE_COMPOUNDS), default=0)
@@ -545,8 +581,30 @@ def compile_hksl_utterance(
             is_time=(gloss in _HKSL_TIME_GLOSSES),
         )
 
-    for ledger in ledgers:
+    for ledger, spatial in zip(ledgers, spatial_directives):
         c_text = ledger.text
+        # Authentic HKSL Figure-Ground spatial ordering (Tang 2015): Ground before Figure!
+        if spatial.figure_ground_reordered and spatial.gloss_override:
+            raw_tokens = [resolve_single_gloss(g, g, "compound") for g in spatial.gloss_override]
+            ordered = tuple(raw_tokens)
+            compiled_polarity: Polarity = ledger.polarity
+            nmm_cues = tuple(dict.fromkeys((*_hksl_nmm_cues_for_ledger(ledger), *spatial.extra_nmm_cues)))
+            hksl_cond_text = " ".join(t.matched_key or t.gloss for t in ordered) if ordered else c_text
+            anchored_cnt = sum(1 for t in ordered if t.matched_key is not None)
+            oov_list = tuple(t.surface for t in ordered if t.matched_key is None)
+            compiled_clauses.append(CompiledClause(
+                ledger=ledger,
+                tokens=ordered,
+                hksl_conditioning_text=hksl_cond_text,
+                nmm_cues=nmm_cues,
+                polarity=compiled_polarity,
+                rendered_anchor_count=anchored_cnt,
+                oov_tokens=oov_list,
+                dropped_tokens=(),
+                spatial=spatial,
+            ))
+            continue
+
         # Build quick map from local char offset -> QuantityObligation
         qty_by_start: dict[int, QuantityObligation] = {
             q.char_start: q for q in ledger.quantities
@@ -655,7 +713,17 @@ def compile_hksl_utterance(
         compiled_polarity: Polarity = (
             ledger.polarity if compiled_has_neg else "affirmative"
         )
-        nmm_cues = _hksl_nmm_cues_for_ledger(ledger)
+        # Authentic HKSL Topic-Comment fronting: if spatial directive identified a topic present
+        # in the clause tokens, move topic right after time anchors (with hksl_topic_brow_raise)
+        if reorder_hksl and spatial.topic and len(ordered) >= 3:
+            topic_hits = [t for t in ordered if t.surface == spatial.topic or t.gloss == spatial.topic or (t.matched_key == spatial.topic)]
+            if topic_hits:
+                first_t = topic_hits[0]
+                rest = [t for t in ordered if t is not first_t]
+                time_front = [t for t in rest if t.is_time]
+                non_time = [t for t in rest if not t.is_time]
+                ordered = tuple(time_front + [first_t] + non_time)
+        nmm_cues = tuple(dict.fromkeys((*_hksl_nmm_cues_for_ledger(ledger), *spatial.extra_nmm_cues)))
         hksl_cond_text = " ".join(t.matched_key or t.gloss for t in ordered) if ordered else c_text
         anchored_cnt = sum(1 for t in ordered if t.matched_key is not None)
         oov_list = tuple(t.surface for t in ordered if t.matched_key is None)
@@ -669,6 +737,7 @@ def compile_hksl_utterance(
             rendered_anchor_count=anchored_cnt,
             oov_tokens=oov_list,
             dropped_tokens=(),
+            spatial=spatial,
         ))
 
     verification = verify_compiled_utterance(text, compiled_clauses)
@@ -690,6 +759,8 @@ def compile_hksl_utterance(
         anchored_tokens=anchored_toks,
         oov_tokens=oov_toks,
         dropped_tokens=dropped_toks,
+        loci_anchors=discourse_state.export_loci_anchors(),
+        grammar_meta=grammar_meta,
     )
 
 

@@ -230,6 +230,7 @@ class AnchorPlan:
     nmm_cues: tuple[str, ...] = ()
     clause_index: int = 0
     polarity: str = "affirmative"
+    spatial: Any | None = None  # ClauseSpatialDirective
 
     @property
     def coverage(self) -> float:
@@ -491,6 +492,7 @@ class HKSLLexiconBank:
         self.metadata = dict(metadata or {})
         self._max_key_len = max((len(k) for k in self.entries), default=0)
         self.semantic_retriever: Any | None = None
+        self.grammar_compiler: Any | None = None
 
     def attach_semantic_retriever(self, retriever: Any | None) -> None:
         self.semantic_retriever = retriever
@@ -498,6 +500,9 @@ class HKSLLexiconBank:
     def attach_semantic_encoder(self, encoder: Any | None) -> None:
         if self.semantic_retriever is not None and encoder is not None:
             self.semantic_retriever.attach_encoder(encoder)
+
+    def attach_grammar_compiler(self, compiler: Any | None) -> None:
+        self.grammar_compiler = compiler
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -768,10 +773,16 @@ class HKSLLexiconBank:
         from .clause_compiler import compile_hksl_utterance
 
         effective_retriever = self.semantic_retriever if semantic_retriever is None else semantic_retriever
+        use_llm = (
+            self.grammar_compiler is not None
+            and os.getenv("OPENDEAF_V3_LLM_GRAMMAR", "").strip().lower() in {"1", "true", "yes"}
+        )
         compiled = compile_hksl_utterance(
             text,
             self,
             semantic_retriever=effective_retriever,
+            llm_compiler=self.grammar_compiler,
+            use_llm_grammar=use_llm,
             two_digit_style=two_digit_style,  # type: ignore[arg-type]
             reorder_hksl=reorder_hksl,
         )
@@ -866,6 +877,7 @@ class HKSLLexiconBank:
                         nmm_cues=clause.nmm_cues,
                         clause_index=clause.ledger.clause_index,
                         polarity=clause.polarity,
+                        spatial=clause.spatial,
                     )
                 )
 
