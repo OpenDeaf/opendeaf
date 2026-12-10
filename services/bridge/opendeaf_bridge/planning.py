@@ -198,7 +198,8 @@ _CJK_DECLARATIVE_NEG_CLAUSE_RE = re.compile(
     r"([\u3400-\u9fff]*)$"
 )
 
-_CLAUSE_SPLIT_RE = re.compile(r"[^.!?。！？;；]+[.!?。！？;；]*")
+# A period between digits belongs to the quantity (e.g. 3.5), including in eligibility checks.
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[^.!?。！？;；…]|(?<=\d)\.(?=\d))+[.!?。！？;；…]*")
 _STRIP_CLAUSE_EDGE_RE = re.compile(r"^[\s,.!?;:\-()、。，！？；：（）]+|[\s,.!?;:\-()、。，！？；：（）]+$")
 
 _HIGH_CONSEQUENCE_DIRECTIVE_RE = re.compile(

@@ -26,7 +26,7 @@ import os
 from pathlib import Path
 import re
 import tarfile
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -35,7 +35,7 @@ from safetensors.torch import load_file
 from opendeaf_pose.motion_v3 import unpack_chunk
 
 from ._pipeline import UnscalingVAEDecoderWrapper, load_vae, resolve_checkpoint_dir
-from .clause_compiler import CompiledUtterance
+from .clause_compiler import CompiledUtterance, _MODAL_CLASS, compile_hksl_utterance, verify_compiled_utterance
 
 _PUNCT_SPACE_RE = re.compile(r"[\s,，。！？!?；;、：:「」『』（）()\[\]\"'~～…—\-]+")
 _SLASH_SPLIT_RE = re.compile(r"[/／]+")
@@ -74,12 +74,9 @@ HKSL_CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
     # Negation & modality
     "唔": ("不",),
     "唔係": ("唔係", "不是"),
-    "唔要": ("不要",),
-    "唔好": ("唔好", "不好"),
     "冇": ("沒有",),
     "未": ("尚未",),
     "唔可以": ("不可以",),
-    "唔得": ("不可以",),
     "唔會": ("不會",),
     "唔識": ("不知道",),
     "唔知": ("不知道",),
@@ -89,7 +86,6 @@ HKSL_CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
     "唔開心": ("不開心",),
     "唔鍾意": ("不鍾意", "不喜歡"),
     "唔喜歡": ("不喜歡", "不鍾意"),
-    "唔好食": ("不好吃",),
     "唔怕": ("不怕",),
     # WH-questions
     "邊個": ("誰",),
@@ -233,6 +229,7 @@ class AnchorPlan:
     clause_index: int = 0
     polarity: str = "affirmative"
     spatial: Any | None = None  # ClauseSpatialDirective
+    unit_ranges: tuple[tuple[int, int], ...] = ()  # every signed or OOV unit, excluding transition gaps
 
     @property
     def coverage(self) -> float:
@@ -255,6 +252,54 @@ class UtteranceAnchorSchedule:
     @property
     def rendered_coverage(self) -> float:
         return float(self.rendered_anchored_tokens) / float(max(1, self.total_tokens))
+
+
+def retime_anchor_windows(windows: list[AnchorPlan], target_frames: int) -> list[AnchorPlan] | None:
+    """Retime complete lexical and OOV units to an explicit budget, with no cross-sign interpolation."""
+    natural = sum(window.total_frames for window in windows)
+    if natural == target_frames:
+        return windows
+    units = sum(len(window.unit_ranges) for window in windows)
+    if target_frames < units or not units or any(not w.unit_ranges for w in windows):
+        return None
+
+    def boundary(frame: int, completed: int) -> int:
+        # Reserve one frame per unit and distribute the remainder over original durations/gaps.
+        if natural == units:
+            return target_frames * frame // natural
+        return completed + (target_frames - units) * (frame - completed) // (natural - units)
+
+    def resize(tensor: torch.Tensor, start: int, end: int, length: int) -> torch.Tensor:
+        piece = tensor[:, start:end]
+        if length == end - start:
+            return piece
+        return torch.nn.functional.interpolate(
+            piece.transpose(1, 2), size=length, mode="linear", align_corners=length > 1,
+        ).transpose(1, 2)
+
+    result = []
+    offset = completed = 0
+    for window in windows:
+        start = boundary(offset, completed)
+        stop = boundary(offset + window.total_frames, completed + len(window.unit_ranges))
+        latents = window.anchor_latents.new_zeros((1, stop - start, window.anchor_latents.shape[-1]))
+        mask = window.anchor_mask.new_zeros((1, stop - start, 1))
+        mapped = {}
+        for a, b in window.unit_ranges:
+            first = boundary(offset + a, completed) - start
+            completed += 1
+            last = boundary(offset + b, completed) - start
+            mapped[(a, b)] = (first, last)
+            latents[:, first:last] = resize(window.anchor_latents, a, b, last - first)
+            mask[:, first:last] = resize(window.anchor_mask, a, b, last - first)
+        spans = []
+        for span in window.spans:
+            first, last = mapped[(span.start_frame, span.end_frame)]
+            spans.append(replace(span, start_frame=first, end_frame=last))
+        result.append(replace(window, anchor_latents=latents, anchor_mask=mask, spans=tuple(spans),
+                              total_frames=stop - start, unit_ranges=tuple(mapped.values())))
+        offset += window.total_frames
+    return result
 
 
 def trim_citation_latent(
@@ -591,6 +636,15 @@ class HKSLLexiconBank:
         if not cleaned or self._max_key_len == 0:
             return [(cleaned, None, None)] if cleaned else []
 
+        # Even the bounded legacy anchor API must respect clause-scoped operators.
+        # A greedy prefix lookup can otherwise anchor 好 or 要 inside an unknown modal.
+        if any(op in text for op in _MODAL_CLASS) or "唔要" in text or "唔得" in text:
+            compiled = compile_hksl_utterance(text, self, reorder_hksl=reorder_hksl)
+            return [
+                (t.surface, t.matched_key, self.entries[t.matched_key][0] if t.matched_key is not None else None)
+                for clause in compiled.clauses for t in clause.tokens
+            ]
+
         max_len = max(
             self._max_key_len,
             max((len(k) for k in HKSL_CANONICAL_ALIASES), default=0),
@@ -757,7 +811,7 @@ class HKSLLexiconBank:
         min_fluent_frames: int = 24,
         max_fluent_frames: int = 40,
         reorder_hksl: bool = True,
-        two_digit_style: str = "place_value",
+        two_digit_style: Literal["place_value", "digits"] | None = None,
         semantic_retriever: Any | None = None,
         compiled: CompiledUtterance | None = None,
     ) -> UtteranceAnchorSchedule | None:
@@ -773,8 +827,6 @@ class HKSLLexiconBank:
         """
         if sign_language.strip().lower() != "hksl":
             return None
-        from .clause_compiler import compile_hksl_utterance, verify_compiled_utterance
-
         provided_plan = compiled is not None
         if compiled is None:
             compiled = compile_hksl_utterance(
@@ -783,18 +835,23 @@ class HKSLLexiconBank:
                 llm_compiler=self.grammar_compiler,
                 use_llm_grammar=self.grammar_compiler is not None
                     and os.getenv("OPENDEAF_V3_LLM_GRAMMAR", "").strip().lower() in {"1", "true", "yes"},
-                two_digit_style=two_digit_style,
+                two_digit_style=two_digit_style or "place_value",
                 reorder_hksl=reorder_hksl,
             )
         else:
-            if compiled.source_text != text or not compiled.verification.passed or not verify_compiled_utterance(
-                text, compiled.clauses
-            ).passed:
+            if compiled.source_text != text or not compiled.verification.passed:
                 raise ValueError("An accepted HKSL plan must match the full source text and pass verification")
+            report = verify_compiled_utterance(text, compiled.clauses, two_digit_style=two_digit_style)
+            if not report.passed:
+                raise ValueError(f"Accepted HKSL plan failed source verification: {report.violations}")
+            if any(not c.tokens or any(not (t.matched_key or t.gloss).strip() for t in c.tokens)
+                   for c in compiled.clauses):
+                raise ValueError("Each accepted HKSL clause must contain nonempty signing units")
             if compiled.total_tokens != sum(len(c.tokens) for c in compiled.clauses):
                 raise ValueError("Accepted HKSL plan token count differs from the supplied units")
-            if len({c.ledger.clause_index for c in compiled.clauses}) != len(compiled.clauses):
-                raise ValueError("Accepted HKSL clause IDs must be unique")
+            if compiled.is_high_stakes != any(c.ledger.is_high_stakes for c in compiled.clauses):
+                raise ValueError("Accepted HKSL plan misstates the source's high-stakes flag")
+            compiled = replace(compiled, verification=report)
         if not compiled.clauses:
             return None
 
@@ -841,6 +898,7 @@ class HKSLLexiconBank:
                 mask_parts: list[torch.Tensor] = []
                 spans: list[AnchorSpan] = []
                 win_toks: list[Any] = []
+                unit_ranges: list[tuple[int, int]] = []
                 cursor = 0
 
                 while idx < len(unit_items):
@@ -872,6 +930,7 @@ class HKSLLexiconBank:
                         lat_parts.append(torch.zeros((u_len, self.latent_dim), dtype=torch.float32))
                         mask_parts.append(torch.zeros((u_len, 1), dtype=torch.float32))
                         rendered_oov += 1
+                    unit_ranges.append((cursor, cursor + u_len))
                     win_toks.append(tok)
                     cursor += u_len
                     idx += 1
@@ -897,6 +956,7 @@ class HKSLLexiconBank:
                         clause_index=clause.ledger.clause_index,
                         polarity=clause.polarity,
                         spatial=spatial,
+                        unit_ranges=tuple(unit_ranges),
                     )
                 )
 

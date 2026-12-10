@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -546,7 +547,7 @@ def _stream_clauses(text, plan):
     # A punctuation boundary always seals its prefix, regardless of the length
     # of the next clause. Never repack two clauses to fill a text budget.
     text = text.strip()
-    for match in re.finditer(r"[^。！？!?；;，,、.\n]+[。！？!?；;，,、.\n]*|[。！？!?；;，,、.\n]+", text):
+    for match in re.finditer(r"(?:[^。！？!?；;，,、.…\n]|(?<=\d)\.(?=\d))+[。！？!?；;，,、.…\n]*|[。！？!?；;，,、.…\n]+", text):
         block = match.group()
         start = load = 0
         # Fixed budgets (16 CJK characters / 10 Latin words). A later suffix
@@ -730,18 +731,18 @@ class OpenSignV3Engine:
             start = _clause_field(context, "char_start")
             end = _clause_field(context, "char_end")
             if start is None:
-                start = schedule.source_text.find(phrase, cursor)
+                start = end - len(phrase) if type(end) is int else schedule.source_text.find(phrase, cursor)
             if type(start) is not int or start < cursor:
                 return None
             if end is None:
                 end = start + len(phrase)
             if (type(end) is not int or end > len(schedule.source_text)
-                    or schedule.source_text[cursor:start].strip() or schedule.source_text[start:end] != phrase):
+                    or schedule.source_text[start:end] != phrase):
                 return None
             positions.append((start, end, context))
             cursor = end
-        if positions and schedule.source_text[cursor:].strip():
-            return None
+        # Every compiler ledger below must lie wholly within one exact source slice.
+        # This allows punctuation/whitespace gaps without allowing missing lexical content.
         result = {}
         i = 0
         for clause in schedule.compiled.clauses:
@@ -751,21 +752,72 @@ class OpenSignV3Engine:
                     i += 1
                 if i == len(positions) or not positions[i][0] <= ledger.char_start < ledger.char_end <= positions[i][1]:
                     return None
-                result[ledger.clause_index] = positions[i][2]
+                result[ledger.clause_index] = (i, positions[i][2])
             else:
-                result[ledger.clause_index] = ledger.text
+                result[ledger.clause_index] = (ledger.clause_index, ledger.text)
+        mapped = {index for index, _ in result.values()}
+        if any(i not in mapped and _clause_field(context, "duration_frames") is not None
+               for i, (_, _, context) in enumerate(positions)):
+            return None
         return result
 
+    @staticmethod
+    def _fit_schedule_timing(schedule, contexts, duration_frames, *, retime=True):
+        """Apply explicit per-context and total frame budgets before publishing the scheduled windows."""
+        from .lexicon_bank import retime_anchor_windows
+
+        # A bridge context may own several compiler clauses and windows.
+        fixed = {}
+        flexible = []
+        for i, window in enumerate(schedule.windows):
+            index, context = contexts[window.clause_index]
+            frames = _clause_field(context, "duration_frames")
+            if frames is None:
+                flexible.append(i)
+            else:
+                if type(frames) is not int or frames < 1:
+                    raise ValueError("Clause duration_frames must be a positive integer")
+                fixed.setdefault(index, (frames, []))[1].append(i)
+        budgets = list(fixed.values())
+        if duration_frames is not None:
+            if type(duration_frames) is not int or duration_frames < 1:
+                raise ValueError("duration_frames must be a positive integer")
+            remaining = duration_frames - sum(frames for frames, _ in budgets)
+            if flexible:
+                budgets.append((remaining, flexible))
+            elif remaining:
+                return None
+
+        windows = list(schedule.windows)
+        changed = False
+        for budget, indices in budgets:
+            group = [windows[i] for i in indices]
+            if budget == sum(w.total_frames for w in group):
+                continue
+            if not retime:
+                return None
+            resized = retime_anchor_windows(group, budget)
+            if resized is None:
+                return None
+            for i, window in zip(indices, resized, strict=True):
+                windows[i] = window
+            changed = True
+        if not changed:
+            return schedule
+        return replace(schedule, windows=tuple(windows), total_frames=sum(w.total_frames for w in windows))
+
     def prepare_anchor_schedule(self, text, *, sign_language="hksl", plan=None, duration_frames=None, use_lexicon=True):
-        """Compile the full utterance once when the caller's timing and clause metadata are compatible."""
+        """Compile once and publish the exact anchor timeline the renderer can consume."""
         if (not use_lexicon or self.lexicon_bank is None or self.cfm.config.mode != "euclidean_fk"
-                or sign_language.strip().lower() != "hksl" or duration_frames is not None):
+                or sign_language.strip().lower() != "hksl"):
             return None
-        if any(_clause_field(c, "duration_frames") is not None or _clause_field(c, "discontinuity", False)
-               or _clause_field(c, "sign_language", sign_language).strip().lower() != "hksl" for c in plan or ()):
+        if any((_clause_field(c, "sign_language") or sign_language).strip().lower() != "hksl" for c in plan or ()):
             return None
         schedule = self.lexicon_bank.plan_utterance_anchors(text, sign_language=sign_language, device=self.device)
-        return schedule if schedule is not None and self._schedule_contexts(schedule, plan) is not None else None
+        if schedule is None:
+            return None
+        contexts = self._schedule_contexts(schedule, plan)
+        return self._fit_schedule_timing(schedule, contexts, duration_frames) if contexts is not None else None
 
     @torch.inference_mode()
     def stream_chunks(
@@ -812,12 +864,17 @@ class OpenSignV3Engine:
         if anchor_schedule is _AUTO_SCHEDULE:
             anchor_schedule = self.prepare_anchor_schedule(text, sign_language=sign_language, plan=plan,
                                                           duration_frames=duration_frames, use_lexicon=use_lexicon)
-        elif anchor_schedule is not None:
+        contexts = None
+        if anchor_schedule is not None:
             if (not use_bank or sign_language.strip().lower() != "hksl" or anchor_schedule.source_text != text
-                    or duration_frames is not None or any(_clause_field(c, "duration_frames") is not None
-                    or _clause_field(c, "discontinuity", False)
-                    or _clause_field(c, "sign_language", sign_language).strip().lower() != "hksl" for c in plan or ())):
-                raise ValueError("Accepted HKSL schedule conflicts with the requested text, language or timing")
+                    or any((_clause_field(c, "sign_language") or sign_language).strip().lower() != "hksl"
+                           for c in plan or ())):
+                raise ValueError("Accepted HKSL schedule conflicts with the requested text or language")
+            contexts = self._schedule_contexts(anchor_schedule, plan)
+            if contexts is None:
+                raise ValueError("Caller clause spans do not cover the accepted HKSL schedule")
+            if self._fit_schedule_timing(anchor_schedule, contexts, duration_frames, retime=False) is None:
+                raise ValueError("Accepted HKSL schedule conflicts with the requested timing")
         clause_lengths = {}
         if anchor_schedule is not None:
             for win in anchor_schedule.windows:
@@ -829,56 +886,29 @@ class OpenSignV3Engine:
 
         def _iter_scheduled_items():
             if anchor_schedule is not None:
-                contexts = self._schedule_contexts(anchor_schedule, plan)
-                if contexts is None:
-                    raise ValueError("Caller clause spans do not cover the accepted HKSL schedule")
                 for i, win in enumerate(anchor_schedule.windows):
                     yield contexts[win.clause_index], win, i + 1 == len(anchor_schedule.windows)
                 return
-            for clause, is_last_raw in _stream_clauses(text, plan):
-                phrase = clause if isinstance(clause, str) else _clause_field(clause, "text")
-                if not isinstance(phrase, str) or not phrase.strip():
-                    raise ValueError("Each clause needs nonempty text")
-                clause_lang = _clause_field(clause, "sign_language", sign_language)
-                explicit_dur = _clause_field(clause, "duration_frames")
-                if use_bank and clause_lang.strip().lower() == "hksl" and explicit_dur is None and duration_frames is None:
-                    utt_sched = self.lexicon_bank.plan_utterance_anchors(
-                        phrase,
-                        sign_language=clause_lang,
-                        device=self.device,
-                        dtype=torch.float32,
-                    )
-                    if utt_sched is not None and utt_sched.windows:
-                        for w_idx, win in enumerate(utt_sched.windows):
-                            yield (
-                                clause,
-                                win,
-                                is_last_raw and (w_idx == len(utt_sched.windows) - 1),
-                            )
-                        continue
-                fallback_ap = (
-                    self.lexicon_bank.plan_anchors_for_text(
-                        phrase, sign_language=clause_lang, device=self.device, dtype=torch.float32
-                    )
-                    if use_bank
-                    else None
-                )
-                yield (clause, fallback_ap, is_last_raw)
+            for i, (clause, is_last_raw) in enumerate(_stream_clauses(text, plan)):
+                yield (i, clause), None, is_last_raw
 
-        for item_idx, (clause, anchor_plan, last) in enumerate(_iter_scheduled_items()):
+        previous_context = None
+        for (context_index, clause), anchor_plan, last in _iter_scheduled_items():
             if anchor_schedule is not None and anchor_plan.clause_index != previous_clause:
                 window_start_in_clause = 0
                 previous_clause = anchor_plan.clause_index
-            if item_idx == 0 or _clause_field(clause, "discontinuity", False):
-                if _clause_field(clause, "discontinuity", False):
-                    cache.reset()
-                    smoother.reset()
-                    root_anchor = None
-                    latent_history = id_history = None
-                    prev_tail = None
+            if context_index != previous_context and _clause_field(clause, "discontinuity", False):
+                cache.reset()
+                smoother.reset()
+                root_anchor = None
+                latent_history = id_history = None
+                prev_tail = None
+            previous_context = context_index
             phrase = clause if isinstance(clause, str) else _clause_field(clause, "text")
+            if not isinstance(phrase, str) or not phrase.strip():
+                raise ValueError("Each clause needs nonempty text")
             controls = _clause_field(clause, "controls_requested", _clause_field(clause, "nmm_tags", ()))
-            clause_lang = _clause_field(clause, "sign_language", sign_language)
+            clause_lang = _clause_field(clause, "sign_language") or sign_language
             # Align Qwen3-4B conditioning text with the clause's compiled HKSL anchor sequence
             cond_phrase = (
                 anchor_plan.conditioning_text
@@ -894,19 +924,18 @@ class OpenSignV3Engine:
                 caption_register=_clause_field(clause, "caption_register", caption_register),
             )
             clause_start = offset
-            if last and duration_frames is not None:
+            if anchor_plan is not None:
+                horizon = end = offset + anchor_plan.total_frames
+            elif last and duration_frames is not None:
                 horizon = end = duration_frames
             else:
                 length = _clause_field(clause, "duration_frames")
                 if length is None:
-                    if anchor_plan is not None:
-                        length = int(anchor_plan.total_frames)
-                    else:
-                        length = math.ceil(self.cfm.predict_duration(cond).mean_frames.item())
+                    length = math.ceil(self.cfm.predict_duration(cond).mean_frames.item())
                 if type(length) is not int or length <= 0:
                     raise ValueError("Clause duration_frames must be a positive integer")
                 horizon = end = offset + length
-                if not last and anchor_schedule is None:
+                if not last:
                     # Switch conditioning only between complete streaming commits.
                     tail = max(0, end - first_chunk_frames)
                     end = first_chunk_frames + math.ceil(tail / steady_chunk_frames) * steady_chunk_frames
@@ -920,18 +949,8 @@ class OpenSignV3Engine:
                 if anchor_plan is not None:
                     loc0 = offset - clause_start
                     loc1 = loc0 + n
-                    t_ap = anchor_plan.total_frames
-                    if loc0 < t_ap:
-                        if loc1 <= t_ap:
-                            a_lat = anchor_plan.anchor_latents[:, loc0:loc1]
-                            a_mask = anchor_plan.anchor_mask[:, loc0:loc1]
-                        else:
-                            avail = t_ap - loc0
-                            a_lat = torch.zeros((1, n, anchor_plan.anchor_latents.shape[-1]),
-                                                device=self.device, dtype=torch.float32)
-                            a_mask = torch.zeros((1, n, 1), device=self.device, dtype=torch.float32)
-                            a_lat[:, :avail] = anchor_plan.anchor_latents[:, loc0:t_ap]
-                            a_mask[:, :avail] = anchor_plan.anchor_mask[:, loc0:t_ap]
+                    a_lat = anchor_plan.anchor_latents[:, loc0:loc1]
+                    a_mask = anchor_plan.anchor_mask[:, loc0:loc1]
                 sample_kw = dict(
                     kv_cache=cache, frame_offset=offset,
                     anchor_latents=a_lat, anchor_mask=a_mask,
@@ -987,10 +1006,11 @@ class OpenSignV3Engine:
                         root_anchor = root[0].detach().clone()
                     limits = torch.tensor((0.06, 0.025, 0.05), device=root.device, dtype=root.dtype)
                     root = root_anchor + (root - root_anchor).clamp(-limits, limits)
-                if root.shape[0] >= 2:
+                if n == 1 and prev_tail is not None:
+                    # The seam derivative uses the last two emitted frames, even across a short commit.
+                    prev_tail = tuple(torch.cat((prev[-1:], cur.detach())) for prev, cur in zip(prev_tail, (root, rot, face)))
+                else:
                     prev_tail = (root[-2:].detach().clone(), rot[-2:].detach().clone(), face[-2:].detach().clone())
-                elif root.shape[0] == 1:
-                    prev_tail = (root[-1:].detach().clone(), rot[-1:].detach().clone(), face[-1:].detach().clone())
                 frames = motion_frames(root, rot, _gate_tongue(face, rig_capability))
                 offset += n
                 chunk_id += 1

@@ -744,11 +744,14 @@ def motion_v3_civic_verify(req: CivicVerifyRequest):
         supported_sign_languages=SUPPORTED_NEURAL_SIGN_LANGUAGES,
         force_high_stakes=req.is_high_stakes,
     )
-    receipt = motion_v3_runtime.build_civic_receipt(
-        req.text,
-        sign_language=req.sign_language,
-        is_high_stakes=bool(elig.get("is_high_stakes", False) or req.is_high_stakes),
-    )
+    try:
+        receipt = motion_v3_runtime.build_civic_receipt(
+            req.text,
+            sign_language=req.sign_language,
+            is_high_stakes=bool(elig.get("is_high_stakes", False) or req.is_high_stakes),
+        )
+    except ModelBusyError as exc:
+        raise HTTPException(503, "The OpenSign V3 worker is busy.", headers={"Retry-After": "1"}) from exc
     receipt["eligibility_status"] = elig.get("status")
     return receipt
 
@@ -761,6 +764,16 @@ def _resolve_v3_clause_plans(command: MotionV3SynthesisCommand) -> tuple[ClauseP
             nmm_tags=command.nmm_tags,
             force_high_stakes=command.is_high_stakes,
         )
+    def gap_is_separator(start: int, end: int) -> bool:
+        # Decimal points are part of source quantities, even between client-supplied spans.
+        for i in range(start, end):
+            ch = command.text[i]
+            if ch == "." and command.text[i-1:i].isdigit() and command.text[i+1:i+2].isdigit():
+                return False
+            if not (ch.isspace() or ch in "。！？!?；;，,、.…"):
+                return False
+        return True
+
     resolved: list[ClausePlan] = []
     offset = 0
     for idx, item in enumerate(command.plan):
@@ -778,8 +791,14 @@ def _resolve_v3_clause_plans(command: MotionV3SynthesisCommand) -> tuple[ClauseP
             sign_language=command.sign_language.strip().lower(),
             is_high_stakes=command.is_high_stakes or item.is_high_stakes,
         )
-        c_start = item.char_start if item.char_start is not None else offset
-        c_end = item.char_end if item.char_end is not None else (c_start + len(item.text))
+        c_start = item.char_start
+        if c_start is None:
+            c_start = item.char_end - len(item.text) if item.char_end is not None else command.text.find(item.text, offset)
+        c_end = item.char_end if item.char_end is not None else c_start + len(item.text)
+        if c_start < offset or c_end > len(command.text) or command.text[c_start:c_end] != item.text:
+            raise ValueError("Clause text and character offsets must match the source in order")
+        if not gap_is_separator(offset, c_start):
+            raise ValueError("Clause plan omits source text")
         offset = c_end
         resolved.append(
             ClausePlan(
@@ -797,6 +816,8 @@ def _resolve_v3_clause_plans(command: MotionV3SynthesisCommand) -> tuple[ClauseP
                 source_span_id=item.source_span_id,
             )
         )
+    if not gap_is_separator(offset, len(command.text)):
+        raise ValueError("Clause plan omits source text")
     return tuple(resolved)
 
 
@@ -1107,7 +1128,11 @@ async def motion_v3_stream(websocket: WebSocket):
                 code = "safety_blocked" if eligibility["is_high_stakes"] else eligibility["status"]
                 await fail(code, eligibility["reason"])
                 return
-            clause_plans = _resolve_v3_clause_plans(command)
+            try:
+                clause_plans = _resolve_v3_clause_plans(command)
+            except ValueError as exc:
+                await fail("invalid_request", str(exc))
+                return
 
         async def send_stream(cancel_scope: anyio.CancelScope):
             try:

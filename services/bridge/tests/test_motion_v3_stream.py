@@ -203,6 +203,15 @@ def test_malformed_commands_close_with_protocol_error(client, command):
     assert read_error(client, command) == "invalid_request"
 
 
+def test_partial_client_clause_plan_is_rejected_before_synthesis(client):
+    assert read_error(client, {
+        "type": "synthesize",
+        "text": "我唔飲水",
+        "plan": [{"text": "我"}, {"text": "飲水"}],
+        "fallback_sample": True,
+    }) == "invalid_request"
+
+
 def test_pack_stream_loci_and_empty_final_chunk():
     stream_id = "01234567-89AB-4DEF-8123-0123456789AB"
     start, loci, chunks = stream_frames_as_od3m_chunks(

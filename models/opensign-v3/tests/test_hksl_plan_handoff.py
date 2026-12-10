@@ -13,8 +13,7 @@ from opensign_v3.lexicon_bank import HKSLLexiconBank
 from opensign_v3.vae import MotionVAEConfig
 
 
-def make_engine():
-    words = ("我", "你", "食", "飯", "幫")
+def make_engine(words=("我", "你", "食", "飯", "幫")):
     bank = HKSLLexiconBank(
         {word: [{"clip_id": word, "source_dataset": "fixture"}] for word in words},
         {word: torch.zeros(5, 3) for word in words}, latent_dim=3,
@@ -56,6 +55,106 @@ def test_render_and_receipt_share_the_exact_full_source_schedule(monkeypatch):
     assert runtime.build_civic_receipt(text, anchor_schedule=None)["verification_passed"] is False
 
 
+@pytest.mark.parametrize(("text", "clauses"), [
+    ("我食飯.你飲茶", ["我食飯", "你飲茶"]),
+    ("我食飯...你飲茶", ["我食飯", "你飲茶"]),
+    ("。 我食飯……你飲茶。", ["我食飯", "你飲茶"]),
+    ("3.5 毫克，唔好空肚食", ["3.5 毫克", "唔好空肚食"]),
+])
+def test_bridge_default_spans_align_with_the_compiled_full_source(text, clauses):
+    from opendeaf_bridge.main import MotionV3SynthesisCommand, _resolve_v3_clause_plans
+
+    engine, _ = make_engine()
+    plan = _resolve_v3_clause_plans(MotionV3SynthesisCommand(type="synthesize", text=text))
+    schedule = engine.prepare_anchor_schedule(text, plan=plan)
+    assert [c.ledger.text for c in schedule.compiled.clauses] == clauses
+    if text.startswith("3.5"):
+        quantity, = schedule.compiled.clauses[0].ledger.quantities
+        assert quantity.literal_digits == "3.5" and quantity.unit == "毫克"
+
+
+def test_client_spans_align_across_punctuation_and_repetitions():
+    from opendeaf_bridge.main import MotionV3SynthesisCommand, _resolve_v3_clause_plans
+
+    engine, _ = make_engine()
+    text = "。 我食飯。 我食飯，你飲茶"
+    command = MotionV3SynthesisCommand(type="synthesize", text=text, plan=[
+        {"text": "我食飯"}, {"text": "我食飯", "char_end": 10}, {"text": "你飲茶"},
+    ])
+    plan = _resolve_v3_clause_plans(command)
+    assert [(c.char_start, c.char_end) for c in plan] == [(2, 5), (7, 10), (11, 14)]
+    assert engine.prepare_anchor_schedule(text, plan=plan) is not None
+
+
+@pytest.mark.parametrize(("text", "items"), [
+    ("我食，你食", [{"text": "我食"}, {"text": "你食", "char_start": 2}]),
+    ("我唔好食", [{"text": "我"}, {"text": "食"}]),
+    ("食飯，唔好去", [{"text": "食飯"}]),
+    ("3.5毫克", [{"text": "3"}, {"text": "5毫克"}]),
+])
+def test_client_plan_must_cover_the_source(text, items):
+    from opendeaf_bridge.main import MotionV3SynthesisCommand, _resolve_v3_clause_plans
+
+    with pytest.raises(ValueError, match="source"):
+        _resolve_v3_clause_plans(MotionV3SynthesisCommand(type="synthesize", text=text, plan=items))
+
+
+def test_timed_render_uses_exact_receipted_windows_and_preserves_modal(monkeypatch):
+    engine, bank = make_engine(words=("不好", "等", "我", "食"))
+    text = "唔好等。我食"
+    for value, word in enumerate(("等", "我", "食"), 1):
+        bank.latents_by_clip[word].fill_(value)
+    plan = [{"text": "唔好等", "duration_frames": 6, "sign_language": None}, {"text": "我食"}]
+    monkeypatch.setattr(bank, "plan_anchors_for_text", lambda *a, **kw: pytest.fail("legacy modal alias"))
+    make_schedule = bank.plan_utterance_anchors
+    calls = []
+    def record(source, **kwargs):
+        calls.append(source)
+        return make_schedule(source, window_max_frames=5, fluent_trim=False, **kwargs)
+    monkeypatch.setattr(bank, "plan_utterance_anchors", record)
+
+    masks = []
+    original_draw = engine.cfm.sample_chunk_cached
+    def draw(*args, **kwargs):
+        masks.append(kwargs["anchor_mask"])
+        return original_draw(*args, **kwargs)
+    monkeypatch.setattr(engine.cfm, "sample_chunk_cached", draw)
+    runtime = MotionV3Runtime()
+    monkeypatch.setattr(runtime, "_require_engine", lambda: (engine, {}))
+    stream = runtime._prepare_stream_synthesis(text, plan, 3, 6, {"duration_frames": 13})
+    schedule = stream.anchor_schedule
+    assert [len(c) for c in stream.motion] == [3, 6, 4]
+    assert calls == [text]
+    assert sum(w.total_frames for w in schedule.windows if w.clause_index == 0) == 6
+    torch.testing.assert_close(torch.cat(masks, dim=1), torch.cat([w.anchor_mask for w in schedule.windows], dim=1))
+    receipt = runtime.build_civic_receipt(text, anchor_schedule=schedule)
+    assert receipt["verification_passed"] and receipt["windows"][-1]["end_frame"] == 13
+    assert [a["clip_id"] for w in receipt["windows"] for a in w["anchors"]] == ["等", "我", "食"]
+    assert "唔好" in receipt["clauses"][0]["glosses"]
+    assert all(w.total_frames >= len(w.unit_ranges) for w in schedule.windows)
+    for win in schedule.windows:
+        for span in win.spans:
+            actual = win.anchor_latents[:, span.start_frame:span.end_frame]
+            assert torch.all(actual == bank.latents_by_clip[span.clip_id][0])
+
+
+def test_unavailable_or_explicitly_disabled_schedule_never_recompiles(monkeypatch):
+    engine, bank = make_engine()
+    monkeypatch.setattr(bank, "plan_anchors_for_text", lambda *a, **kw: pytest.fail("fallback recompiled"))
+    # Two signed units cannot be represented in one frame.
+    assert engine.prepare_anchor_schedule("我食", duration_frames=1) is None
+    monkeypatch.setattr(bank, "plan_utterance_anchors", lambda *a, **kw: pytest.fail("fallback recompiled"))
+    captured = []
+    original = engine.cfm.sample_chunk_cached
+    def draw(*args, **kwargs):
+        captured.append(kwargs["anchor_mask"])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(engine.cfm, "sample_chunk_cached", draw)
+    for duration in (1, 10):
+        assert len(list(engine.stream_chunks("我食", duration_frames=duration, anchor_schedule=None))[0]) == min(3, duration)
+    assert captured and all(mask is None for mask in captured)
+
+
 def test_trusted_compiled_order_reaches_condition_and_window(monkeypatch):
     engine, bank = make_engine()
     text = "我食"
@@ -92,3 +191,40 @@ def test_exact_clip_validation_and_ambiguous_direction_across_windows():
     bad_plan = replace(original, clauses=(replace(clause, tokens=(invalid, *clause.tokens[1:])),))
     with pytest.raises(ValueError, match="unavailable bank entry"):
         bank.plan_utterance_anchors(original.source_text, compiled=bad_plan)
+
+
+def test_single_frame_window_tail_preserves_emitted_velocity(monkeypatch):
+    from opensign_v3 import inference
+
+    engine, bank = make_engine()
+    text = "我，食"
+    for key in bank.latents_by_clip:
+        bank.latents_by_clip[key] = torch.zeros(10, 3)
+    schedule = bank.plan_utterance_anchors(text, fluent_trim=False)
+    assert [win.total_frames for win in schedule.windows] == [10, 10]
+    draw = engine.cfm.sample_chunk_cached
+    pack = inference.motion_frames
+    stitch = inference.stitch_seam_c1
+    emitted, seams = [], []
+
+    def moving_chunk(cond, n, horizon, **kwargs):
+        out, cache = draw(cond, n, horizon, **kwargs)
+        out.root_xyz[0, :, 0] = (torch.arange(n) + kwargs["frame_offset"]) * 0.001
+        return out, cache
+
+    def record(root, rot, face):
+        emitted.append(root.clone())
+        return pack(root, rot, face)
+
+    def check_tail(root, rot, face, *args, **kwargs):
+        assert len(root) == len(rot) == len(face) == 2
+        torch.testing.assert_close(root, torch.cat(emitted)[-2:])
+        assert root[1, 0] > root[0, 0]
+        seams.append(len(torch.cat(emitted)))
+        return stitch(root, rot, face, *args, **kwargs)
+
+    monkeypatch.setattr(engine.cfm, "sample_chunk_cached", moving_chunk)
+    monkeypatch.setattr(inference, "motion_frames", record)
+    monkeypatch.setattr(inference, "stitch_seam_c1", check_tail)
+    assert sum(map(len, engine.stream_chunks(text, anchor_schedule=schedule))) == 20
+    assert seams == [10]

@@ -533,23 +533,25 @@ class MotionV3Runtime:
         """Build a machine-verifiable civic receipt using the loaded HKSL compiler & bank."""
         import hashlib
 
-        loaded = self._loaded_state
-        bank = getattr(loaded.engine, "lexicon_bank", None) if loaded is not None else None
         clauses_summary: list[dict[str, Any]] = []
         oov_spans: list[str] = []
         semantic_matches: list[dict[str, str]] = []
         anchor_coverage = 0.0
         dropped_token_count = 0
-        verification_passed = True
+        verification_passed = False
         violations: list[str] = []
 
         schedule = anchor_schedule
         if anchor_schedule is _PREVIEW_PLAN:
-            schedule = (bank.plan_utterance_anchors(text, sign_language="hksl")
-                        if sign_language.strip().lower() == "hksl" and bank is not None else None)
-        elif schedule is None:
-            verification_passed = False
-            violations.append("rendered_schedule_unavailable")
+            schedule = None
+            loaded = self._loaded_state
+            bank = getattr(loaded.engine, "lexicon_bank", None) if loaded is not None else None
+            if sign_language.strip().lower() == "hksl" and bank is not None:
+                with self._synthesis_slot():
+                    schedule = bank.plan_utterance_anchors(text, sign_language="hksl")
+        if schedule is None:
+            violations.append("preview_schedule_unavailable" if anchor_schedule is _PREVIEW_PLAN
+                              else "rendered_schedule_unavailable")
         elif schedule.source_text != text:
             raise ValueError("Receipt source differs from the rendered schedule")
 

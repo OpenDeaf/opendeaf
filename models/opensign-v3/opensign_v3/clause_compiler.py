@@ -53,7 +53,7 @@ NON_NEGATIVE_IDIOMS: tuple[str, ...] = (
 
 # These are source-side operators, not translations into individual HKSL signs.
 _MODAL_CLASS = {
-    **dict.fromkeys(("唔使", "不用", "不必", "無須", "无须", "毋須", "無需", "无需", "唔需要", "不需要"), "neg_modal"),
+    **dict.fromkeys(("唔使", "不用", "不必", "無須", "无须", "毋須", "無需", "无需", "無需要", "无需要", "唔需要", "不需要"), "neg_modal"),
     **dict.fromkeys(("唔好", "不要", "禁止", "嚴禁", "严禁", "切勿", "唔准", "不准", "唔可以", "不可以", "不可", "別", "别"), "prohibitive"),
 }
 
@@ -247,7 +247,7 @@ PROTECTED_CANTONESE_COMPOUNDS: dict[str, tuple[str, ...]] = {
 }
 
 # Punctuation & Cantonese discourse boundary markers that start a NEW independent clause
-_PUNCT_BOUNDARY_RE = re.compile(r"[。！？!?；;，,、\n]+")
+_PUNCT_BOUNDARY_RE = re.compile(r"[。！？!?；;，,、…\n]+|(?<!\d)\.|\.(?!\d)")
 _CANTONESE_CLAUSE_STARTERS: tuple[str, ...] = (
     "只要", "就可以", "但係", "但是", "所以", "因為", "叫我哋", "留返",
     "記住", "係咪", "市民請", "請前往", "前面", "而家", "即刻",
@@ -261,12 +261,18 @@ _FILLER_PARTICLES: frozenset[str] = frozenset({
     "吖", "㗎", "架", "啲", "個", "就", "都", "仲", "先", "晒", "曬", "咁", "喺",
 })
 
-_MODAL_WORDS = sorted((w for w in _MODAL_CLASS if len(w) > 1), key=len, reverse=True)
-# Bare 別 can introduce an imperative. Inside 特別/區別 or 別人 it is lexical.
-_MODAL_PATTERN = "|".join(_MODAL_WORDS) + r"|(?:^|(?<=[你您佢請请]))[別别](?![人個个的種种處处])"
-# Negating 使用 or 可能 does not form the adjacent operator 唔使 or 不可.
-_NEG_LEX_RE = re.compile(r"唔(?=使用)|不(?=可能)|" + _MODAL_PATTERN + r"|唔係|唔會|唔得|唔知|唔識|唔明|唔|冇|沒有|没有|未|不是|不會|不")
+_MODAL_PATTERN = "|".join(sorted(_MODAL_CLASS, key=len, reverse=True))
+# These lexical units overlap a possible operator in the source. Reserve the
+# whole word in both the ledger and the tokenizer, even if only 人 or 能 has a clip.
 _A_NOT_A_RE = re.compile(r"([\u4e00-\u9fff])(?:唔|不)\1|係咪|係唔係|有冇|有沒有|是不是")
+_NON_OPERATOR_WORD_RE = re.compile(
+    "|".join(re.escape(word) for word in sorted(NON_NEGATIVE_IDIOMS, key=len, reverse=True))
+    + "|" + _A_NOT_A_RE.pattern + "|"
+    r"[特區区分類类級级性個个告離离識识辨鑑鉴判差訣诀永臨临組组國国][別别]"
+    r"|[別别][人個个的種种處处名稱称墅扭字離离樣样緻致]"
+    r"|(?<=唔)使用|(?<=不)可能"
+)
+_NEG_LEX_RE = re.compile(_MODAL_PATTERN + r"|唔係|唔會|唔得|唔知|唔識|唔明|唔|冇|沒有|没有|未|不是|不會|不")
 _WH_RE = re.compile(r"點解|為什麼|點樣|怎樣|邊個|誰|邊度|哪裡|幾時|何時|幾點|幾多|多少|乜嘢|咩|什麼|甚麼")
 _POLAR_RE = re.compile(r"[?？]$|未[呀啊呢啦]?$|嗎$|嘛$|係咪|係唔係|有冇|有沒有")
 _COND_RE = re.compile(r"^(?:如果|只要|假如|假若|若果|萬一)")
@@ -364,11 +370,9 @@ def clean_non_negative_idioms(text: str) -> str:
     def mask(m: re.Match[str]) -> str:
         return " " * len(m.group())
 
-    s = _A_NOT_A_RE.sub(mask, text)
+    s = _NON_OPERATOR_WORD_RE.sub(mask, text)
     # Clause-final 未呀/未？ is a polar completion question ("have you yet?"), not declarative negation
     s = re.sub(r"未[呀啊呢啦]?(?=$|[?？!！。，,\s])", mask, s)
-    for idiom in NON_NEGATIVE_IDIOMS:
-        s = s.replace(idiom, " " * len(idiom))
     return s
 
 
@@ -488,7 +492,7 @@ _HKSL_TIME_GLOSSES: frozenset[str] = frozenset({
     "星期二", "星期三", "星期四", "星期五", "星期六", "星期日",
 })
 _HKSL_NEG_GLOSSES: frozenset[str] = frozenset(_MODAL_CLASS) | frozenset({
-    "不", "唔", "唔要", "唔得", "唔係", "沒有", "冇", "不會", "不知道", "尚未", "唔明",
+    "不", "唔", "唔要", "唔得", "唔係", "不是", "沒有", "冇", "不會", "不知道", "尚未", "唔明", "不明白",
 })
 _HKSL_WH_GLOSSES: frozenset[str] = frozenset({
     "點解", "為什麼", "點樣", "怎樣", "誰", "邊度", "哪裡", "何時", "幾點", "什麼", "甚麼", "多少",
@@ -550,9 +554,16 @@ def compile_hksl_utterance(
     max_compound_len = max((len(k) for k in PROTECTED_CANTONESE_COMPOUNDS), default=0)
     max_bank_len = max(getattr(bank, "_max_key_len", 0), max_compound_len, 4)
 
-    def resolve_single_gloss(surface: str, gloss: str, origin: Literal["exact", "compound", "numeral", "semantic", "oov"]) -> CompiledToken:
-        hit = bank._lookup_key(gloss) if bank is not None else None
+    def resolve_single_gloss(
+        surface: str, gloss: str, origin: Literal["exact", "compound", "numeral", "semantic", "oov"],
+        *, allow_semantic: bool = True,
+    ) -> CompiledToken:
         modal = _MODAL_CLASS.get(gloss)
+        # Only the source matcher can designate an operator. An OOV run can
+        # spell the same characters after a candidate was rejected in context.
+        if origin == "oov" and modal is not None:
+            return CompiledToken(surface, gloss, None, None, None, "oov")
+        hit = bank._lookup_key(gloss) if bank is not None else None
         if hit is not None and _MODAL_CLASS.get(hit[0]) != modal:
             # A bank alias such as 唔好 → 不好 may describe quality, not prohibition.
             hit = None
@@ -573,11 +584,11 @@ def compile_hksl_utterance(
                 is_time=(mkey in _HKSL_TIME_GLOSSES or gloss in _HKSL_TIME_GLOSSES),
             )
         # Optional calibrated Qwen3-4B semantic retrieval (ONLY for >=2-char whole words!)
-        if modal is None and semantic_retriever is not None and len(gloss) >= 2:
+        if allow_semantic and gloss not in _HKSL_NEG_GLOSSES and semantic_retriever is not None and len(gloss) >= 2:
             sem_key = semantic_retriever.retrieve(gloss)
             if sem_key is not None and bank is not None:
                 sem_hit = bank._lookup_key(sem_key)
-                if sem_hit is not None and sem_hit[0] not in _MODAL_CLASS:
+                if sem_hit is not None and sem_hit[0] not in _HKSL_NEG_GLOSSES:
                     mkey, entry = sem_hit
                     return CompiledToken(
                         surface=surface,
@@ -632,7 +643,12 @@ def compile_hksl_utterance(
         }
         # Keep source operators intact even if a longer bank label spans the boundary,
         # or if the bank has only a prohibitive sign for an optional instruction.
-        modal_spans = {m.start(): m for m in source_negations(c_text) if m.group() in _MODAL_CLASS}
+        lexical_words = {m.start(): m for m in _NON_OPERATOR_WORD_RE.finditer(c_text)}
+        word_interiors = {j for m in lexical_words.values() for j in range(m.start() + 1, m.end())}
+        operator_spans = {
+            m.start(): m for m in source_negations(c_text)
+            if m.group() in _MODAL_CLASS or m.end() in lexical_words
+        }
 
         raw_tokens: list[CompiledToken] = []
         oov_buf: list[str] = []
@@ -647,11 +663,11 @@ def compile_hksl_utterance(
                     raw_tokens.append(resolve_single_gloss(s, s, "oov"))
 
         while i < n:
-            if i in modal_spans:
+            if i in operator_spans:
                 flush_oov()
-                op = modal_spans[i]
-                raw_tokens.append(resolve_single_gloss(op.group(), op.group(), "exact"))
-                i = op.end()
+                word = operator_spans[i]
+                raw_tokens.append(resolve_single_gloss(word.group(), word.group(), "exact", allow_semantic=False))
+                i = word.end()
                 continue
 
             # 1. Deterministic WFST numeral / time / currency / identifier span
@@ -664,7 +680,7 @@ def compile_hksl_utterance(
                 continue
 
             # Skip whitespace or stray punctuation inside clause
-            if c_text[i].isspace() or _PUNCT_BOUNDARY_RE.match(c_text[i]):
+            if c_text[i].isspace() or _PUNCT_BOUNDARY_RE.match(c_text, i):
                 flush_oov()
                 i += 1
                 continue
@@ -672,10 +688,11 @@ def compile_hksl_utterance(
             # 2. Protected Cantonese compound barrier (ALWAYS checked BEFORE greedy substring!)
             comp_matched = None
             comp_len = 0
-            hi_c = min(n, i + max_compound_len)
+            word_end = min((start for start in operator_spans if start > i), default=n)
+            hi_c = min(word_end, i + max_compound_len)
             for end in range(hi_c, i + 1, -1):
                 cand = c_text[i:end]
-                if cand in PROTECTED_CANTONESE_COMPOUNDS:
+                if cand in PROTECTED_CANTONESE_COMPOUNDS and end not in word_interiors:
                     comp_matched = cand
                     comp_len = end - i
                     break
@@ -698,12 +715,12 @@ def compile_hksl_utterance(
             # 3. Exact bank lookup (prefer >=2 char matches; allow 1-char only when NOT inside a protected compound)
             bank_matched = None
             bank_len = 0
-            hi_b = min(n, i + max_bank_len)
+            hi_b = min(word_end, i + max_bank_len)
             for end in range(hi_b, i, -1):
+                if end in word_interiors:
+                    continue
                 # Do not cross into an upcoming numeral obligation
                 if any(q_start < end for q_start in qty_by_start if q_start > i):
-                    continue
-                if any(i < start < end for start in modal_spans):
                     continue
                 cand = c_text[i:end]
                 if cand in _MODAL_CLASS:
@@ -719,6 +736,13 @@ def compile_hksl_utterance(
                 flush_oov()
                 raw_tokens.append(resolve_single_gloss(bank_matched, bank_matched, "exact"))
                 i += bank_len
+                continue
+
+            if i in lexical_words:
+                flush_oov()
+                word = lexical_words[i]
+                raw_tokens.append(resolve_single_gloss(word.group(), word.group(), "oov", allow_semantic=False))
+                i = word.end()
                 continue
 
             # 4. Filler particle vs OOV character accumulation
@@ -777,7 +801,7 @@ def compile_hksl_utterance(
             spatial=spatial,
         ))
 
-    verification = verify_compiled_utterance(text, compiled_clauses)
+    verification = verify_compiled_utterance(text, compiled_clauses, two_digit_style=two_digit_style)
     total_toks = sum(len(c.tokens) for c in compiled_clauses)
     anchored_toks = sum(c.rendered_anchor_count for c in compiled_clauses)
     oov_toks = sum(len(c.oov_tokens) for c in compiled_clauses)
@@ -804,8 +828,21 @@ def compile_hksl_utterance(
 def verify_compiled_utterance(
     source_text: str,
     clauses: Sequence[CompiledClause],
+    *,
+    two_digit_style: Literal["place_value", "digits"] | None = None,
 ) -> VerificationReport:
-    """Bidirectional formal verification of compiled HKSL clauses against SourceLedger."""
+    """Check the scheduled units against obligations independently derived from the source."""
+    supplied = [c.ledger for c in clauses]
+    # A supplied plan can already encode either supported two-digit realization.
+    # A caller choosing a specific realization must match that one.
+    styles = (two_digit_style,) if two_digit_style is not None else ("place_value", "digits")
+    if not any(supplied == build_source_ledger(source_text, two_digit_style=style) for style in styles):
+        return VerificationReport(
+            passed=False, polarity_preserved=False, chronology_preserved=False,
+            quantities_preserved=False, zero_silent_drops=False, zero_subword_corruption=False,
+            violations=("Clause ledgers differ from the full source text or clause order",),
+        )
+
     violations: list[str] = []
     pol_ok = True
     chrono_ok = True
@@ -820,7 +857,8 @@ def verify_compiled_utterance(
             violations.append(
                 f"clause[{c.ledger.clause_index}] polarity mismatch: source={c.ledger.polarity} vs compiled={c.polarity}"
             )
-        has_neg_tok = any(t.is_negation for t in c.tokens)
+        effective_keys = [t.matched_key or t.gloss for t in c.tokens]
+        has_neg_tok = any(key in _HKSL_NEG_GLOSSES for key in effective_keys)
         if c.ledger.polarity == "affirmative" and has_neg_tok:
             pol_ok = False
             violations.append(f"clause[{c.ledger.clause_index}] invented negation on affirmative clause")
@@ -828,7 +866,7 @@ def verify_compiled_utterance(
             pol_ok = False
             violations.append(f"clause[{c.ledger.clause_index}] dropped negation on {c.ledger.polarity} clause")
         expected = modal_classes(c.ledger.negation_ops)
-        actual = modal_classes([t.matched_key or t.gloss for t in c.tokens])
+        actual = modal_classes(effective_keys)
         if actual != expected:
             pol_ok = False
             violations.append(f"clause[{c.ledger.clause_index}] modal mismatch: source={expected}, compiled={actual}")
@@ -848,16 +886,35 @@ def verify_compiled_utterance(
             violations.append(f"clause[{c.ledger.clause_index}] non-monotonic char_start {c.ledger.char_start} < {prev_end}")
         prev_end = c.ledger.char_end
 
-    # 3. THM-NUM-1: Every extracted source quantity / identifier gloss survives into clause tokens
+    # 3. Match each entire quantity once. In particular, one 九 cannot certify 999.
     for c in clauses:
-        clause_glosses = [t.gloss for t in c.tokens]
-        for q in c.ledger.quantities:
-            for g in q.glosses:
-                if g not in clause_glosses and not (g == "百" and "一百" in clause_glosses):
+        available = [t.matched_key or t.gloss for t in c.tokens]
+        available = ["百" if key == "一百" else key for key in available]
+        # Longer quantities get first choice of matching positions; independent quantities
+        # may change order, but the digits and units inside each one must stay together.
+        for q in sorted(c.ledger.quantities, key=lambda item: len(item.glosses), reverse=True):
+            size = len(q.glosses)
+            for start in range(len(available) - size + 1):
+                if tuple(available[start:start + size]) == q.glosses:
+                    available[start:start + size] = [""] * size
+                    break
+            else:
+                qty_ok = False
+                violations.append(f"clause[{c.ledger.clause_index}] missing numeral sequence {q.glosses!r} for {q.surface!r}")
+        # A matching subsequence of a longer number is not the same quantity.
+        # A neighbouring numeral may also be a separately grounded bare Chinese
+        # digit (e.g. an enumerated clause); the extractor leaves those in the text.
+        if c.ledger.quantities:
+            remaining_source = list(c.ledger.text)
+            for q in c.ledger.quantities:
+                remaining_source[q.char_start:q.char_end] = [" "] * (q.char_end - q.char_start)
+            literal_text = "".join(remaining_source)
+            for i, key in enumerate(available):
+                if (key in ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "百", "千", "萬")
+                        and (i > 0 and not available[i - 1] or i + 1 < len(available) and not available[i + 1])
+                        and key not in literal_text):
                     qty_ok = False
-                    violations.append(
-                        f"clause[{c.ledger.clause_index}] missing numeral gloss {g!r} for {q.surface!r}"
-                    )
+                    violations.append(f"clause[{c.ledger.clause_index}] extra numeral {key!r} adjacent to a source quantity")
 
     # 4. THM-COMP-1: Zero silent token drops
     for c in clauses:

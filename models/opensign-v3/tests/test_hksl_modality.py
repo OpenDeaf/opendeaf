@@ -17,7 +17,7 @@ def bank_with(*keys):
     )
 
 
-@pytest.mark.parametrize("optional", ["唔使", "不用", "不必", "毋須"])
+@pytest.mark.parametrize("optional", ["唔使", "不用", "不必", "毋須", "無需要", "无需要"])
 def test_missing_optional_operator_abstains_even_with_prohibition_candidates(optional):
     bank = bank_with("你", "等", "禁止", "不要", "不好", "你" + optional)
     # Deliberately return a polarity-changing near neighbour for everything.
@@ -68,3 +68,74 @@ def test_compound_idioms_and_mixed_scope_do_not_claim_a_verified_prohibition():
     mixed = compile_hksl_utterance("唔使等亦唔好入場", bank)
     assert not mixed.verification.polarity_preserved
     assert any("unresolved modal scope" in v for v in mixed.verification.violations)
+
+
+@pytest.mark.parametrize("text", [
+    "千萬別等", "大家別等", "市民別等", "今日別等", "記得別等", "唔該別等",
+    "本書別擺喺張枱上面", "大家别等",
+])
+def test_prohibition_survives_subjects_time_and_politeness(text):
+    op = "别" if "别" in text else "別"
+    utt = compile_hksl_utterance(text, bank_with(op, "等", "千萬", "唔該", "本書", "枱"))
+    clause, = utt.clauses
+    assert clause.ledger.negation_ops == (op,)
+    assert clause.spatial.modal_polarity == "prohibitive"
+    assert clause.polarity == "negative"
+    assert not clause.spatial.figure_ground_reordered
+    assert [t.matched_key for t in clause.tokens if t.is_negation] == [op]
+    assert utt.verification.passed
+
+
+@pytest.mark.parametrize("word", ["別人", "特別", "區別", "类别", "別處", "別墅", "告別"])
+def test_nonmodal_lexical_word_survives_a_bank_of_only_its_component_characters(word):
+    bank = bank_with(*word)
+    utt = compile_hksl_utterance(word, bank, semantic_retriever=SimpleNamespace(retrieve=lambda _: word[-1]))
+    clause, = utt.clauses
+    token, = clause.tokens
+    assert (token.gloss, token.matched_key, token.is_negation) == (word, None, False)
+    assert clause.oov_tokens == (word,)
+    assert clause.polarity == clause.spatial.modal_polarity == "affirmative"
+    assert utt.verification.passed
+
+
+def test_longer_exact_bank_word_and_following_prohibition_are_both_preserved():
+    utt = compile_hksl_utterance("特別行政區市民別等", bank_with("特別行政區", "市民", "等", "別"))
+    clause, = utt.clauses
+    assert clause.ledger.negation_ops == ("別",)
+    assert [t.matched_key for t in clause.tokens] == ["特別行政區", "市民", "等", "別"]
+    assert utt.verification.passed
+
+
+def test_a_not_a_question_and_idiom_cannot_be_cut_into_modal_bank_keys():
+    bank = bank_with("你好", "唔好", "等", "我唔", "該")
+    utt = compile_hksl_utterance("你好唔好等？我唔該你", bank)
+    question, polite = utt.clauses
+    assert question.ledger.question_type == "polar"
+    assert [t.surface for t in question.tokens] == ["你", "好唔好", "等"]
+    assert "唔該" in polite.oov_tokens
+    assert all(c.polarity == "affirmative" for c in utt.clauses)
+    assert utt.verification.passed
+
+
+@pytest.mark.parametrize(("text", "neg", "word", "forbidden"), [
+    ("不可能去", "不", "可能", "不可"), ("我唔使用現金", "唔", "使用", "唔使"),
+])
+def test_unanchored_lexical_negation_cannot_reassemble_an_overlapping_bank_modal(text, neg, word, forbidden):
+    utt = compile_hksl_utterance(text, bank_with("可", "能", "去", "我", "用", "現金", forbidden))
+    clause, = utt.clauses
+    assert clause.ledger.negation_ops == (neg,)
+    assert clause.spatial.modal_polarity == "negative"
+    assert {t.gloss for t in clause.tokens if t.matched_key is None} == {neg, word}
+    assert all(t.matched_key != forbidden for t in clause.tokens)
+    assert utt.verification.passed
+
+
+@pytest.mark.parametrize(("neg", "antonym", "wrong_modal"), [("唔要", "要", "不要"), ("唔得", "得", "不可以")])
+def test_unresolved_negative_word_cannot_retrieve_its_affirmative_neighbour(neg, antonym, wrong_modal):
+    bank = bank_with(antonym, wrong_modal)
+    utt = compile_hksl_utterance(neg, bank, semantic_retriever=SimpleNamespace(retrieve=lambda _: antonym))
+    clause, = utt.clauses
+    token, = clause.tokens
+    assert (token.gloss, token.matched_key, token.is_negation) == (neg, None, True)
+    assert clause.polarity == clause.spatial.modal_polarity == "negative"
+    assert utt.verification.passed
