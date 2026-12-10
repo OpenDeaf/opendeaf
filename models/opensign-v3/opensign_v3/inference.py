@@ -209,6 +209,157 @@ def bridge_clauses_so3(
     return torch.cat(roots, dim=0), torch.cat(rots, dim=0), torch.cat(faces, dim=0)
 
 
+def stitch_seam_c1(
+    prev_tail_root: torch.Tensor,
+    prev_tail_rot6d: torch.Tensor,
+    prev_tail_face: torch.Tensor,
+    next_root: torch.Tensor,
+    next_rot6d: torch.Tensor,
+    next_face: torch.Tensor,
+    *,
+    seam_frames: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Enforce C^1 pose & angular-velocity continuity across a chunk/clause seam.
+
+    Uses cubic Hermite interpolation in SO(3) tangent space around the last emitted pose
+    ``R_0`` (with boundary angular velocity ``omega_0 = log(R_{-2}^T R_{-1})``) and
+    Euclidean Hermite interpolation for root & ARKit-52 face channels, preventing seam pops
+    or velocity discontinuities (Council 2 C^1 Boundary Velocity Continuity Theorem).
+    """
+    t_next = int(next_root.shape[0])
+    k = min(max(1, seam_frames), t_next)
+    if prev_tail_root.shape[0] < 1 or k < 2:
+        return next_root, next_rot6d, next_face
+
+    r0_root = prev_tail_root[-1].float()
+    v0_root = (prev_tail_root[-1] - prev_tail_root[-2]).float() if prev_tail_root.shape[0] >= 2 else torch.zeros_like(r0_root)
+    r1_root = next_root[k - 1].float()
+    v1_root = (next_root[k] - next_root[k - 1]).float() if k < t_next else (next_root[k - 1] - next_root[k - 2]).float()
+
+    f0 = prev_tail_face[-1].float()
+    vf0 = (prev_tail_face[-1] - prev_tail_face[-2]).float() if prev_tail_face.shape[0] >= 2 else torch.zeros_like(f0)
+    f1 = next_face[k - 1].float()
+    vf1 = (next_face[k] - next_face[k - 1]).float() if k < t_next else (next_face[k - 1] - next_face[k - 2]).float()
+
+    R0 = rot6d_to_matrix(prev_tail_rot6d[-1:].float())[0]  # [J, 3, 3]
+    if prev_tail_rot6d.shape[0] >= 2:
+        R_prev2 = rot6d_to_matrix(prev_tail_rot6d[-2:-1].float())[0]
+        w0 = so3_log(R_prev2.transpose(-1, -2) @ R0)  # [J, 3]
+    else:
+        w0 = torch.zeros((R0.shape[0], 3), device=R0.device, dtype=torch.float32)
+
+    R_next = rot6d_to_matrix(next_rot6d[: min(t_next, k + 1)].float())  # [<=k+1, J, 3, 3]
+    R1 = R_next[k - 1]
+    x1 = so3_log(R0.transpose(-1, -2) @ R1)  # [J, 3]
+    if k < t_next:
+        w1 = so3_log(R1.transpose(-1, -2) @ R_next[k])
+    else:
+        w1 = so3_log(R_next[k - 2].transpose(-1, -2) @ R1)
+
+    # Cubic Hermite basis evaluated at u = 1/k, 2/k, ..., k/k
+    u = torch.arange(1, k + 1, device=next_root.device, dtype=torch.float32) / float(k)
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = u3 - 2.0 * u2 + u
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = u3 - u2
+    T = float(k)
+
+    root_h = (
+        h00[:, None] * r0_root[None, :]
+        + h10[:, None] * (T * v0_root[None, :])
+        + h01[:, None] * r1_root[None, :]
+        + h11[:, None] * (T * v1_root[None, :])
+    )
+    face_h = (
+        h00[:, None] * f0[None, :]
+        + h10[:, None] * (T * vf0[None, :])
+        + h01[:, None] * f1[None, :]
+        + h11[:, None] * (T * vf1[None, :])
+    ).clamp(0.0, 1.0)
+    x_h = (
+        h10[:, None, None] * (T * w0[None, :, :])
+        + h01[:, None, None] * x1[None, :, :]
+        + h11[:, None, None] * (T * w1[None, :, :])
+    )
+    R_h = R0[None, :, :, :] @ so3_exp(x_h)
+
+    out_root = next_root.clone()
+    out_rot6d = next_rot6d.clone()
+    out_face = next_face.clone()
+    out_root[:k] = root_h.to(dtype=next_root.dtype)
+    out_rot6d[:k] = matrix_to_rot6d(R_h).to(dtype=next_rot6d.dtype)
+    out_face[:k] = face_h.to(dtype=next_face.dtype)
+    return out_root, out_rot6d, out_face
+
+
+def apply_hksl_nmm_overlay(
+    face: torch.Tensor,
+    rot6d: torch.Tensor,
+    nmm_cues: Sequence[str],
+    *,
+    local_start: int,
+    clause_length: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply authentic, contact-safe HKSL Non-Manual Markers (Sze 2022; Tang 2006/2015).
+
+    Operates strictly on ARKit-52 brow slots (0..4) and subtle head-pitch (bone 5) — NEVER
+    modifies arm, wrist, or finger rotations so hand-to-face geometry stays unperturbed.
+      - ``hksl_polar_brow_raise`` / ``hksl_wh_brow_raise_gaze``: smooth brow raise (2, 3, 4)
+      - ``hksl_conditional_brow_forward``: brow raise (2, 3, 4) + subtle forward head lean
+      - ``hksl_neg_backward_tilt``: mild brow tension (0, 1) + subtle backward head tilt
+        (authentic HKSL negation cue; does NOT hardcode ASL headshake!)
+    """
+    if not nmm_cues or face.shape[0] == 0 or clause_length <= 0:
+        return face, rot6d
+
+    cues = set(nmm_cues)
+    relevant = cues & {
+        "hksl_polar_brow_raise",
+        "hksl_wh_brow_raise_gaze",
+        "hksl_conditional_brow_forward",
+        "hksl_neg_backward_tilt",
+    }
+    if not relevant:
+        return face, rot6d
+
+    n = int(face.shape[0])
+    idx = torch.arange(local_start, local_start + n, device=face.device, dtype=torch.float32)
+    phase = (idx / float(max(1, clause_length - 1))).clamp(0.0, 1.0)
+    # Smooth C^1 raised-cosine bell peaking across the middle of the clause (0 at boundaries)
+    env = torch.sin(math.pi * phase).clamp(0.0, 1.0)
+
+    out_face = face.clone()
+    out_rot = rot6d.clone()
+    head_pitch = torch.zeros((n,), device=face.device, dtype=torch.float32)
+
+    if "hksl_polar_brow_raise" in relevant or "hksl_wh_brow_raise_gaze" in relevant:
+        boost = 0.36 * env
+        for slot in (2, 3, 4):  # browInnerUp, browOuterUpLeft, browOuterUpRight
+            out_face[:, slot] = (out_face[:, slot].float() + boost).clamp(0.0, 1.0).to(out_face.dtype)
+    if "hksl_conditional_brow_forward" in relevant:
+        boost = 0.32 * env
+        for slot in (2, 3, 4):
+            out_face[:, slot] = (out_face[:, slot].float() + boost).clamp(0.0, 1.0).to(out_face.dtype)
+        head_pitch = head_pitch + 0.065 * env  # subtle forward thrust over protasis
+    if "hksl_neg_backward_tilt" in relevant:
+        # Concentrate negation cue on clause-final half where HKSL lexical negation lands
+        neg_env = torch.sin(math.pi * ((phase - 0.35) / 0.65).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        for slot in (0, 1):  # browDownLeft, browDownRight
+            out_face[:, slot] = (out_face[:, slot].float() + 0.18 * neg_env).clamp(0.0, 1.0).to(out_face.dtype)
+        head_pitch = head_pitch - 0.055 * neg_env  # subtle backward head tilt (Sze 2022)
+
+    if float(head_pitch.abs().max().item()) > 1e-5 and out_rot.shape[1] > 5:
+        head_m = rot6d_to_matrix(out_rot[:, 5].float())  # [n, 3, 3]
+        axis_angle = torch.zeros((n, 3), device=face.device, dtype=torch.float32)
+        axis_angle[:, 0] = head_pitch
+        delta_m = so3_exp(axis_angle)
+        out_rot[:, 5] = matrix_to_rot6d(head_m @ delta_m).to(out_rot.dtype)
+
+    return out_face, out_rot
+
+
 def canonical_controls(tags):
     if isinstance(tags, str) or not all(isinstance(tag, str) and tag.strip() for tag in tags):
         raise ValueError("Expected a sequence of nonempty control tags")
@@ -422,29 +573,67 @@ class OpenSignV3Engine:
         calm_clamp_root = os.getenv("OPENDEAF_V3_CALM_BODY_SMOOTH", "").strip().lower() in {"1", "true", "yes"}
         root_anchor: torch.Tensor | None = None
         latent_history = id_history = None
+        prev_tail: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         offset = chunk_id = 0
-        for clause, last in _stream_clauses(text, plan):
-            if _clause_field(clause, "discontinuity", False):
-                cache.reset()
-                smoother.reset()
-                root_anchor = None
-                latent_history = id_history = None
+
+        # Lazily expand clauses into zero-truncation multi-window HKSL anchor plans
+        use_bank = self.lexicon_bank is not None and self.cfm.config.mode == "euclidean_fk"
+
+        def _iter_scheduled_items():
+            for clause, is_last_raw in _stream_clauses(text, plan):
+                phrase = clause if isinstance(clause, str) else _clause_field(clause, "text")
+                if not isinstance(phrase, str) or not phrase.strip():
+                    raise ValueError("Each clause needs nonempty text")
+                clause_lang = _clause_field(clause, "sign_language", sign_language)
+                explicit_dur = _clause_field(clause, "duration_frames")
+                if use_bank and clause_lang.strip().lower() == "hksl" and explicit_dur is None and duration_frames is None:
+                    utt_sched = self.lexicon_bank.plan_utterance_anchors(
+                        phrase,
+                        sign_language=clause_lang,
+                        device=self.device,
+                        dtype=torch.float32,
+                    )
+                    if utt_sched is not None and utt_sched.windows:
+                        for w_idx, win in enumerate(utt_sched.windows):
+                            yield (
+                                clause,
+                                win,
+                                is_last_raw and (w_idx == len(utt_sched.windows) - 1),
+                            )
+                        continue
+                fallback_ap = (
+                    self.lexicon_bank.plan_anchors_for_text(
+                        phrase, sign_language=clause_lang, device=self.device, dtype=torch.float32
+                    )
+                    if use_bank
+                    else None
+                )
+                yield (clause, fallback_ap, is_last_raw)
+
+        for item_idx, (clause, anchor_plan, last) in enumerate(_iter_scheduled_items()):
+            if item_idx == 0 or _clause_field(clause, "discontinuity", False):
+                if _clause_field(clause, "discontinuity", False):
+                    cache.reset()
+                    smoother.reset()
+                    root_anchor = None
+                    latent_history = id_history = None
+                    prev_tail = None
             phrase = clause if isinstance(clause, str) else _clause_field(clause, "text")
-            if not isinstance(phrase, str) or not phrase.strip():
-                raise ValueError("Each clause needs nonempty text")
             controls = _clause_field(clause, "controls_requested", _clause_field(clause, "nmm_tags", ()))
             clause_lang = _clause_field(clause, "sign_language", sign_language)
+            # Align Qwen3-4B conditioning text with the clause's compiled HKSL anchor sequence
+            cond_phrase = (
+                anchor_plan.conditioning_text
+                if (anchor_plan is not None and getattr(anchor_plan, "conditioning_text", ""))
+                else phrase
+            )
+            clause_nmm_cues = tuple(getattr(anchor_plan, "nmm_cues", ())) if anchor_plan is not None else ()
             cond = self._conditioning(
-                phrase,
+                cond_phrase,
                 clause_lang,
                 (*nmm_tags, *controls),
                 caption_register=_clause_field(clause, "caption_register", caption_register),
             )
-            anchor_plan = None
-            if self.lexicon_bank is not None and self.cfm.config.mode == "euclidean_fk":
-                anchor_plan = self.lexicon_bank.plan_anchors_for_text(
-                    phrase, sign_language=clause_lang, device=self.device, dtype=torch.float32
-                )
             clause_start = offset
             if last and duration_frames is not None:
                 horizon = end = duration_frames
@@ -464,6 +653,8 @@ class OpenSignV3Engine:
                     end = first_chunk_frames + math.ceil(tail / steady_chunk_frames) * steady_chunk_frames
                 if duration_frames is not None:
                     end = min(end, duration_frames)
+            clause_total_len = max(1, end - clause_start)
+            is_first_chunk_of_clause = True
             while offset < end:
                 n = min(first_chunk_frames if offset == 0 else steady_chunk_frames, end - offset)
                 a_lat = a_mask = None
@@ -500,12 +691,29 @@ class OpenSignV3Engine:
                     latent_history, id_history = z[:, start:], ids[start:]
                 else:
                     root, rot, face = out.root_xyz[0], out.rot6d[0], out.face_weights[0]
+                if clause_nmm_cues:
+                    face, rot = apply_hksl_nmm_overlay(
+                        face, rot, clause_nmm_cues,
+                        local_start=offset - clause_start,
+                        clause_length=clause_total_len,
+                    )
+                if is_first_chunk_of_clause and prev_tail is not None and n >= 2:
+                    root, rot, face = stitch_seam_c1(
+                        prev_tail[0], prev_tail[1], prev_tail[2],
+                        root, rot, face,
+                        seam_frames=min(4, n),
+                    )
+                is_first_chunk_of_clause = False
                 rot, root, face = smoother.filter_sequence(rot, root, face)
                 if calm_clamp_root and root.numel() > 0:
                     if root_anchor is None:
                         root_anchor = root[0].detach().clone()
                     limits = torch.tensor((0.06, 0.025, 0.05), device=root.device, dtype=root.dtype)
                     root = root_anchor + (root - root_anchor).clamp(-limits, limits)
+                if root.shape[0] >= 2:
+                    prev_tail = (root[-2:].detach().clone(), rot[-2:].detach().clone(), face[-2:].detach().clone())
+                elif root.shape[0] == 1:
+                    prev_tail = (root[-1:].detach().clone(), rot[-1:].detach().clone(), face[-1:].detach().clone())
                 frames = motion_frames(root, rot, _gate_tongue(face, rig_capability))
                 offset += n
                 chunk_id += 1

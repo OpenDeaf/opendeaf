@@ -122,7 +122,6 @@ HKSL_CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
     "返黎": ("來",),
     "返去": ("去",),
     "回去": ("去",),
-    "返": ("去",),
     "返工": ("工作",),
     "上班": ("工作",),
     "返學": ("返學", "上學"),
@@ -132,7 +131,19 @@ HKSL_CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
     "下雨": ("雨",),
     "冷": ("凍", "冷"),
     "熱": ("炎熱",),
-    "行路": ("行街",),
+    "行路": ("行",),
+    # Numerals (ASCII -> HKSL canonical)
+    "0": ("零",),
+    "1": ("一",),
+    "2": ("二",),
+    "3": ("三",),
+    "4": ("四",),
+    "5": ("五",),
+    "6": ("六",),
+    "7": ("七",),
+    "8": ("八",),
+    "9": ("九",),
+    "百": ("一百",),
     # Politeness & everyday verbs
     "多謝": ("謝謝",),
     "多謝晒": ("謝謝",),
@@ -214,10 +225,93 @@ class AnchorPlan:
     spans: tuple[AnchorSpan, ...]
     matched_chars: int
     total_chars: int
+    dropped_tokens: tuple[str, ...] = ()
+    conditioning_text: str = ""
+    nmm_cues: tuple[str, ...] = ()
+    clause_index: int = 0
+    polarity: str = "affirmative"
 
     @property
     def coverage(self) -> float:
         return float(self.matched_chars) / float(max(1, self.total_chars))
+
+
+@dataclass(frozen=True)
+class UtteranceAnchorSchedule:
+    """Zero-truncation multi-clause anchor schedule for arbitrary-length HKSL utterances."""
+
+    source_text: str
+    windows: tuple[AnchorPlan, ...]
+    compiled: Any  # CompiledUtterance
+    total_frames: int
+    total_tokens: int
+    rendered_anchored_tokens: int
+    rendered_oov_tokens: int
+    dropped_tokens: tuple[str, ...]
+
+    @property
+    def rendered_coverage(self) -> float:
+        return float(self.rendered_anchored_tokens) / float(max(1, self.total_tokens))
+
+
+def trim_citation_latent(
+    z: torch.Tensor,
+    *,
+    min_frames: int = 24,
+    active_threshold: float = 0.28,
+    guard_frames: int = 3,
+    max_fluent_frames: int = 44,
+) -> torch.Tensor:
+    """Trim dead raise-from-lap / lower-to-lap boundary tails from a citation sign latent.
+
+    Uses displacement from clip-boundary rest (``||z[t] - rest||_2``) rather than velocity alone
+    so static lexical holds and hand-to-face contacts (which have high displacement from rest!)
+    are strictly preserved while slow preparation/retraction padding is cleanly removed
+    (inspired by CVPR 2022 *Signing at Scale* trimmed-concatenation fluency findings).
+    """
+    t_len = int(z.shape[0])
+    if t_len <= min_frames:
+        return z
+    zf = z.to(torch.float32)
+    k = min(3, t_len)
+    rest = 0.5 * (zf[:k].mean(dim=0) + zf[-k:].mean(dim=0))
+    act = torch.linalg.norm(zf - rest.unsqueeze(0), dim=-1)  # [T]
+    # 3-frame box smooth to suppress single-frame jitter
+    if t_len >= 5:
+        padded = torch.nn.functional.pad(act.view(1, 1, -1), (1, 1), mode="replicate")
+        act = torch.nn.functional.avg_pool1d(padded, kernel_size=3, stride=1).view(-1)
+    mx = float(act.max().item())
+    if mx < 1e-4:
+        return z
+    act_n = act / mx
+    active_idx = torch.nonzero(act_n >= active_threshold, as_tuple=False).view(-1)
+    if active_idx.numel() == 0:
+        return z
+    start = max(0, int(active_idx[0].item()) - guard_frames)
+    end = min(t_len, int(active_idx[-1].item()) + 1 + guard_frames)
+
+    # Guarantee at least min_frames by expanding symmetrically toward clip bounds
+    if end - start < min_frames:
+        need = min_frames - (end - start)
+        grow_l = need // 2
+        grow_r = need - grow_l
+        start = max(0, start - grow_l)
+        end = min(t_len, end + grow_r)
+        if end - start < min_frames:
+            if start == 0:
+                end = min(t_len, min_frames)
+            else:
+                start = max(0, end - min_frames)
+
+    trimmed = zf[start:end]
+    # Gentle smooth temporal compression ONLY if the trimmed active core still exceeds max_fluent_frames
+    if max_fluent_frames > 0 and trimmed.shape[0] > max_fluent_frames:
+        pos = torch.linspace(0.0, float(trimmed.shape[0] - 1), max_fluent_frames, device=trimmed.device)
+        i0 = pos.floor().long().clamp(0, trimmed.shape[0] - 1)
+        i1 = (i0 + 1).clamp(0, trimmed.shape[0] - 1)
+        alpha = (pos - i0.float()).unsqueeze(-1)
+        trimmed = trimmed[i0] * (1.0 - alpha) + trimmed[i1] * alpha
+    return trimmed.to(dtype=z.dtype)
 
 
 def _normalize_key(text: str) -> str:
@@ -268,7 +362,7 @@ def detect_double_demo_cutoff(
 ) -> int | None:
     """Detect whether a dictionary clip demonstrates the same sign twice back-to-back.
 
-    Uses the 8 arm+hand 6D rotations (VRM bones 7..14: L/R upperArm, lowerArm, hand + shoulders)
+    Uses the 8 arm+hand 6D rotations (VRM bones 6..13: L/R shoulder, upperArm, lowerArm, hand)
     relative to boundary rest pose. A genuine double-demonstration (common in CUHK-SLCO teaching
     clips, e.g. ``食飯`` 108f -> 62f) has two strong active peaks separated by a deep return-to-rest
     valley (``< 0.38``) AND high resampled arm-trajectory cosine similarity (``> 0.72``) between
@@ -278,7 +372,7 @@ def detect_double_demo_cutoff(
     if t_len < min_frames:
         return None
     rots = np.stack(
-        [np.asarray(f.rotations, dtype=np.float32)[7:15].reshape(-1) for f in frames],
+        [np.asarray(f.rotations, dtype=np.float32)[6:14].reshape(-1) for f in frames],
         axis=0,
     )
     rest = 0.5 * (rots[:3].mean(axis=0) + rots[-3:].mean(axis=0))
@@ -541,17 +635,24 @@ class HKSLLexiconBank:
             return None
 
         total_chars = sum(len(surf) for surf, _, _ in tokens)
-        matched_chars = sum(len(surf) for surf, mkey, _ in tokens if mkey is not None)
+        rendered_matched_chars = 0
 
         lat_parts: list[torch.Tensor] = []
         mask_parts: list[torch.Tensor] = []
         spans: list[AnchorSpan] = []
+        dropped: list[str] = []
         cursor = 0
+        truncated = False
 
         for idx, (surface, mkey, entry) in enumerate(tokens):
+            if truncated:
+                dropped.append(surface)
+                continue
             if idx > 0 and gap_frames > 0:
                 if cursor + gap_frames >= max_total_frames:
-                    break
+                    truncated = True
+                    dropped.append(surface)
+                    continue
                 lat_parts.append(torch.zeros((gap_frames, self.latent_dim), dtype=torch.float32))
                 mask_parts.append(torch.zeros((gap_frames, 1), dtype=torch.float32))
                 cursor += gap_frames
@@ -562,7 +663,9 @@ class HKSLLexiconBank:
                 t_len = int(z.shape[0])
                 remaining = max_total_frames - cursor
                 if remaining < 8:
-                    break
+                    truncated = True
+                    dropped.append(surface)
+                    continue
                 if t_len > remaining:
                     z = z[:remaining]
                     t_len = remaining
@@ -579,12 +682,15 @@ class HKSLLexiconBank:
                         end_frame=cursor + t_len,
                     )
                 )
+                rendered_matched_chars += len(surface)
                 cursor += t_len
             else:
                 unk_t = min(max_unk_frames, max(min_unk_frames, len(surface) * unk_frames_per_char))
                 remaining = max_total_frames - cursor
                 if remaining < 8:
-                    break
+                    truncated = True
+                    dropped.append(surface)
+                    continue
                 unk_t = min(unk_t, remaining)
                 lat_parts.append(torch.zeros((unk_t, self.latent_dim), dtype=torch.float32))
                 mask_parts.append(torch.zeros((unk_t, 1), dtype=torch.float32))
@@ -600,8 +706,160 @@ class HKSLLexiconBank:
             anchor_mask=masks,
             total_frames=cursor,
             spans=tuple(spans),
-            matched_chars=matched_chars,
+            matched_chars=rendered_matched_chars,
             total_chars=total_chars,
+            dropped_tokens=tuple(dropped),
+            conditioning_text=text,
+        )
+
+    def plan_utterance_anchors(
+        self,
+        text: str,
+        *,
+        sign_language: str = "hksl",
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float32,
+        gap_frames: int = 6,
+        unk_frames_per_char: int = 12,
+        min_unk_frames: int = 20,
+        max_unk_frames: int = 48,
+        window_max_frames: int = 360,
+        feather_frames: int = 3,
+        anchor_strength: float = 1.0,
+        fluent_trim: bool = True,
+        min_fluent_frames: int = 24,
+        max_fluent_frames: int = 40,
+        reorder_hksl: bool = True,
+        two_digit_style: str = "place_value",
+        semantic_retriever: Any | None = None,
+    ) -> UtteranceAnchorSchedule | None:
+        """Compile ANY-length Cantonese utterance into ZERO-TRUNCATION multi-clause anchor windows.
+
+        Guarantees:
+          - ``THM-COMP-1``: Every compiled token (anchored or OOV) is emitted in FULL across
+            sequential windows with **0 sliced clips** and **0 dropped tokens**.
+          - ``THM-POL-1`` & ``THM-TEMP-1``: Scoped per-clause HKSL ordering and bidirectional
+            polarity verification via ``compile_hksl_utterance``.
+          - ``CVPR 2022 Signing at Scale`` fluent pacing: trims dead lap-rest tails on multi-word
+            clauses (``~0.85–1.33s/sign``) while keeping full citation clarity for 1-word queries.
+        """
+        if sign_language.strip().lower() != "hksl":
+            return None
+        from .clause_compiler import compile_hksl_utterance
+
+        compiled = compile_hksl_utterance(
+            text,
+            self,
+            semantic_retriever=semantic_retriever,
+            two_digit_style=two_digit_style,  # type: ignore[arg-type]
+            reorder_hksl=reorder_hksl,
+        )
+        if not compiled.clauses:
+            return None
+
+        windows: list[AnchorPlan] = []
+        rendered_anchored = 0
+        rendered_oov = 0
+
+        for clause in compiled.clauses:
+            toks = clause.tokens
+            if not toks:
+                continue
+            use_fluent = fluent_trim and (len(compiled.clauses) > 1 or len(toks) > 1)
+
+            # Pre-compute full-unit latent durations so we NEVER slice a sign mid-stroke!
+            unit_items: list[tuple[Any, torch.Tensor | None, int]] = []
+            for tok in toks:
+                if tok.matched_key is not None and tok.clip_id is not None and tok.clip_id in self.latents_by_clip:
+                    z = self.latents_by_clip[tok.clip_id].to(torch.float32)
+                    if use_fluent:
+                        z = trim_citation_latent(
+                            z,
+                            min_frames=min_fluent_frames,
+                            max_fluent_frames=max_fluent_frames,
+                        )
+                    unit_items.append((tok, z, int(z.shape[0])))
+                else:
+                    unk_t = min(max_unk_frames, max(min_unk_frames, len(tok.surface) * unk_frames_per_char))
+                    unit_items.append((tok, None, int(unk_t)))
+
+            # Partition unit_items into whole-unit windows <= window_max_frames (ZERO truncation!)
+            idx = 0
+            while idx < len(unit_items):
+                lat_parts: list[torch.Tensor] = []
+                mask_parts: list[torch.Tensor] = []
+                spans: list[AnchorSpan] = []
+                win_toks: list[Any] = []
+                cursor = 0
+
+                while idx < len(unit_items):
+                    tok, z_opt, u_len = unit_items[idx]
+                    add_gap = gap_frames if win_toks and gap_frames > 0 else 0
+                    # Always admit at least 1 full unit per window even if > window_max_frames
+                    if win_toks and (cursor + add_gap + u_len > window_max_frames):
+                        break
+                    if add_gap > 0:
+                        lat_parts.append(torch.zeros((add_gap, self.latent_dim), dtype=torch.float32))
+                        mask_parts.append(torch.zeros((add_gap, 1), dtype=torch.float32))
+                        cursor += add_gap
+                    if z_opt is not None:
+                        m = _feather_mask(u_len, ramp=feather_frames, peak=anchor_strength).unsqueeze(-1)
+                        lat_parts.append(z_opt)
+                        mask_parts.append(m)
+                        spans.append(
+                            AnchorSpan(
+                                surface=tok.surface,
+                                matched_key=tok.matched_key,
+                                clip_id=tok.clip_id,
+                                source_dataset=tok.source_dataset or "",
+                                start_frame=cursor,
+                                end_frame=cursor + u_len,
+                            )
+                        )
+                        rendered_anchored += 1
+                    else:
+                        lat_parts.append(torch.zeros((u_len, self.latent_dim), dtype=torch.float32))
+                        mask_parts.append(torch.zeros((u_len, 1), dtype=torch.float32))
+                        rendered_oov += 1
+                    win_toks.append(tok)
+                    cursor += u_len
+                    idx += 1
+
+                if cursor <= 0:
+                    continue
+                win_matched_chars = sum(len(t.surface) for t in win_toks if t.matched_key is not None)
+                win_total_chars = sum(len(t.surface) for t in win_toks)
+                win_cond = " ".join(t.matched_key or t.gloss for t in win_toks)
+                anchors = torch.cat(lat_parts, dim=0).unsqueeze(0).to(device=device, dtype=dtype)
+                masks = torch.cat(mask_parts, dim=0).unsqueeze(0).to(device=device, dtype=dtype)
+                windows.append(
+                    AnchorPlan(
+                        anchor_latents=anchors,
+                        anchor_mask=masks,
+                        total_frames=cursor,
+                        spans=tuple(spans),
+                        matched_chars=win_matched_chars,
+                        total_chars=win_total_chars,
+                        dropped_tokens=(),
+                        conditioning_text=win_cond,
+                        nmm_cues=clause.nmm_cues,
+                        clause_index=clause.ledger.clause_index,
+                        polarity=clause.polarity,
+                    )
+                )
+
+        if not windows:
+            return None
+        total_frames = sum(w.total_frames for w in windows)
+        return UtteranceAnchorSchedule(
+            source_text=text,
+            windows=tuple(windows),
+            compiled=compiled,
+            total_frames=total_frames,
+            total_tokens=compiled.total_tokens,
+            rendered_anchored_tokens=rendered_anchored,
+            rendered_oov_tokens=rendered_oov,
+            dropped_tokens=(),
         )
 
 

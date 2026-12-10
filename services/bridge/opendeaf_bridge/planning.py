@@ -243,12 +243,20 @@ def estimate_neural_text_tokens(text: str, nmm_tags: Sequence[str] = ()) -> int:
 
 
 def _clean_for_negation_scan(text: str) -> str:
-    return (
+    cleaned = (
         CLAUSE_FINAL_MEI.sub("", A_NOT_A.sub("", text))
         .replace("唔該", "")
         .replace("唔该", "")
         .replace("唔好意思", "")
     )
+    # Non-negative Cantonese/Chinese idioms containing 不/唔/冇/無 that MUST NOT flip polarity
+    for idiom in (
+        "不斷", "不断", "不停", "不錯", "不错", "不少", "不妨",
+        "不單止", "不止", "不僅", "不但", "不過", "不过",
+        "唔緊要", "唔使客氣", "無問題", "冇問題", "无问题", "無所謂", "係咪", "係唔係", "有冇",
+    ):
+        cleaned = cleaned.replace(idiom, "")
+    return cleaned
 
 
 def _is_prohibitive_clause(clause: str) -> bool:

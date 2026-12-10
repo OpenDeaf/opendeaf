@@ -189,8 +189,10 @@ def test_self_supervised_anchors_and_streaming_with_bank():
     assert float(a_mask[:, 40:].abs().max()) == 0.0
     assert (a_mask.amax(dim=(1, 2)) > 0.5).any()
 
-    # 2. End-to-end streaming inference with LexiconBank attached
+    # 2. End-to-end streaming inference with LexiconBank attached (fluent multi-clause schedule)
     engine = OpenSignV3Engine(vae, cfm, enc, torch.device("cpu"), "float32", lexicon_bank=bank)
     assert engine.info()["lexicon_bank_keys"] == len(bank)
+    sched = bank.plan_utterance_anchors("返屋企食飯", sign_language="hksl")
+    assert sched is not None and sched.dropped_tokens == ()
     frames = [f for chunk in engine.stream_chunks("返屋企食飯", sign_language="hksl", num_steps=2, seed=42) for f in chunk]
-    assert len(frames) == 32 + 8 + 54 + 8 + 62
+    assert len(frames) == sched.total_frames
