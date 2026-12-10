@@ -34,6 +34,8 @@ from typing import Any, Literal, Sequence
 import torch
 import torch.nn.functional as F
 
+from .clause_compiler import modal_classes, source_negations
+
 LocusSlot = Literal["NONE", "SIGNER", "ADDRESSEE", "LOC_L", "LOC_R", "LOC_FAR_L", "LOC_FAR_R"]
 DiscourseRelation = Literal["NONE", "CONTRAST", "CONDITION", "CAUSE", "RESULT", "BEFORE", "SEQUENCE", "PURPOSE"]
 ModalPolarity = Literal["affirmative", "negative", "neg_modal", "prohibitive", "not_yet"]
@@ -196,9 +198,9 @@ def detect_modal_polarity(clause_text: str, base_polarity: str) -> ModalPolarity
     t = clause_text.strip()
     if base_polarity == "affirmative":
         return "affirmative"
-    if base_polarity == "neg_modal" or any(m in t for m in ("唔使", "不用", "不必", "無須", "無需")):
+    if base_polarity == "neg_modal":
         return "neg_modal"
-    if any(m in t for m in ("唔好", "不要", "切勿", "禁止", "嚴禁", "不可", "唔可以", "唔准")):
+    if "prohibitive" in modal_classes([m.group() for m in source_negations(t)]):
         return "prohibitive"
     if any(m in t for m in ("仲未", "還未", "還沒", "未食", "未去", "未到", "未做", "未見", "未完")):
         return "not_yet"
@@ -247,7 +249,8 @@ def analyze_clause_discourse(
         extra_nmms.append(NMM_TOPIC_BROW_RAISE)
 
     # 2. Figure-Ground spatial construction check
-    fg = extract_figure_ground_glosses(t)
+    # This three-unit affirmative template cannot carry an independent modal operator.
+    fg = extract_figure_ground_glosses(t) if base_polarity == "affirmative" else None
 
     # 3. Extract mentioned participants in linear surface order and bind injective loci
     found_mentions: list[tuple[int, str, LocusSlot]] = []
@@ -355,10 +358,12 @@ def _verify_llm_clause_safety(
         return False, "empty_glosses"
 
     llm_pol = str(llm_clause.get("polarity") or "affirmative").strip()
-    src_is_neg = src_polarity in ("negative", "neg_modal", "prohibitive", "not_yet")
-    llm_is_neg = llm_pol in ("negative", "neg_modal", "prohibitive", "not_yet")
-    if src_is_neg != llm_is_neg:
+    if src_polarity != llm_pol:
         return False, f"polarity_mismatch(src={src_polarity},llm={llm_pol})"
+    gloss_modals = modal_classes([m.group() for g in glosses for m in source_negations(g)])
+    expected_modals = (src_polarity,) if src_polarity in ("neg_modal", "prohibitive") else ()
+    if gloss_modals != expected_modals:
+        return False, "modal_gloss_mismatch"
 
     # Check actor/recipient locus injectivity (Bend Law 11)
     a_loc = str(llm_clause.get("actor_locus") or "NONE")
@@ -592,7 +597,7 @@ def build_utterance_discourse_directives(
             for lg, det, lc in zip(ledgers, det_directives, llm_clauses):
                 # Extract required literal Arabic digits / Chinese numeral tokens from source clause
                 src_digits = set(re.findall(r"[0-9]+", lg.text))
-                ok, reason = _verify_llm_clause_safety(lg.polarity, src_digits, lc)
+                ok, reason = _verify_llm_clause_safety(det.modal_polarity, src_digits, lc)
                 if not ok:
                     all_ok = False
                     meta["llm_reject_reason"] = f"clause_{lg.clause_index}:{reason}"

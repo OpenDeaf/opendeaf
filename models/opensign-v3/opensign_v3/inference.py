@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import torch
@@ -18,6 +18,9 @@ from .cache_embeddings import DTYPES, CaptionEncoder, resolve_device
 from .cfm import HistoryKVCache
 from .dataset import conditioning_prompt
 from .rig import CausalLieOneEuroFilter, dual_portal_tongue_gate, matrix_to_rot6d, rot6d_to_matrix, so3_exp, so3_log
+
+if TYPE_CHECKING:
+    from .lexicon_bank import AnchorSpan
 
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?")
@@ -450,62 +453,64 @@ def apply_hksl_discourse_spatial_overlay(
     *,
     local_start: int,
     clause_length: int,
+    anchor_spans: Sequence[AnchorSpan] = (),
 ) -> torch.Tensor:
-    """Apply smooth C^1 HKSL Role-Shift & Directional-Verb spatial yaw to upper-body/head ONLY.
+    """Apply role-shift yaw and a torso cue over a uniquely anchored directional verb.
 
-    Grounded in DiscoSign (2026) & Tang (2006/2015):
-      - Role-shift (`role_shift_locus` in LOC_L / LOC_R / LOC_FAR_L / LOC_FAR_R):
-        gently rotates chest (bone 2: 35%), upperChest (bone 3: 35%), and head (bone 5: 30%)
-        toward the attributed speaker's spatial locus with a C^1 boundary-zero bell.
-      - Directional / Agreeing Verb (`actor_locus -> recipient_locus`, distinct loci):
-        sweeps subtle upper-body yaw from actor locus (first half) to recipient locus (second half),
-        making "我俾你" vs "你俾我" and "特首幫市民" visually distinct.
-      - **Formal Law 13 (Bend v2)**: Exact `0.0` perturbation to all 30 finger bones (25..54)
-        and all arm/wrist handshape bones (6..13)!
+    One verb anchor supplies timing, not hand dominance, a stroke path, or the
+    sign's citation direction. Keep the decoded arm, wrist and finger rotations.
+    Timing is window-local and independent of the size of a streaming chunk.
     """
     if spatial is None or rot6d.shape[0] == 0 or clause_length <= 0 or rot6d.shape[1] <= 5:
         return rot6d
     from .discourse_grammar import LOCUS_YAW_RAD
 
-    role_loc = getattr(spatial, "role_shift_locus", "NONE")
-    actor_loc = getattr(spatial, "actor_locus", "NONE")
-    recip_loc = getattr(spatial, "recipient_locus", "NONE")
-    has_role = role_loc in LOCUS_YAW_RAD and abs(LOCUS_YAW_RAD[role_loc]) > 1e-4
-    has_dir = (
-        actor_loc in LOCUS_YAW_RAD
-        and recip_loc in LOCUS_YAW_RAD
-        and actor_loc != "NONE"
-        and recip_loc != "NONE"
-        and actor_loc != recip_loc
+    role_yaw = LOCUS_YAW_RAD.get(getattr(spatial, "role_shift_locus", "NONE"), 0.0)
+    actor = getattr(spatial, "actor_locus", "NONE")
+    recipient = getattr(spatial, "recipient_locus", "NONE")
+    verb = getattr(spatial, "directional_verb", "")
+    matches = [
+        span for span in anchor_spans
+        if span.clip_id and verb and verb in (span.surface, span.matched_key)
+    ]
+    span = matches[0] if len(matches) == 1 else None
+    n = rot6d.shape[0]
+    timed_direction = (
+        span is not None
+        and actor in LOCUS_YAW_RAD and recipient in LOCUS_YAW_RAD
+        and actor != "NONE" and recipient != "NONE" and actor != recipient
+        and 0 <= span.start_frame < span.end_frame <= clause_length
+        and span.end_frame - span.start_frame >= 4
+        and local_start < span.end_frame and span.start_frame < local_start + n
     )
-    if not has_role and not has_dir:
+    if not role_yaw and not timed_direction:
         return rot6d
 
-    n = int(rot6d.shape[0])
     idx = torch.arange(local_start, local_start + n, device=rot6d.device, dtype=torch.float32)
-    phase = (idx / float(max(1, clause_length - 1))).clamp(0.0, 1.0)
-    env = torch.sin(math.pi * phase).clamp(0.0, 1.0)
+    phase = (idx / max(1, clause_length - 1)).clamp(0.0, 1.0)
+    yaw = role_yaw * (4.0 * phase * (1.0 - phase)).square()
+    pitch = torch.zeros_like(yaw)
+    if timed_direction:
+        p = ((idx - span.start_frame) / (span.end_frame - span.start_frame - 1)).clamp(0.0, 1.0)
+        # Value and slope vanish at both boundaries, including in adjacent signs.
+        envelope = (4.0 * p * (1.0 - p)).square()
+        if {actor, recipient} == {"SIGNER", "ADDRESSEE"}:
+            # Both participants lie on the centreline. Positive local X pitch
+            # tips the upright torso toward the addressee (+Z in the rest rig).
+            toward = 1.0 if recipient == "ADDRESSEE" else -1.0
+            pitch = toward * 0.20 * (2.0 * p - 1.0) * envelope
+        else:
+            source_yaw = LOCUS_YAW_RAD[actor]
+            target_yaw = LOCUS_YAW_RAD[recipient]
+            yaw = yaw + 0.55 * (source_yaw + p * (target_yaw - source_yaw)) * envelope
 
-    total_yaw = torch.zeros((n,), device=rot6d.device, dtype=torch.float32)
-    if has_role:
-        total_yaw = total_yaw + LOCUS_YAW_RAD[role_loc] * env
-    if has_dir:
-        a_yaw = LOCUS_YAW_RAD[actor_loc]
-        r_yaw = LOCUS_YAW_RAD[recip_loc]
-        # If signer <-> addressee (both yaw 0), express forward/backward directional pitch instead
-        if abs(a_yaw - r_yaw) > 1e-4:
-            dir_arc = (1.0 - phase) * a_yaw + phase * r_yaw
-            total_yaw = total_yaw + 0.55 * dir_arc * env
-
-    if float(total_yaw.abs().max().item()) <= 1e-5:
-        return rot6d
-
+    axis = torch.stack((pitch, yaw, torch.zeros_like(yaw)), dim=-1)
+    active = (pitch.ne(0) | yaw.ne(0)).unsqueeze(-1)
     out_rot = rot6d.clone()
     for bone_idx, weight in ((2, 0.35), (3, 0.35), (5, 0.30)):
-        bm = rot6d_to_matrix(out_rot[:, bone_idx].float())  # [n, 3, 3]
-        aa = torch.zeros((n, 3), device=rot6d.device, dtype=torch.float32)
-        aa[:, 1] = total_yaw * weight  # Y-axis yaw
-        out_rot[:, bone_idx] = matrix_to_rot6d(bm @ so3_exp(aa)).to(out_rot.dtype)
+        original = rot6d[:, bone_idx]
+        rotated = rot6d_to_matrix(original.float()) @ so3_exp(axis * weight)
+        out_rot[:, bone_idx] = torch.where(active, matrix_to_rot6d(rotated).to(original.dtype), original)
     return out_rot
 
 
@@ -610,6 +615,9 @@ def infer_caption_field(
     return "text_zh_hant" if _CJK_RE.search(text) else "text_en"
 
 
+_AUTO_SCHEDULE = object()
+
+
 class OpenSignV3Engine:
     def __init__(self, vae, cfm, encoder, device, dtype, *, supported_controls=(), calibration_version=RIG_ID,
                  include_language_prefix: bool = False, lexicon_bank=None):
@@ -710,18 +718,69 @@ class OpenSignV3Engine:
         tokens, _ = self.encoder.encode([prompt])[0]
         return condition_with_controls(tokens, tags, self.control_vectors).to(self.device, torch.float32)[None]
 
+    @staticmethod
+    def _schedule_contexts(schedule, plan):
+        """Map compiler spans to the caller's clause options, even when it split more coarsely."""
+        positions = []
+        cursor = 0
+        for context in plan or ():
+            phrase = context if isinstance(context, str) else _clause_field(context, "text")
+            if not isinstance(phrase, str) or not phrase:
+                return None
+            start = _clause_field(context, "char_start")
+            end = _clause_field(context, "char_end")
+            if start is None:
+                start = schedule.source_text.find(phrase, cursor)
+            if type(start) is not int or start < cursor:
+                return None
+            if end is None:
+                end = start + len(phrase)
+            if (type(end) is not int or end > len(schedule.source_text)
+                    or schedule.source_text[cursor:start].strip() or schedule.source_text[start:end] != phrase):
+                return None
+            positions.append((start, end, context))
+            cursor = end
+        if positions and schedule.source_text[cursor:].strip():
+            return None
+        result = {}
+        i = 0
+        for clause in schedule.compiled.clauses:
+            ledger = clause.ledger
+            if positions:
+                while i < len(positions) and ledger.char_start >= positions[i][1]:
+                    i += 1
+                if i == len(positions) or not positions[i][0] <= ledger.char_start < ledger.char_end <= positions[i][1]:
+                    return None
+                result[ledger.clause_index] = positions[i][2]
+            else:
+                result[ledger.clause_index] = ledger.text
+        return result
+
+    def prepare_anchor_schedule(self, text, *, sign_language="hksl", plan=None, duration_frames=None, use_lexicon=True):
+        """Compile the full utterance once when the caller's timing and clause metadata are compatible."""
+        if (not use_lexicon or self.lexicon_bank is None or self.cfm.config.mode != "euclidean_fk"
+                or sign_language.strip().lower() != "hksl" or duration_frames is not None):
+            return None
+        if any(_clause_field(c, "duration_frames") is not None or _clause_field(c, "discontinuity", False)
+               or _clause_field(c, "sign_language", sign_language).strip().lower() != "hksl" for c in plan or ()):
+            return None
+        schedule = self.lexicon_bank.plan_utterance_anchors(text, sign_language=sign_language, device=self.device)
+        return schedule if schedule is not None and self._schedule_contexts(schedule, plan) is not None else None
+
     @torch.inference_mode()
     def stream_chunks(
         self, text: str, *, sign_language: str = "hksl", nmm_tags: Sequence[str] = (),
         plan: Sequence[Any] | None = None, first_chunk_frames: int = 3, steady_chunk_frames: int = 6,
         num_steps: int = 10, duration_frames: int | None = None, solver: str = "midpoint",
         cfg_scales: Sequence[float] = CFG_SCALES, seed: int | None = None,
-        window_frames: int = 120, rig_capability: str = "articulated_55",
-        caption_register: str | None = None,
+        window_frames: int | None = None, rig_capability: str = "articulated_55",
+        caption_register: str | None = None, anchor_schedule=_AUTO_SCHEDULE, use_lexicon: bool = True,
     ) -> Iterator[tuple[MotionFrame, ...]]:
         """Commit one chunk per next(). Cache, decoder history, RNG and filter belong to this utterance."""
         if not text.strip() or not sign_language.strip():
             raise ValueError("Provide nonempty text and sign_language")
+        if window_frames is None:
+            window_frames = getattr(self.cfm.config, "window_frames", None) or 120
         if any(type(n) is not int or n < 1 for n in (first_chunk_frames, steady_chunk_frames, window_frames, num_steps)):
             raise ValueError("Chunk sizes, window_frames and num_steps must be positive integers")
         if duration_frames is not None and (type(duration_frames) is not int or duration_frames < 1):
@@ -749,9 +808,33 @@ class OpenSignV3Engine:
         offset = chunk_id = 0
 
         # Lazily expand clauses into zero-truncation multi-window HKSL anchor plans
-        use_bank = self.lexicon_bank is not None and self.cfm.config.mode == "euclidean_fk"
+        use_bank = use_lexicon and self.lexicon_bank is not None and self.cfm.config.mode == "euclidean_fk"
+        if anchor_schedule is _AUTO_SCHEDULE:
+            anchor_schedule = self.prepare_anchor_schedule(text, sign_language=sign_language, plan=plan,
+                                                          duration_frames=duration_frames, use_lexicon=use_lexicon)
+        elif anchor_schedule is not None:
+            if (not use_bank or sign_language.strip().lower() != "hksl" or anchor_schedule.source_text != text
+                    or duration_frames is not None or any(_clause_field(c, "duration_frames") is not None
+                    or _clause_field(c, "discontinuity", False)
+                    or _clause_field(c, "sign_language", sign_language).strip().lower() != "hksl" for c in plan or ())):
+                raise ValueError("Accepted HKSL schedule conflicts with the requested text, language or timing")
+        clause_lengths = {}
+        if anchor_schedule is not None:
+            for win in anchor_schedule.windows:
+                clause_lengths[win.clause_index] = clause_lengths.get(win.clause_index, 0) + win.total_frames
+        window_start_in_clause = 0
+        previous_clause = None
+        pending_frames = []
+        commit_size = first_chunk_frames
 
         def _iter_scheduled_items():
+            if anchor_schedule is not None:
+                contexts = self._schedule_contexts(anchor_schedule, plan)
+                if contexts is None:
+                    raise ValueError("Caller clause spans do not cover the accepted HKSL schedule")
+                for i, win in enumerate(anchor_schedule.windows):
+                    yield contexts[win.clause_index], win, i + 1 == len(anchor_schedule.windows)
+                return
             for clause, is_last_raw in _stream_clauses(text, plan):
                 phrase = clause if isinstance(clause, str) else _clause_field(clause, "text")
                 if not isinstance(phrase, str) or not phrase.strip():
@@ -783,6 +866,9 @@ class OpenSignV3Engine:
                 yield (clause, fallback_ap, is_last_raw)
 
         for item_idx, (clause, anchor_plan, last) in enumerate(_iter_scheduled_items()):
+            if anchor_schedule is not None and anchor_plan.clause_index != previous_clause:
+                window_start_in_clause = 0
+                previous_clause = anchor_plan.clause_index
             if item_idx == 0 or _clause_field(clause, "discontinuity", False):
                 if _clause_field(clause, "discontinuity", False):
                     cache.reset()
@@ -820,7 +906,7 @@ class OpenSignV3Engine:
                 if type(length) is not int or length <= 0:
                     raise ValueError("Clause duration_frames must be a positive integer")
                 horizon = end = offset + length
-                if not last:
+                if not last and anchor_schedule is None:
                     # Switch conditioning only between complete streaming commits.
                     tail = max(0, end - first_chunk_frames)
                     end = first_chunk_frames + math.ceil(tail / steady_chunk_frames) * steady_chunk_frames
@@ -872,14 +958,15 @@ class OpenSignV3Engine:
                 if clause_nmm_cues:
                     face, rot = apply_hksl_nmm_overlay(
                         face, rot, clause_nmm_cues,
-                        local_start=offset - clause_start,
-                        clause_length=clause_total_len,
+                        local_start=window_start_in_clause + offset - clause_start,
+                        clause_length=clause_lengths.get(previous_clause, clause_total_len),
                     )
                 if clause_spatial is not None:
                     rot = apply_hksl_discourse_spatial_overlay(
                         rot, clause_spatial,
                         local_start=offset - clause_start,
                         clause_length=clause_total_len,
+                        anchor_spans=getattr(anchor_plan, "spans", ()),
                     )
                 if is_first_chunk_of_clause and prev_tail is not None and n >= 2:
                     root, rot, face = stitch_seam_c1(
@@ -907,9 +994,17 @@ class OpenSignV3Engine:
                 frames = motion_frames(root, rot, _gate_tongue(face, rig_capability))
                 offset += n
                 chunk_id += 1
-                yield tuple(frames)
+                pending_frames.extend(frames)
+                while len(pending_frames) >= commit_size:
+                    yield tuple(pending_frames[:commit_size])
+                    del pending_frames[:commit_size]
+                    commit_size = steady_chunk_frames
+            if anchor_schedule is not None:
+                window_start_in_clause += anchor_plan.total_frames
             if offset == duration_frames:
-                return
+                break
+        if pending_frames:
+            yield tuple(pending_frames)
 
     @torch.inference_mode()
     def synthesize(self, text: str, *, sign_language: str = "hksl", duration_frames: int | None = None,
@@ -917,12 +1012,12 @@ class OpenSignV3Engine:
                    seed: int | None = None, clause_chunking: bool | None = None,
                    smooth_sigma: float = 1.1, pacing_factor: float = 1.25, nmm_tags: Sequence[str] = (),
                    plan: Sequence[Any] | None = None, rig_capability: str = "articulated_55",
-                   caption_register: str | None = None) -> list[MotionFrame]:
-        if plan:
+                   caption_register: str | None = None, anchor_schedule=_AUTO_SCHEDULE) -> list[MotionFrame]:
+        if plan or (anchor_schedule is not _AUTO_SCHEDULE and anchor_schedule is not None):
             return [f for chunk in self.stream_chunks(text, sign_language=sign_language, plan=plan, nmm_tags=nmm_tags,
                                                       duration_frames=duration_frames, num_steps=num_steps, solver=solver,
                                                       cfg_scales=cfg_scales, seed=seed, rig_capability=rig_capability,
-                                                      caption_register=caption_register)
+                                                      caption_register=caption_register, anchor_schedule=anchor_schedule)
                     for f in chunk]
         if not text.strip() or not sign_language.strip():
             raise ValueError("Provide nonempty text and sign_language")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import inspect
 from itertools import chain
 import json
@@ -170,6 +170,21 @@ def pack_incremental_chunks(
     yield pack_chunk(MotionChunk(stream_id, first, 0, True, ()))
 
 
+@dataclass(frozen=True)
+class PreparedMotionStream:
+    engine_info: dict[str, Any] | None
+    controls_applied: tuple[str, ...]
+    motion: Sequence[MotionFrame] | Iterator[Sequence[MotionFrame]]
+    anchor_schedule: Any | None = None
+
+    def __iter__(self):
+        # Keep the original metadata/controls/motion tuple-unpacking API.
+        return iter((self.engine_info, self.controls_applied, self.motion))
+
+
+_PREVIEW_PLAN = object()
+
+
 class MotionV3Runtime:
     stream_frames_as_od3m_chunks = staticmethod(stream_frames_as_od3m_chunks)
 
@@ -313,19 +328,26 @@ class MotionV3Runtime:
         first_chunk_frames: int,
         steady_chunk_frames: int,
         options: dict[str, Any],
-    ) -> tuple[dict[str, Any] | None, tuple[str, ...], Sequence[MotionFrame] | Iterator[Sequence[MotionFrame]]]:
+    ) -> PreparedMotionStream:
         engine, engine_info = self._require_engine()
         stream_chunks = getattr(engine, "stream_chunks", None)
         if not callable(stream_chunks):
             frames = self._synthesize(engine, text, plan, options)
-            return engine_info, _controls_applied(engine_info, plan), frames
+            return PreparedMotionStream(engine_info, _controls_applied(engine_info, plan), frames)
 
         applied = _controls_applied(engine_info, plan, options.get("nmm_tags", ()))
+        schedule = options.get("anchor_schedule")
+        prepare = getattr(engine, "prepare_anchor_schedule", None)
+        if callable(prepare) and "anchor_schedule" not in options:
+            schedule = prepare(text, plan=plan, sign_language=options.get("sign_language", "hksl"),
+                               duration_frames=options.get("duration_frames"),
+                               use_lexicon=options.get("use_lexicon", True))
+            options = dict(options, anchor_schedule=schedule)
         chunks = iter(stream_chunks(
             text, plan=plan, first_chunk_frames=first_chunk_frames,
             steady_chunk_frames=steady_chunk_frames, **options,
         ))
-        return engine_info, applied, chunks
+        return PreparedMotionStream(engine_info, applied, chunks, schedule)
 
     @asynccontextmanager
     async def stream_synthesize(
@@ -336,17 +358,16 @@ class MotionV3Runtime:
         first_chunk_frames: int = 3,
         steady_chunk_frames: int = 6,
         **options: Any,
-    ) -> AsyncIterator[
-        tuple[dict[str, Any] | None, tuple[str, ...], Sequence[MotionFrame] | Iterator[Sequence[MotionFrame]]]
-    ]:
+    ) -> AsyncIterator[PreparedMotionStream]:
         """Hold the synthesis slot until the caller finishes consuming the engine iterator."""
         with self._synthesis_slot():
-            engine_info, applied, motion = await anyio.to_thread.run_sync(
+            stream = await anyio.to_thread.run_sync(
                 self._prepare_stream_synthesis, text, plan, first_chunk_frames, steady_chunk_frames, options,
             )
+            motion = stream.motion
             if isinstance(motion, Iterator):
                 try:
-                    yield engine_info, applied, motion
+                    yield stream
                 finally:
                     close = getattr(motion, "close", None)
                     if callable(close):
@@ -354,7 +375,7 @@ class MotionV3Runtime:
                         with anyio.CancelScope(shield=True):
                             await anyio.to_thread.run_sync(close)
                 return
-        yield engine_info, applied, motion
+        yield stream
 
     def synthesize(
         self,
@@ -507,6 +528,7 @@ class MotionV3Runtime:
         sign_language: str = "hksl",
         is_high_stakes: bool = False,
         stream_id: str | None = None,
+        anchor_schedule: Any = _PREVIEW_PLAN,
     ) -> dict[str, Any]:
         """Build a machine-verifiable civic receipt using the loaded HKSL compiler & bank."""
         import hashlib
@@ -521,45 +543,51 @@ class MotionV3Runtime:
         verification_passed = True
         violations: list[str] = []
 
-        if sign_language.strip().lower() == "hksl" and bank is not None and hasattr(bank, "plan_utterance_anchors"):
-            sched = bank.plan_utterance_anchors(text, sign_language="hksl")
-            if sched is not None:
-                comp = sched.compiled
-                dropped_token_count = len(sched.dropped_tokens)
-                verif = getattr(comp, "verification", None)
-                verification_passed = bool(getattr(verif, "passed", True)) if verif is not None else True
-                violations = list(getattr(verif, "violations", ())) if verif is not None else []
-                anchor_coverage = round(
-                    sched.rendered_anchored_tokens / max(1, sched.total_tokens), 4
-                )
-                for cl in comp.clauses:
-                    cl_glosses = []
-                    for tok in cl.tokens:
-                        cl_glosses.append(tok.matched_key or tok.gloss)
-                        if tok.matched_key is None:
-                            oov_spans.append(tok.surface)
-                        elif tok.origin == "semantic":
-                            semantic_matches.append({"surface": tok.surface, "matched_key": tok.matched_key})
-                    clauses_summary.append({
-                        "clause_index": cl.ledger.clause_index,
-                        "text": cl.ledger.text,
-                        "polarity": cl.polarity,
-                        "nmm_cues": list(cl.nmm_cues),
-                        "glosses": cl_glosses,
-                    })
+        schedule = anchor_schedule
+        if anchor_schedule is _PREVIEW_PLAN:
+            schedule = (bank.plan_utterance_anchors(text, sign_language="hksl")
+                        if sign_language.strip().lower() == "hksl" and bank is not None else None)
+        elif schedule is None:
+            verification_passed = False
+            violations.append("rendered_schedule_unavailable")
+        elif schedule.source_text != text:
+            raise ValueError("Receipt source differs from the rendered schedule")
 
+        windows = []
+        if schedule is not None:
+            compiled = schedule.compiled
+            dropped_token_count = len(schedule.dropped_tokens)
+            verification_passed = compiled.verification.passed
+            violations = list(compiled.verification.violations)
+            anchor_coverage = round(schedule.rendered_coverage, 4)
+            for cl in compiled.clauses:
+                for tok in cl.tokens:
+                    if tok.matched_key is None:
+                        oov_spans.append(tok.surface)
+                    elif tok.origin == "semantic":
+                        semantic_matches.append({"surface": tok.surface, "matched_key": tok.matched_key})
+                clauses_summary.append({
+                    "clause_index": cl.ledger.clause_index,
+                    "text": cl.ledger.text,
+                    "polarity": cl.polarity,
+                    "nmm_cues": list(cl.nmm_cues),
+                    "glosses": [t.matched_key or t.gloss for t in cl.tokens],
+                })
+            offset = 0
+            for win in schedule.windows:
+                windows.append({
+                    "clause_index": win.clause_index, "start_frame": offset, "end_frame": offset + win.total_frames,
+                    "anchors": [{"clip_id": span.clip_id, "start_frame": offset + span.start_frame,
+                                 "end_frame": offset + span.end_frame} for span in win.spans],
+                    "spatial": asdict(win.spatial) if win.spatial is not None else None,
+                })
+                offset += win.total_frames
         manifest_src = json.dumps(
-            {"text": text, "sign_language": sign_language, "clauses": clauses_summary},
-            ensure_ascii=False,
-            sort_keys=True,
+            {"text": text, "sign_language": sign_language, "clauses": clauses_summary, "windows": windows},
+            ensure_ascii=False, sort_keys=True,
         )
         manifest_hash = hashlib.sha256(manifest_src.encode("utf-8")).hexdigest()[:24]
-        compiler_high_stakes = False
-        if sign_language.strip().lower() == "hksl" and bank is not None and hasattr(bank, "plan_utterance_anchors"):
-            try:
-                compiler_high_stakes = bool(getattr(comp, "is_high_stakes", False))  # type: ignore[possibly-undefined]
-            except UnboundLocalError:
-                compiler_high_stakes = False
+        compiler_high_stakes = schedule is not None and schedule.compiled.is_high_stakes
         effective_high_stakes = bool(is_high_stakes or compiler_high_stakes)
         safety_banner_required = bool(effective_high_stakes or (not verification_passed))
         return {
@@ -570,6 +598,7 @@ class MotionV3Runtime:
             "sign_language": sign_language,
             "clause_count": len(clauses_summary),
             "clauses": clauses_summary,
+            "windows": windows,
             "anchor_coverage": anchor_coverage,
             "dropped_token_count": dropped_token_count,
             "oov_spans": oov_spans,
@@ -578,7 +607,7 @@ class MotionV3Runtime:
             "violations": violations,
             "is_high_stakes": effective_high_stakes,
             "safety_banner_required": safety_banner_required,
-            "bend_laws_verified": True,
+            "bend_laws_verified": verification_passed,
         }
 
     def status(self) -> dict:

@@ -51,6 +51,12 @@ NON_NEGATIVE_IDIOMS: tuple[str, ...] = (
     "得唔得", "好唔好", "識唔識", "明唔明", "啱唔啱", "夠唔夠", "返唔返", "鍾唔鍾意",
 )
 
+# These are source-side operators, not translations into individual HKSL signs.
+_MODAL_CLASS = {
+    **dict.fromkeys(("唔使", "不用", "不必", "無須", "无须", "毋須", "無需", "无需", "唔需要", "不需要"), "neg_modal"),
+    **dict.fromkeys(("唔好", "不要", "禁止", "嚴禁", "严禁", "切勿", "唔准", "不准", "唔可以", "不可以", "不可", "別", "别"), "prohibitive"),
+}
+
 # Multi-character Cantonese compounds that MUST NEVER be broken into unrelated single-char signs
 # (defeats 聽朝->聽, 廣東話->東, 方便->方, 人工智慧->人, 一直->一, 不斷->不, 大概->大, 地下->下!).
 # Value is either a verified HKSL semantic expansion (list of canonical concepts) or () to keep
@@ -77,9 +83,8 @@ PROTECTED_CANTONESE_COMPOUNDS: dict[str, tuple[str, ...]] = {
     "咁遲": ("遲到",),
     "盡快": ("快",),
     # Modals, conditionals, discourse
-    "唔使": ("不要",),
-    "不用": ("不要",),
-    "唔好": ("唔好",),
+    "唔使客氣": (),
+    "唔好意思": (),
     "係咪": ("是不是",),
     "有冇": ("有沒有",),
     "如果": ("如果",),
@@ -228,9 +233,9 @@ PROTECTED_CANTONESE_COMPOUNDS: dict[str, tuple[str, ...]] = {
     "下午": ("下午",),
     "好多": ("好多",),
     "唔係": ("唔係",),
-    "唔要": ("不要",),
+    "唔要": (),
     "唔可以": ("不可以",),
-    "唔得": ("不可以",),
+    "唔得": (),
     "唔會": ("不會",),
     "唔知": ("不知道",),
     "唔知道": ("不知道",),
@@ -256,9 +261,11 @@ _FILLER_PARTICLES: frozenset[str] = frozenset({
     "吖", "㗎", "架", "啲", "個", "就", "都", "仲", "先", "晒", "曬", "咁", "喺",
 })
 
-_NEG_MODAL_RE = re.compile(r"唔使|不用|無須|无须|不必")
-_PROHIBITIVE_RE = re.compile(r"唔好|不要|切勿|禁止|別|别")
-_NEG_LEX_RE = re.compile(r"唔係|唔會|唔可以|唔得|唔知|唔識|唔明|唔|冇|沒有|没有|未|不是|不會|不可以|不")
+_MODAL_WORDS = sorted((w for w in _MODAL_CLASS if len(w) > 1), key=len, reverse=True)
+# Bare 別 can introduce an imperative. Inside 特別/區別 or 別人 it is lexical.
+_MODAL_PATTERN = "|".join(_MODAL_WORDS) + r"|(?:^|(?<=[你您佢請请]))[別别](?![人個个的種种處处])"
+# Negating 使用 or 可能 does not form the adjacent operator 唔使 or 不可.
+_NEG_LEX_RE = re.compile(r"唔(?=使用)|不(?=可能)|" + _MODAL_PATTERN + r"|唔係|唔會|唔得|唔知|唔識|唔明|唔|冇|沒有|没有|未|不是|不會|不")
 _A_NOT_A_RE = re.compile(r"([\u4e00-\u9fff])(?:唔|不)\1|係咪|係唔係|有冇|有沒有|是不是")
 _WH_RE = re.compile(r"點解|為什麼|點樣|怎樣|邊個|誰|邊度|哪裡|幾時|何時|幾點|幾多|多少|乜嘢|咩|什麼|甚麼")
 _POLAR_RE = re.compile(r"[?？]$|未[呀啊呢啦]?$|嗎$|嘛$|係咪|係唔係|有冇|有沒有")
@@ -353,13 +360,24 @@ class CompiledUtterance:
 
 
 def clean_non_negative_idioms(text: str) -> str:
-    """Mask non-negative idioms and A-not-A forms so negation detection has zero false positives."""
-    s = _A_NOT_A_RE.sub("", text)
+    """Mask idioms and A-not-A forms without changing source character offsets."""
+    def mask(m: re.Match[str]) -> str:
+        return " " * len(m.group())
+
+    s = _A_NOT_A_RE.sub(mask, text)
     # Clause-final 未呀/未？ is a polar completion question ("have you yet?"), not declarative negation
-    s = re.sub(r"未[呀啊呢啦]?(?=$|[?？!！。，,\s])", "", s)
+    s = re.sub(r"未[呀啊呢啦]?(?=$|[?？!！。，,\s])", mask, s)
     for idiom in NON_NEGATIVE_IDIOMS:
-        s = s.replace(idiom, "")
+        s = s.replace(idiom, " " * len(idiom))
     return s
+
+
+def modal_classes(negation_ops: Sequence[str]) -> tuple[str, ...]:
+    return tuple(_MODAL_CLASS[op] for op in negation_ops if op in _MODAL_CLASS)
+
+
+def source_negations(text: str) -> list[re.Match[str]]:
+    return list(_NEG_LEX_RE.finditer(clean_non_negative_idioms(text)))
 
 
 def split_cantonese_clauses(text: str) -> list[tuple[int, int, str]]:
@@ -425,12 +443,11 @@ def build_source_ledger(
     clauses = split_cantonese_clauses(text)
     ledgers: list[SourceClauseLedger] = []
     for idx, (c_start, c_end, c_text) in enumerate(clauses):
-        cleaned_neg = clean_non_negative_idioms(c_text)
-        has_neg_modal = bool(_NEG_MODAL_RE.search(cleaned_neg))
-        is_prohibitive = bool(_PROHIBITIVE_RE.search(cleaned_neg))
-        neg_matches = tuple(m.group(0) for m in _NEG_LEX_RE.finditer(cleaned_neg))
+        neg_matches = tuple(m.group() for m in source_negations(c_text))
+        modalities = modal_classes(neg_matches)
+        is_prohibitive = "prohibitive" in modalities
 
-        if has_neg_modal and not is_prohibitive:
+        if "neg_modal" in modalities and not is_prohibitive:
             polarity: Polarity = "neg_modal"
         elif neg_matches:
             polarity = "negative"
@@ -470,8 +487,8 @@ _HKSL_TIME_GLOSSES: frozenset[str] = frozenset({
     "以前", "昨天", "今日", "聽日", "現在", "早上", "下午", "晚上", "每日", "星期一",
     "星期二", "星期三", "星期四", "星期五", "星期六", "星期日",
 })
-_HKSL_NEG_GLOSSES: frozenset[str] = frozenset({
-    "不", "唔", "唔好", "唔係", "沒有", "冇", "不要", "不可以", "不會", "不知道", "尚未", "唔明",
+_HKSL_NEG_GLOSSES: frozenset[str] = frozenset(_MODAL_CLASS) | frozenset({
+    "不", "唔", "唔要", "唔得", "唔係", "沒有", "冇", "不會", "不知道", "尚未", "唔明",
 })
 _HKSL_WH_GLOSSES: frozenset[str] = frozenset({
     "點解", "為什麼", "點樣", "怎樣", "誰", "邊度", "哪裡", "何時", "幾點", "什麼", "甚麼", "多少",
@@ -535,6 +552,10 @@ def compile_hksl_utterance(
 
     def resolve_single_gloss(surface: str, gloss: str, origin: Literal["exact", "compound", "numeral", "semantic", "oov"]) -> CompiledToken:
         hit = bank._lookup_key(gloss) if bank is not None else None
+        modal = _MODAL_CLASS.get(gloss)
+        if hit is not None and _MODAL_CLASS.get(hit[0]) != modal:
+            # A bank alias such as 唔好 → 不好 may describe quality, not prohibition.
+            hit = None
         # Fallback for 百 -> 一百 when standalone 百 isn't in bank
         if hit is None and gloss == "百" and bank is not None:
             hit = bank._lookup_key("一百")
@@ -552,11 +573,11 @@ def compile_hksl_utterance(
                 is_time=(mkey in _HKSL_TIME_GLOSSES or gloss in _HKSL_TIME_GLOSSES),
             )
         # Optional calibrated Qwen3-4B semantic retrieval (ONLY for >=2-char whole words!)
-        if semantic_retriever is not None and len(gloss) >= 2:
+        if modal is None and semantic_retriever is not None and len(gloss) >= 2:
             sem_key = semantic_retriever.retrieve(gloss)
             if sem_key is not None and bank is not None:
                 sem_hit = bank._lookup_key(sem_key)
-                if sem_hit is not None:
+                if sem_hit is not None and sem_hit[0] not in _MODAL_CLASS:
                     mkey, entry = sem_hit
                     return CompiledToken(
                         surface=surface,
@@ -609,6 +630,9 @@ def compile_hksl_utterance(
         qty_by_start: dict[int, QuantityObligation] = {
             q.char_start: q for q in ledger.quantities
         }
+        # Keep source operators intact even if a longer bank label spans the boundary,
+        # or if the bank has only a prohibitive sign for an optional instruction.
+        modal_spans = {m.start(): m for m in source_negations(c_text) if m.group() in _MODAL_CLASS}
 
         raw_tokens: list[CompiledToken] = []
         oov_buf: list[str] = []
@@ -623,6 +647,13 @@ def compile_hksl_utterance(
                     raw_tokens.append(resolve_single_gloss(s, s, "oov"))
 
         while i < n:
+            if i in modal_spans:
+                flush_oov()
+                op = modal_spans[i]
+                raw_tokens.append(resolve_single_gloss(op.group(), op.group(), "exact"))
+                i = op.end()
+                continue
+
             # 1. Deterministic WFST numeral / time / currency / identifier span
             if i in qty_by_start:
                 flush_oov()
@@ -672,7 +703,12 @@ def compile_hksl_utterance(
                 # Do not cross into an upcoming numeral obligation
                 if any(q_start < end for q_start in qty_by_start if q_start > i):
                     continue
+                if any(i < start < end for start in modal_spans):
+                    continue
                 cand = c_text[i:end]
+                if cand in _MODAL_CLASS:
+                    # Real modal spans were consumed before dictionary lookup.
+                    continue
                 if len(cand) == 1 and cand in _FILLER_PARTICLES:
                     continue
                 if bank is not None and bank._lookup_key(cand) is not None:
@@ -696,13 +732,14 @@ def compile_hksl_utterance(
         flush_oov()
 
         # Reorder strictly within this single clause
-        ordered = _reorder_single_clause_hksl(raw_tokens) if reorder_hksl else tuple(raw_tokens)
+        scoped_modals = modal_classes(ledger.negation_ops)
+        can_reorder = reorder_hksl and not (scoped_modals and len(ledger.negation_ops) > 1)
+        ordered = _reorder_single_clause_hksl(raw_tokens) if can_reorder else tuple(raw_tokens)
 
         # Ensure negative polarity is never silently lost if every neg token got stripped
         compiled_has_neg = any(t.is_negation for t in ordered)
-        if ledger.polarity in ("negative", "neg_modal") and not compiled_has_neg:
-            neg_gloss = "不要" if ledger.polarity == "neg_modal" else ("唔好" if ledger.is_prohibitive else "不")
-            ordered = ordered + (resolve_single_gloss(neg_gloss, neg_gloss, "compound"),)
+        if ledger.polarity == "negative" and not scoped_modals and not compiled_has_neg:
+            ordered = ordered + (resolve_single_gloss("不", "不", "compound"),)
             compiled_has_neg = True
 
         # Ensure non-negative clause NEVER accidentally carries a stray negation token
@@ -715,7 +752,7 @@ def compile_hksl_utterance(
         )
         # Authentic HKSL Topic-Comment fronting: if spatial directive identified a topic present
         # in the clause tokens, move topic right after time anchors (with hksl_topic_brow_raise)
-        if reorder_hksl and spatial.topic and len(ordered) >= 3:
+        if can_reorder and spatial.topic and len(ordered) >= 3:
             topic_hits = [t for t in ordered if t.surface == spatial.topic or t.gloss == spatial.topic or (t.matched_key == spatial.topic)]
             if topic_hits:
                 first_t = topic_hits[0]
@@ -790,6 +827,18 @@ def verify_compiled_utterance(
         if c.ledger.polarity in ("negative", "neg_modal") and not has_neg_tok:
             pol_ok = False
             violations.append(f"clause[{c.ledger.clause_index}] dropped negation on {c.ledger.polarity} clause")
+        expected = modal_classes(c.ledger.negation_ops)
+        actual = modal_classes([t.matched_key or t.gloss for t in c.tokens])
+        if actual != expected:
+            pol_ok = False
+            violations.append(f"clause[{c.ledger.clause_index}] modal mismatch: source={expected}, compiled={actual}")
+        elif expected and len(c.ledger.negation_ops) > 1:
+            # One clause directive cannot certify two independent or nested scopes.
+            pol_ok = False
+            violations.append(f"clause[{c.ledger.clause_index}] unresolved modal scope")
+        elif expected and getattr(c.spatial, "modal_polarity", None) != expected[0]:
+            pol_ok = False
+            violations.append(f"clause[{c.ledger.clause_index}] spatial directive lost source modality")
 
     # 2. THM-TEMP-1: Monotonic cross-clause temporal order
     prev_end = -1

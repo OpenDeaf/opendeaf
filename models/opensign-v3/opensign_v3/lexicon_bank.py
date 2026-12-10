@@ -20,8 +20,9 @@ Key properties:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
+import os
 from pathlib import Path
 import re
 import tarfile
@@ -34,6 +35,7 @@ from safetensors.torch import load_file
 from opendeaf_pose.motion_v3 import unpack_chunk
 
 from ._pipeline import UnscalingVAEDecoderWrapper, load_vae, resolve_checkpoint_dir
+from .clause_compiler import CompiledUtterance
 
 _PUNCT_SPACE_RE = re.compile(r"[\s,，。！？!?；;、：:「」『』（）()\[\]\"'~～…—\-]+")
 _SLASH_SPLIT_RE = re.compile(r"[/／]+")
@@ -243,7 +245,7 @@ class UtteranceAnchorSchedule:
 
     source_text: str
     windows: tuple[AnchorPlan, ...]
-    compiled: Any  # CompiledUtterance
+    compiled: CompiledUtterance
     total_frames: int
     total_tokens: int
     rendered_anchored_tokens: int
@@ -757,6 +759,7 @@ class HKSLLexiconBank:
         reorder_hksl: bool = True,
         two_digit_style: str = "place_value",
         semantic_retriever: Any | None = None,
+        compiled: CompiledUtterance | None = None,
     ) -> UtteranceAnchorSchedule | None:
         """Compile ANY-length Cantonese utterance into ZERO-TRUNCATION multi-clause anchor windows.
 
@@ -770,22 +773,28 @@ class HKSLLexiconBank:
         """
         if sign_language.strip().lower() != "hksl":
             return None
-        from .clause_compiler import compile_hksl_utterance
+        from .clause_compiler import compile_hksl_utterance, verify_compiled_utterance
 
-        effective_retriever = self.semantic_retriever if semantic_retriever is None else semantic_retriever
-        use_llm = (
-            self.grammar_compiler is not None
-            and os.getenv("OPENDEAF_V3_LLM_GRAMMAR", "").strip().lower() in {"1", "true", "yes"}
-        )
-        compiled = compile_hksl_utterance(
-            text,
-            self,
-            semantic_retriever=effective_retriever,
-            llm_compiler=self.grammar_compiler,
-            use_llm_grammar=use_llm,
-            two_digit_style=two_digit_style,  # type: ignore[arg-type]
-            reorder_hksl=reorder_hksl,
-        )
+        provided_plan = compiled is not None
+        if compiled is None:
+            compiled = compile_hksl_utterance(
+                text, self,
+                semantic_retriever=self.semantic_retriever if semantic_retriever is None else semantic_retriever,
+                llm_compiler=self.grammar_compiler,
+                use_llm_grammar=self.grammar_compiler is not None
+                    and os.getenv("OPENDEAF_V3_LLM_GRAMMAR", "").strip().lower() in {"1", "true", "yes"},
+                two_digit_style=two_digit_style,
+                reorder_hksl=reorder_hksl,
+            )
+        else:
+            if compiled.source_text != text or not compiled.verification.passed or not verify_compiled_utterance(
+                text, compiled.clauses
+            ).passed:
+                raise ValueError("An accepted HKSL plan must match the full source text and pass verification")
+            if compiled.total_tokens != sum(len(c.tokens) for c in compiled.clauses):
+                raise ValueError("Accepted HKSL plan token count differs from the supplied units")
+            if len({c.ledger.clause_index for c in compiled.clauses}) != len(compiled.clauses):
+                raise ValueError("Accepted HKSL clause IDs must be unique")
         if not compiled.clauses:
             return None
 
@@ -797,11 +806,21 @@ class HKSLLexiconBank:
             toks = clause.tokens
             if not toks:
                 continue
+            spatial = clause.spatial
+            verb = getattr(spatial, "directional_verb", None)
+            if verb and (clause.ledger.text.count(verb) > 1
+                         or sum(verb in (t.surface, t.matched_key) for t in toks) > 1):
+                # One clause-level actor/recipient cannot identify the roles of multiple strokes.
+                spatial = replace(spatial, directional_verb="")
             use_fluent = fluent_trim and (len(compiled.clauses) > 1 or len(toks) > 1)
 
             # Pre-compute full-unit latent durations so we NEVER slice a sign mid-stroke!
             unit_items: list[tuple[Any, torch.Tensor | None, int]] = []
             for tok in toks:
+                if provided_plan and (tok.clip_id is not None or tok.matched_key is not None):
+                    entries = self.entries.get(tok.matched_key, ())
+                    if tok.clip_id not in self.latents_by_clip or not any(e["clip_id"] == tok.clip_id for e in entries):
+                        raise ValueError(f"Accepted HKSL unit references an unavailable bank entry: {tok.matched_key}/{tok.clip_id}")
                 if tok.matched_key is not None and tok.clip_id is not None and tok.clip_id in self.latents_by_clip:
                     z = self.latents_by_clip[tok.clip_id].to(torch.float32)
                     if use_fluent:
@@ -877,7 +896,7 @@ class HKSLLexiconBank:
                         nmm_cues=clause.nmm_cues,
                         clause_index=clause.ledger.clause_index,
                         polarity=clause.polarity,
-                        spatial=clause.spatial,
+                        spatial=spatial,
                     )
                 )
 

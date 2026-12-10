@@ -991,6 +991,7 @@ async def _send_motion_v3(
     first_size = command.first_chunk_frames or default_first_size
     steady_size = command.steady_chunk_frames or command.chunk_size
     started = False
+    civic_receipt = None
     try:
         async with motion_v3_runtime.stream_synthesize(
             command.text,
@@ -1004,7 +1005,8 @@ async def _send_motion_v3(
             solver=command.solver,
             cfg_scales=tuple(command.cfg_scales),
             seed=command.seed,
-        ) as (engine_info, controls_applied, motion):
+        ) as stream:
+            engine_info, controls_applied, motion = stream
             payload, remaining_chunks = await anyio.to_thread.run_sync(
                 _motion_v3_synthesis_payload, command, source_span_ids, engine_info, controls_applied,
                 motion, first_size, steady_size,
@@ -1015,6 +1017,7 @@ async def _send_motion_v3(
                     sign_language=command.sign_language.lower(),
                     is_high_stakes=bool(command.is_high_stakes),
                     stream_id=payload[0].get("stream_id"),
+                    anchor_schedule=stream.anchor_schedule,
                 )
                 if wants_civic_receipt
                 else None
@@ -1062,10 +1065,11 @@ async def _send_motion_v3(
     except ModelUnavailableError:
         if started or not command.fallback_sample:
             raise
+        civic_receipt = None
         name = command.name if command.fallback_sample is True else command.fallback_sample
         payload = await anyio.to_thread.run_sync(_motion_v3_sample_payload, command, source_span_ids, name, True)
 
-    await _send_motion_v3_payload(websocket, *payload, send_timeout_s=send_timeout_s)
+    await _send_motion_v3_payload(websocket, *payload, send_timeout_s=send_timeout_s, civic_receipt=civic_receipt)
 
 
 @app.websocket("/api/v3/motion/stream")
