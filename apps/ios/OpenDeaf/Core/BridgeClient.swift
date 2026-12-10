@@ -221,11 +221,7 @@ public struct BridgeClient: Sendable {
   public static let fallbackServerURLs: [String] = []
   #else
   public static let defaultServerURL = "http://127.0.0.1:8731"
-  public static let fallbackServerURLs = [
-    "http://127.0.0.1:8731",
-    "http://127.0.0.1:8731",
-    "http://opendeaf-bridge.local:8731",
-  ]
+  public static let fallbackServerURLs: [String] = []
   #endif
   private let session: URLSession
   private let openMotionSocket: @Sendable (URLRequest, String) -> MotionStream

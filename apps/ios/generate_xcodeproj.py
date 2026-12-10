@@ -488,7 +488,7 @@ def generate_xcodeproj() -> None:
 \t\t\t\tASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 \t\t\t\tCODE_SIGN_STYLE = Automatic;
 \t\t\t\tCURRENT_PROJECT_VERSION = 1;
-\t\t\t\tDEVELOPMENT_TEAM = ;
+\t\t\t\tDEVELOPMENT_TEAM = "";
 \t\t\t\tENABLE_PREVIEWS = YES;
 \t\t\t\tGENERATE_INFOPLIST_FILE = NO;
 \t\t\t\tINFOPLIST_FILE = OpenDeaf/Info.plist;
@@ -511,7 +511,7 @@ def generate_xcodeproj() -> None:
 \t\t\t\tASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 \t\t\t\tCODE_SIGN_STYLE = Automatic;
 \t\t\t\tCURRENT_PROJECT_VERSION = 1;
-\t\t\t\tDEVELOPMENT_TEAM = ;
+\t\t\t\tDEVELOPMENT_TEAM = "";
 \t\t\t\tENABLE_PREVIEWS = YES;
 \t\t\t\tGENERATE_INFOPLIST_FILE = NO;
 \t\t\t\tINFOPLIST_FILE = OpenDeaf/Info.plist;
@@ -533,7 +533,7 @@ def generate_xcodeproj() -> None:
 \t\t\t\tBUNDLE_LOADER = "$(TEST_HOST)";
 \t\t\t\tCODE_SIGN_STYLE = Automatic;
 \t\t\t\tCURRENT_PROJECT_VERSION = 1;
-\t\t\t\tDEVELOPMENT_TEAM = ;
+\t\t\t\tDEVELOPMENT_TEAM = "";
 \t\t\t\tGENERATE_INFOPLIST_FILE = YES;
 \t\t\t\tMARKETING_VERSION = 0.2.0;
 \t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = com.opendeaf.familybeta.tests;
@@ -549,7 +549,7 @@ def generate_xcodeproj() -> None:
 \t\t\t\tBUNDLE_LOADER = "$(TEST_HOST)";
 \t\t\t\tCODE_SIGN_STYLE = Automatic;
 \t\t\t\tCURRENT_PROJECT_VERSION = 1;
-\t\t\t\tDEVELOPMENT_TEAM = ;
+\t\t\t\tDEVELOPMENT_TEAM = "";
 \t\t\t\tGENERATE_INFOPLIST_FILE = YES;
 \t\t\t\tMARKETING_VERSION = 0.2.0;
 \t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = com.opendeaf.familybeta.tests;

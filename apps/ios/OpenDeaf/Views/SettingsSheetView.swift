@@ -282,20 +282,8 @@ private struct ServerCard: View {
     @FocusState private var urlFocused: Bool
 
     private let presets: [ServerPreset] = [
-        ServerPreset(
-            name: "Tailscale HTTPS",
-            host: "opendeaf-bridge.example.invalid",
-            url: "https://opendeaf-bridge.example.invalid",
-            systemImage: "lock.shield"
-        ),
-        ServerPreset(
-            name: "Tailscale Direct",
-            host: "127.0.0.1:8731",
-            systemImage: "point.3.connected.trianglepath.dotted"
-        ),
-        ServerPreset(name: "Mac Relay", host: "127.0.0.1:8731", systemImage: "desktopcomputer"),
-        ServerPreset(name: "Home Wi-Fi", host: "127.0.0.1:8731", systemImage: "wifi"),
         ServerPreset(name: "Localhost", host: "127.0.0.1:8731", systemImage: "laptopcomputer"),
+        ServerPreset(name: "LAN Bridge", host: "opendeaf-bridge.local:8731", systemImage: "wifi"),
     ]
 
     private var trimmedDraft: String {
