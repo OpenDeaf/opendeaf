@@ -228,3 +228,119 @@ def test_single_frame_window_tail_preserves_emitted_velocity(monkeypatch):
     monkeypatch.setattr(inference, "stitch_seam_c1", check_tail)
     assert sum(map(len, engine.stream_chunks(text, anchor_schedule=schedule))) == 20
     assert seams == [10]
+
+
+def _learned_engine(outputs, *, approved=None):
+    engine, bank = make_engine(words=("給我", "給你"))
+    engine.planner_adapter = "adapter-fixture"
+    engine._learned_planner = SimpleNamespace(
+        catalog={
+            "language": "hksl",
+            "units": {"M": {"key": "給我", "clip_id": "給我", "renderable": True},
+                      "Y": {"key": "給你", "clip_id": "給你", "renderable": True}},
+            "renderable_plans": approved or [["M"], ["Y"]],
+        },
+        plan=lambda text, language: outputs.get(text),
+    )
+    return engine, bank
+
+
+def test_learned_planner_drives_both_synthesis_paths_without_rule_selection(monkeypatch):
+    engine, bank = _learned_engine({"畀我": ("M",), "畀你": ("Y",)})
+    original_draw = engine.cfm.sample_chunk_cached
+    used = []
+    for i, clip in enumerate(("給我", "給你"), 1):
+        bank.latents_by_clip[clip].fill_(i)
+
+    def draw(*args, **kwargs):
+        used.append(kwargs["anchor_latents"])
+        return original_draw(*args, **kwargs)
+
+    monkeypatch.setattr(engine.cfm, "sample_chunk_cached", draw)
+    def forbidden(*args, **kwargs):
+        pytest.fail("learned planning called the legacy grammar or word lookup")
+    monkeypatch.setattr("opensign_v3.lexicon_bank.compile_hksl_utterance", forbidden)
+    monkeypatch.setattr("opensign_v3.discourse_grammar.build_utterance_discourse_directives", forbidden)
+    monkeypatch.setattr(bank, "segment_text", forbidden)
+    schedule = engine.prepare_anchor_schedule("畀我")
+    assert schedule.compiled.grammar_meta["unit_ids"] == ["M"]
+    assert [(s.clip_id, s.source_dataset) for w in schedule.windows for s in w.spans] == [("給我", "fixture")]
+    assert len(engine.synthesize("畀你", duration_frames=5)) == 5
+    assert used and all(torch.all(z == 2) for z in used)
+    used.clear()
+    frames = list(engine.stream_chunks("畀我", anchor_schedule=schedule))
+    assert sum(map(len, frames)) == schedule.total_frames
+    assert used and all(torch.all(z == 1) for z in used)
+
+    runtime = MotionV3Runtime()
+    receipt = runtime.build_civic_receipt("畀我", anchor_schedule=schedule)
+    assert not receipt["verification_passed"] and "learned_plan_semantics_unreviewed" in receipt["violations"]
+    assert receipt["windows"][0]["anchors"][0]["clip_id"] == "給我"
+
+
+@pytest.mark.parametrize(("text", "codes", "reason"), [
+    ("畀你揀", None, "abstained"),
+    ("畀你", ("M", "Y"), "attested complete"),
+    ("畀你", ("UNAVAILABLE",), "attested complete"),
+    ("唔好畀我", ("M",), "source obligations"),
+    ("畀我兩張", ("M",), "source obligations"),
+    ("聽日畀你", ("Y",), "time reference"),
+    ("畀你？", ("Y",), "question or conditional"),
+    ("畀我，畀你", ("M",), "single source clause"),
+])
+def test_learned_abstention_or_incomplete_plan_never_enters_dit(text, codes, reason):
+    from opensign_v3.learned_plan_handoff import LearnedPlanRejected
+    engine, _ = _learned_engine({text: codes})
+    with pytest.raises(LearnedPlanRejected, match=reason):
+        engine.synthesize(text)
+
+
+def test_learned_plan_exact_assets_order_and_missing_assets():
+    from opensign_v3.learned_plan_handoff import LearnedPlanRejected
+    engine, bank = _learned_engine({"fixture": ("Y", "M")}, approved=[["Y", "M"]])
+    schedule = engine.prepare_anchor_schedule("fixture")
+    assert [s.clip_id for w in schedule.windows for s in w.spans] == ["給你", "給我"]
+    assert schedule.windows[0].conditioning_text == "給你 給我"
+    with pytest.raises(LearnedPlanRejected, match="frame budget"):
+        engine.prepare_anchor_schedule("fixture", duration_frames=1)
+    # A same-key substitute must not replace the exact catalog clip.
+    bank.entries["給我"] = [{"clip_id": "alt", "source_dataset": "fixture"}]
+    bank.latents_by_clip["alt"] = torch.ones(10, 3)
+    with pytest.raises(LearnedPlanRejected, match="motion asset"):
+        engine.prepare_anchor_schedule("fixture")
+    with pytest.raises(LearnedPlanRejected, match="accepted schedule"):
+        list(engine.stream_chunks("fixture", anchor_schedule=None))
+
+
+def test_learned_planner_load_is_lazy_and_does_not_replace_motion_encoder(monkeypatch):
+    from opensign_v3.learned_planner import LearnedPlanner
+    engine, _ = _learned_engine({"畀你": ("Y",)})
+    planner = engine._learned_planner
+    engine._learned_planner = None
+    engine.encoder = object()
+    original_encoder = engine.encoder
+    loads = []
+    monkeypatch.setattr(LearnedPlanner, "load", lambda *a, **kw: loads.append((a, kw)) or planner)
+    assert not loads and engine.prepare_anchor_schedule("畀你", use_lexicon=False) is None
+    for _ in range(2):
+        assert engine.prepare_anchor_schedule("畀你").rendered_anchored_tokens == 1
+    assert len(loads) == 1 and engine.encoder is original_encoder
+
+
+def test_bridge_reports_learned_abstention_for_preview_and_stream(monkeypatch):
+    from fastapi.testclient import TestClient
+    from opendeaf_bridge import main
+    engine, _ = _learned_engine({})
+    runtime = MotionV3Runtime()
+    runtime._loaded_state = SimpleNamespace(engine=engine)
+    monkeypatch.setenv("OPENDEAF_V3_RESEARCH_OPEN_DOMAIN", "1")
+    monkeypatch.setattr(runtime, "_require_engine", lambda: (engine, {}))
+    monkeypatch.setattr(main, "motion_v3_runtime", runtime)
+    preview = runtime.build_civic_receipt("畀我")
+    assert not preview["verification_passed"]
+    assert any("abstained" in reason for reason in preview["violations"])
+    with TestClient(main.app) as client:
+        with client.websocket_connect("/api/v3/motion/stream") as socket:
+            socket.send_json({"type": "synthesize", "text": "畀我", "fallback_sample": True})
+            msg = socket.receive_json()
+            assert msg["type"] == "error" and msg["code"] == "learned_plan_unrenderable"

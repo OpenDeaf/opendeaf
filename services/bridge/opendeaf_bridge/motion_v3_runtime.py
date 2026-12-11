@@ -55,6 +55,21 @@ class ModelBusyError(RuntimeError):
     pass
 
 
+class MotionPlanRejected(ValueError):
+    """The optional learned planner could not supply renderable motion."""
+
+
+def _prepare_schedule(engine, text, **kwargs):
+    if not getattr(engine, "planner_adapter", None):
+        return engine.prepare_anchor_schedule(text, **kwargs)
+    from opensign_v3.learned_plan_handoff import LearnedPlanRejected
+
+    try:
+        return engine.prepare_anchor_schedule(text, **kwargs)
+    except LearnedPlanRejected as exc:
+        raise MotionPlanRejected(str(exc)) from exc
+
+
 class SampleNotFoundError(FileNotFoundError):
     pass
 
@@ -221,14 +236,17 @@ class MotionV3Runtime:
         text_encoder_model = os.getenv("OPENDEAF_V3_TEXT_ENCODER")
         device = os.getenv("OPENDEAF_V3_DEVICE", "auto")
         dtype = os.getenv("OPENDEAF_V3_DTYPE", "bfloat16")
-        return (vae_dir, cfm_dir, text_encoder_model, device, dtype)
+        base = (vae_dir, cfm_dir, text_encoder_model, device, dtype)
+        planner = os.getenv("OPENDEAF_V3_PLANNER_ADAPTER", "").strip()
+        return base + (planner, os.getenv("OPENDEAF_V3_PLANNER_BASE_MODEL") or None) if planner else base
 
     def ensure_loaded(
         self, config: tuple[str | None, ...] | None = None
     ) -> tuple[Any, dict[str, Any] | None]:
         """Single-flight checkpoint loader committing state ONLY after load & info succeed."""
         target = self._desired_config() if config is None else config
-        vae_dir, cfm_dir, text_encoder_model, device, dtype = target
+        vae_dir, cfm_dir, text_encoder_model, device, dtype = target[:5]
+        planner_options = dict(planner_adapter=target[5], planner_base_model=target[6]) if len(target) == 7 else {}
         with self._load_lock:
             if self._loaded_state is not None:
                 if self._loaded_state.config == target:
@@ -261,7 +279,7 @@ class MotionV3Runtime:
 
                 engine = OpenSignV3Engine.from_checkpoints(
                     vae_dir, cfm_dir, text_encoder_model=text_encoder_model,
-                    device=device, dtype=dtype,
+                    device=device, dtype=dtype, **planner_options,
                 )
                 info = dict(engine.info())
             except Exception as exc:
@@ -339,7 +357,7 @@ class MotionV3Runtime:
         schedule = options.get("anchor_schedule")
         prepare = getattr(engine, "prepare_anchor_schedule", None)
         if callable(prepare) and "anchor_schedule" not in options:
-            schedule = prepare(text, plan=plan, sign_language=options.get("sign_language", "hksl"),
+            schedule = _prepare_schedule(engine, text, plan=plan, sign_language=options.get("sign_language", "hksl"),
                                duration_frames=options.get("duration_frames"),
                                use_lexicon=options.get("use_lexicon", True))
             options = dict(options, anchor_schedule=schedule)
@@ -546,9 +564,16 @@ class MotionV3Runtime:
             schedule = None
             loaded = self._loaded_state
             bank = getattr(loaded.engine, "lexicon_bank", None) if loaded is not None else None
-            if sign_language.strip().lower() == "hksl" and bank is not None:
+            if sign_language.strip().lower() == "hksl" and loaded is not None and (
+                    bank is not None or getattr(loaded.engine, "planner_adapter", None)):
                 with self._synthesis_slot():
-                    schedule = bank.plan_utterance_anchors(text, sign_language="hksl")
+                    if getattr(loaded.engine, "planner_adapter", None):
+                        try:
+                            schedule = _prepare_schedule(loaded.engine, text, sign_language="hksl")
+                        except MotionPlanRejected as exc:
+                            violations.append(str(exc))
+                    else:
+                        schedule = bank.plan_utterance_anchors(text, sign_language="hksl")
         if schedule is None:
             violations.append("preview_schedule_unavailable" if anchor_schedule is _PREVIEW_PLAN
                               else "rendered_schedule_unavailable")
@@ -561,6 +586,9 @@ class MotionV3Runtime:
             dropped_token_count = len(schedule.dropped_tokens)
             verification_passed = compiled.verification.passed
             violations = list(compiled.verification.violations)
+            if compiled.grammar_meta.get("compiler") == "learned_planner":
+                verification_passed = False
+                violations.append("learned_plan_semantics_unreviewed")
             anchor_coverage = round(schedule.rendered_coverage, 4)
             for cl in compiled.clauses:
                 for tok in cl.tokens:

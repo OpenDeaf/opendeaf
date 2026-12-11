@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ from ._pipeline import CFG_SCALES, load_cfm, load_vae, motion_frames, resolve_ch
 from .cache_embeddings import DTYPES, CaptionEncoder, resolve_device
 from .cfm import HistoryKVCache
 from .dataset import conditioning_prompt
+from .learned_plan_handoff import LearnedPlanRejected, ground_learned_plan
 from .rig import CausalLieOneEuroFilter, dual_portal_tongue_gate, matrix_to_rot6d, rot6d_to_matrix, so3_exp, so3_log
 
 if TYPE_CHECKING:
@@ -621,17 +623,22 @@ _AUTO_SCHEDULE = object()
 
 class OpenSignV3Engine:
     def __init__(self, vae, cfm, encoder, device, dtype, *, supported_controls=(), calibration_version=RIG_ID,
-                 include_language_prefix: bool = False, lexicon_bank=None):
+                 include_language_prefix: bool = False, lexicon_bank=None, planner_adapter=None, planner_base_model=None):
         self.vae, self.cfm, self.encoder = vae, cfm, encoder
         self.device, self.dtype = device, dtype
         self.supported_controls = canonical_controls(supported_controls)
         self.calibration_version = calibration_version
         self.include_language_prefix = bool(include_language_prefix)
         self.lexicon_bank = lexicon_bank
+        self.planner_adapter = planner_adapter
+        self._planner_base_model = planner_base_model
+        self._learned_planner = None
+        self._planner_lock = threading.Lock()
         if self.lexicon_bank is not None and hasattr(self.lexicon_bank, "attach_semantic_encoder"):
             self.lexicon_bank.attach_semantic_encoder(encoder)
         if (
             self.lexicon_bank is not None
+            and not self.planner_adapter
             and hasattr(self.lexicon_bank, "attach_grammar_compiler")
             and os.getenv("OPENDEAF_V3_LLM_GRAMMAR", "").strip().lower() in {"1", "true", "yes"}
         ):
@@ -651,7 +658,8 @@ class OpenSignV3Engine:
     def from_checkpoints(cls, vae_dir: str | Path, cfm_dir: str | Path, *,
                          text_encoder_model: str | None = None, text_encoder_backend: str = "auto",
                          device: str = "auto", dtype: str = "bfloat16",
-                         lexicon_bank_path: str | Path | None = None) -> OpenSignV3Engine:
+                         lexicon_bank_path: str | Path | None = None,
+                         planner_adapter: str | Path | None = None, planner_base_model: str | None = None) -> OpenSignV3Engine:
         device = resolve_device(device)
         if dtype not in DTYPES:
             raise ValueError(f"Unsupported dtype {dtype}")
@@ -680,7 +688,9 @@ class OpenSignV3Engine:
         return cls(vae, head, encoder, device, head.precision, supported_controls=data.get("supported_controls", ()),
                    calibration_version=data.get("calibration_version", vae_metadata.get("calibration_version", RIG_ID)),
                    include_language_prefix=bool(meta.get("include_language_prefix", False)),
-                   lexicon_bank=bank)
+                   lexicon_bank=bank,
+                   planner_adapter=planner_adapter or os.getenv("OPENDEAF_V3_PLANNER_ADAPTER", "").strip() or None,
+                   planner_base_model=planner_base_model or os.getenv("OPENDEAF_V3_PLANNER_BASE_MODEL", "").strip() or None)
 
     def info(self) -> dict[str, Any]:
         return {"ready": True, "device": str(self.device), "dtype": self.dtype,
@@ -691,6 +701,7 @@ class OpenSignV3Engine:
                 "calibration_version": self.calibration_version, "supports_incremental_streaming": True,
                 "include_language_prefix": self.include_language_prefix,
                 "lexicon_bank_keys": len(self.lexicon_bank) if self.lexicon_bank is not None else 0,
+                "learned_planner_configured": bool(self.planner_adapter),
                 "semantic_index_ready": bool(
                     self.lexicon_bank is not None and getattr(self.lexicon_bank, "semantic_retriever", None) is not None
                 ),
@@ -808,16 +819,30 @@ class OpenSignV3Engine:
 
     def prepare_anchor_schedule(self, text, *, sign_language="hksl", plan=None, duration_frames=None, use_lexicon=True):
         """Compile once and publish the exact anchor timeline the renderer can consume."""
-        if (not use_lexicon or self.lexicon_bank is None or self.cfm.config.mode != "euclidean_fk"
-                or sign_language.strip().lower() != "hksl"):
+        if not use_lexicon or sign_language.strip().lower() != "hksl":
             return None
-        if any((_clause_field(c, "sign_language") or sign_language).strip().lower() != "hksl" for c in plan or ()):
+        if (self.lexicon_bank is None or self.cfm.config.mode != "euclidean_fk"
+                or any((_clause_field(c, "sign_language") or sign_language).strip().lower() != "hksl"
+                       for c in plan or ())):
+            if self.planner_adapter:
+                raise LearnedPlanRejected("The learned HKSL planner requires an HKSL bank and Euclidean motion checkpoint")
             return None
-        schedule = self.lexicon_bank.plan_utterance_anchors(text, sign_language=sign_language, device=self.device)
-        if schedule is None:
-            return None
-        contexts = self._schedule_contexts(schedule, plan)
-        return self._fit_schedule_timing(schedule, contexts, duration_frames) if contexts is not None else None
+        options = {}
+        if self.planner_adapter:
+            with self._planner_lock:
+                if self._learned_planner is None:
+                    from .learned_planner import LearnedPlanner
+                    self._learned_planner = LearnedPlanner.load(
+                        self.planner_adapter, base_model=self._planner_base_model, device=self.device)
+                codes = self._learned_planner.plan(text, language="hksl")
+                options["compiled"] = ground_learned_plan(text, codes, self._learned_planner.catalog, self.lexicon_bank)
+        schedule = self.lexicon_bank.plan_utterance_anchors(text, sign_language=sign_language, device=self.device, **options)
+        if schedule is not None:
+            contexts = self._schedule_contexts(schedule, plan)
+            schedule = self._fit_schedule_timing(schedule, contexts, duration_frames) if contexts is not None else None
+        if self.planner_adapter and schedule is None:
+            raise LearnedPlanRejected("The learned HKSL plan does not fit the requested clause spans or frame budget")
+        return schedule
 
     @torch.inference_mode()
     def stream_chunks(
@@ -864,6 +889,8 @@ class OpenSignV3Engine:
         if anchor_schedule is _AUTO_SCHEDULE:
             anchor_schedule = self.prepare_anchor_schedule(text, sign_language=sign_language, plan=plan,
                                                           duration_frames=duration_frames, use_lexicon=use_lexicon)
+        if anchor_schedule is None and self.planner_adapter and use_lexicon and sign_language.strip().lower() == "hksl":
+            raise LearnedPlanRejected("The learned HKSL path requires an accepted schedule")
         contexts = None
         if anchor_schedule is not None:
             if (not use_bank or sign_language.strip().lower() != "hksl" or anchor_schedule.source_text != text
@@ -1033,7 +1060,8 @@ class OpenSignV3Engine:
                    smooth_sigma: float = 1.1, pacing_factor: float = 1.25, nmm_tags: Sequence[str] = (),
                    plan: Sequence[Any] | None = None, rig_capability: str = "articulated_55",
                    caption_register: str | None = None, anchor_schedule=_AUTO_SCHEDULE) -> list[MotionFrame]:
-        if plan or (anchor_schedule is not _AUTO_SCHEDULE and anchor_schedule is not None):
+        if (plan or (self.planner_adapter and sign_language.strip().lower() == "hksl")
+                or (anchor_schedule is not _AUTO_SCHEDULE and anchor_schedule is not None)):
             return [f for chunk in self.stream_chunks(text, sign_language=sign_language, plan=plan, nmm_tags=nmm_tags,
                                                       duration_frames=duration_frames, num_steps=num_steps, solver=solver,
                                                       cfg_scales=cfg_scales, seed=seed, rig_capability=rig_capability,

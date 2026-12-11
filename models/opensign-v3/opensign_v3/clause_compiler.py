@@ -312,7 +312,7 @@ class CompiledToken:
     matched_key: str | None
     clip_id: str | None
     source_dataset: str | None
-    origin: Literal["exact", "compound", "numeral", "semantic", "oov"]
+    origin: Literal["exact", "compound", "numeral", "semantic", "oov", "learned"]
     is_negation: bool = False
     is_wh: bool = False
     is_time: bool = False

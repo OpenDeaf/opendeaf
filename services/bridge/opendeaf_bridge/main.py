@@ -52,6 +52,7 @@ from .motion_v3_runtime import (
     MAX_CHUNK_FRAMES,
     ModelBusyError,
     ModelUnavailableError,
+    MotionPlanRejected,
     MotionV3Runtime,
     SampleNotFoundError,
     motion_stream_metadata,
@@ -1144,6 +1145,8 @@ async def motion_v3_stream(websocket: WebSocket):
                     await fail("v3_model_unavailable", "OpenSign V3 checkpoints are unavailable.")
                 except ModelBusyError:
                     await fail("v3_model_busy", "The OpenSign V3 worker is busy. Try again shortly.")
+                except MotionPlanRejected as exc:
+                    await fail("learned_plan_unrenderable", str(exc))
                 except SampleNotFoundError:
                     await fail("sample_not_found", "OD3M sample not found.")
                 except Exception as exc:
