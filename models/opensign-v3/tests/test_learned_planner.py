@@ -142,3 +142,39 @@ def test_tiny_qwen_peft_roundtrip(tmp_path):
     (out / "catalog.json").write_text("{}")
     with pytest.raises(ValueError, match="hash mismatch"):
         LearnedPlanner.load(out, base_model=root, device="cpu")
+
+
+def test_train_only_hard_negatives_preserve_roles_scope_and_reject():
+    cli = _training_cli()
+    samples = [
+        {"split": "train", "text": "畀我", "target": "GIVE_ME"},
+        {"split": "train", "text": "你唔使畀我", "target": "NOT_REQUIRED GIVE_ME"},
+        {"split": "train", "text": "先畀我，再畀你", "target": "GIVE_ME GIVE_YOU"},
+        {"split": "train", "text": "畀我三張票", "target": "?"},
+    ]
+    options = cli.contrast_answers(samples)
+    assert options[:3] == [["GIVE_YOU", "?"], ["GIVE_ME", "?"], ["GIVE_YOU GIVE_ME", "?"]]
+    assert options[3][0] == "GIVE_ME"
+    assert len(set(options[3])) == 2
+    with pytest.raises(ValueError, match="training rows only"):
+        cli.contrast_answers([dict(samples[0], split="dev")])
+
+
+def test_complete_answer_ranking_is_length_normalized_and_gradient_favors_gold(monkeypatch):
+    cli = _training_cli()
+    correct = [([1, 2], [3, 9]), ([4], [3, 5, 9])]
+    wrong = [[6, 9], [2, 9]]
+    losses = torch.tensor([2.0, 3.0, 2.0, 2.0], requires_grad=True)
+
+    def row_losses(model, pad_id, pairs):
+        assert pairs == correct + [([1, 2], wrong[0]), ([4], wrong[1])]
+        return losses, torch.tensor([2, 3, 2, 2])
+
+    monkeypatch.setattr(cli, "answer_nll_by_row", row_losses)
+    total, ce, ranking = cli.contrast_loss(None, 0, correct, wrong, 0.5)
+    torch.testing.assert_close(ce, torch.tensor(1.0))
+    torch.testing.assert_close(ranking, F.softplus(torch.tensor(0.25)))
+    torch.testing.assert_close(total, ce + 0.5 * ranking)
+    total.backward()
+    assert (losses.grad[:2] > 0).all()
+    assert (losses.grad[2:] < 0).all()
