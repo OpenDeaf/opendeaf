@@ -142,3 +142,27 @@ def test_tiny_qwen_peft_roundtrip(tmp_path):
     (out / "catalog.json").write_text("{}")
     with pytest.raises(ValueError, match="hash mismatch"):
         LearnedPlanner.load(out, base_model=root, device="cpu")
+
+
+def test_motion_bindings_are_separate_and_cannot_change_semantic_prompt(tmp_path):
+    from opensign_v3.learned_planner import file_sha, instruction, read_catalog, with_motion_bindings
+    root = Path(__file__).resolve().parents[3]
+    catalog_path = root / "data/planner-hksl/catalog.json"
+    pack_path = root / "data/motion-bindings/hksl-research-v1.json"
+    cat = read_catalog(catalog_path)
+    sha = file_sha(catalog_path)
+    unbound = with_motion_bindings(cat, None, sha)
+    assert unbound["renderable_plans"] == []
+    assert "clip_id" not in unbound["units"]["GIVE_ME"]
+    bound = with_motion_bindings(cat, pack_path, sha)
+    assert bound["units"]["GIVE_ME"]["source_forms"] == ["畀我", "給我"]
+    assert len(bound["renderable_plans"]) == 4
+    assert instruction(unbound) == instruction(bound)
+    with pytest.raises(ValueError, match="Incompatible"):
+        with_motion_bindings(cat, pack_path, "wrong-hash")
+    pack = json.loads(pack_path.read_text())
+    pack["units"]["GIVE_ME"]["source_forms"] = ["畀你"]
+    broken = tmp_path / "pack.json"
+    broken.write_text(json.dumps(pack))
+    with pytest.raises(ValueError, match="Ambiguous"):
+        with_motion_bindings(cat, broken, sha)
