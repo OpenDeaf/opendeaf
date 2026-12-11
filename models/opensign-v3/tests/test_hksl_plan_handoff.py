@@ -344,7 +344,7 @@ def test_bridge_reports_learned_abstention_for_preview_and_stream(monkeypatch):
     from opendeaf_bridge import main
     engine, _ = _learned_engine({})
     runtime = MotionV3Runtime()
-    runtime._loaded_state = SimpleNamespace(engine=engine)
+    runtime._loaded_state = SimpleNamespace(config=runtime._desired_config(), engine=engine)
     monkeypatch.setenv("OPENDEAF_V3_RESEARCH_OPEN_DOMAIN", "1")
     monkeypatch.setattr(runtime, "_require_engine", lambda: (engine, {}))
     monkeypatch.setattr(main, "motion_v3_runtime", runtime)
@@ -384,7 +384,7 @@ def test_learned_motion_rejects_legacy_forged_mutated_and_cross_engine_schedules
     clean = engine.prepare_anchor_schedule(text)
     legacy = bank.plan_utterance_anchors(text)
     runtime = MotionV3Runtime()
-    runtime._loaded_state = SimpleNamespace(engine=engine)
+    runtime._loaded_state = SimpleNamespace(config=runtime._desired_config(), engine=engine)
     for schedule in (legacy, replace(clean, total_tokens=2), other.prepare_anchor_schedule(text)):
         with pytest.raises(LearnedPlanRejected, match="accepted schedule"):
             list(engine.stream_chunks(text, anchor_schedule=schedule))
@@ -406,7 +406,7 @@ def test_bridge_rejects_learned_control_overrides_and_corrupt_adapter_before_out
     from opensign_v3.learned_planner import LearnedPlanner
     engine, _ = _learned_engine({"畀我": ("M",), "咪轉交畀我": ("M",)})
     runtime = MotionV3Runtime()
-    runtime._loaded_state = SimpleNamespace(engine=engine)
+    runtime._loaded_state = SimpleNamespace(config=runtime._desired_config(), engine=engine)
     monkeypatch.setattr(runtime, "_require_engine", lambda: (engine, {}))
     monkeypatch.setattr(main, "motion_v3_runtime", runtime)
     # Exercise the planner boundary even when the optional open-domain gate admits a prompt.
@@ -429,3 +429,32 @@ def test_bridge_rejects_learned_control_overrides_and_corrupt_adapter_before_out
         with client.websocket_connect("/api/v3/motion/stream") as socket:
             socket.send_json({"type": "synthesize", "text": "畀我", "fallback_sample": True})
             assert socket.receive_json()["code"] == "learned_plan_unrenderable"
+
+
+def test_changed_planner_config_cannot_certify_legacy_or_foreign_schedule(monkeypatch):
+    from fastapi.testclient import TestClient
+    from opendeaf_bridge import main
+
+    monkeypatch.delenv("OPENDEAF_V3_PLANNER_ADAPTER", raising=False)
+    engine, bank = make_engine(words=("給我", "我"))
+    text = "給我"
+    legacy = bank.plan_utterance_anchors(text)
+    runtime = MotionV3Runtime()
+    runtime._loaded_state = SimpleNamespace(config=runtime._desired_config(), engine=engine)
+    monkeypatch.setattr(main, "motion_v3_runtime", runtime)
+    assert runtime.build_civic_receipt(text, anchor_schedule=legacy)["verification_passed"]
+
+    monkeypatch.setenv("OPENDEAF_V3_PLANNER_ADAPTER", "/new/adapter")
+    def stale_bank_called(*args, **kwargs):
+        pytest.fail("Civic preview consulted an engine for a superseded configuration")
+
+    monkeypatch.setattr(bank, "plan_utterance_anchors", stale_bank_called)
+    with TestClient(main.app) as client:
+        for source in (text, "咪轉交畀我", "使乜轉交畀你"):
+            receipt = client.post("/api/v3/civic/verify", json={"text": source}).json()
+            assert not receipt["verification_passed"] and not receipt["windows"]
+    for state in (runtime._loaded_state, None):
+        runtime._loaded_state = state
+        receipt = runtime.build_civic_receipt(text, anchor_schedule=legacy)
+        assert not receipt["verification_passed"] and not receipt["windows"]
+        assert "active_schedule_issuer_unavailable" in receipt["violations"]
