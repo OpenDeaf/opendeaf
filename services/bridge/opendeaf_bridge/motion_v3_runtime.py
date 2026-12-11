@@ -569,7 +569,14 @@ class MotionV3Runtime:
         violations: list[str] = []
 
         schedule = anchor_schedule
+        desired = self._desired_config()
         loaded = self._loaded_state
+        learned_configured = len(desired) > 5
+        stale = loaded is not None and (
+            loaded.config != desired or (learned_configured and not getattr(loaded.engine, "planner_adapter", None))
+        )
+        if stale:
+            loaded = None
         if anchor_schedule is _PREVIEW_PLAN:
             schedule = None
             bank = getattr(loaded.engine, "lexicon_bank", None) if loaded is not None else None
@@ -583,6 +590,9 @@ class MotionV3Runtime:
                             violations.append(str(exc))
                     else:
                         schedule = bank.plan_utterance_anchors(text, sign_language="hksl")
+        elif schedule is not None and loaded is None and (stale or learned_configured):
+            violations.append("active_schedule_issuer_unavailable")
+            schedule = None
         elif schedule is not None and loaded is not None and getattr(loaded.engine, "planner_adapter", None):
             from opensign_v3.learned_plan_handoff import LearnedPlanRejected
             try:

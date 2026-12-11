@@ -42,7 +42,7 @@ def test_civic_preview_shares_model_slot_with_streams(monkeypatch):
         return None
 
     bank = SimpleNamespace(plan_utterance_anchors=preview)
-    runtime._loaded_state = SimpleNamespace(engine=SimpleNamespace(lexicon_bank=bank))
+    runtime._loaded_state = SimpleNamespace(config=runtime._desired_config(), engine=SimpleNamespace(lexicon_bank=bank))
     monkeypatch.setattr(bridge_main, "motion_v3_runtime", runtime)
     client = TestClient(bridge_main.app)
     path = "/api/v3/civic/verify"
