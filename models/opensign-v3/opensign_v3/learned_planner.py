@@ -205,3 +205,27 @@ class LearnedPlanner:
     def plan(self, text: str, language: str = "hksl") -> tuple[str, ...] | None:
         raw, status = self.predict_batch([text], language)[0]
         return decode_plan(raw, self.catalog["units"]) if status == "ok" else None
+
+
+def main() -> None:
+    """Print the learned plan and whether the local catalog defines a motion realization."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("text", nargs="+", help="One or more complete utterances")
+    parser.add_argument("--adapter", type=Path, required=True)
+    parser.add_argument("--base-model", help="An offline copy of the pinned Qwen snapshot")
+    parser.add_argument("--language", default="hksl")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = parser.parse_args()
+    planner = LearnedPlanner.load(args.adapter, base_model=args.base_model, device=args.device)
+    predictions = planner.predict_batch(args.text, args.language)
+    for source, (raw, status) in zip(args.text, predictions, strict=True):
+        units = list(decode_plan(raw, planner.catalog["units"]) or ()) if status == "ok" else []
+        print(json.dumps({"text": source, "status": status, "units": units,
+                          "has_catalog_motion": bool(units) and units in planner.catalog["renderable_plans"]},
+                         ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
