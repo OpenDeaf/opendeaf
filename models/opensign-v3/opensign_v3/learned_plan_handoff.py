@@ -1,7 +1,11 @@
 """Ground learned unit IDs in the installed HKSL motion bank, preserving their order."""
 from __future__ import annotations
 
-import re
+import weakref
+from copy import deepcopy
+from dataclasses import replace
+
+import torch
 
 from .clause_compiler import (
     CompiledClause, CompiledToken, CompiledUtterance, build_source_ledger,
@@ -13,9 +17,42 @@ class LearnedPlanRejected(ValueError):
     """The learned text plan abstained or lacks a complete supported motion realization."""
 
 
-# Bare Chinese digits can escape the general source ledger. The current motion
-# pack has no separately grounded counted-object classifier realizations.
-_COUNTED_OBJECT = re.compile(r"[零〇一二兩两三四五六七八九十百千萬万0-9]\s*[張张份件本]")
+class IssuedLearnedSchedules:
+    """Keep the accepted motion private for as long as its public schedule is in use."""
+
+    def __init__(self):
+        self._records = {}
+
+    def issue(self, accepted):
+        # Frozen dataclasses still contain mutable dictionaries and tensors. Expose
+        # a snapshot so callers cannot change a stream already consuming accepted.
+        public = deepcopy(accepted)
+        key = id(public)
+        records = self._records
+        reference = weakref.ref(public, lambda _: records.pop(key, None))
+        records[key] = (reference, accepted)
+        return public
+
+    def accepted(self, text, public):
+        record = self._records.get(id(public))
+        if record is None or record[0]() is not public or record[1].source_text != text:
+            raise LearnedPlanRejected("The learned HKSL path requires an accepted schedule issued for this text")
+        original = record[1]
+        if (replace(public, windows=()) != replace(original, windows=())
+                or len(public.windows) != len(original.windows)):
+            raise LearnedPlanRejected("The accepted learned motion schedule was modified")
+        for visible, actual in zip(public.windows, original.windows, strict=True):
+            if (replace(visible, anchor_latents=None, anchor_mask=None) != replace(actual, anchor_latents=None, anchor_mask=None)
+                    or not torch.equal(visible.anchor_latents, actual.anchor_latents)
+                    or not torch.equal(visible.anchor_mask, actual.anchor_mask)):
+                raise LearnedPlanRejected("The accepted learned motion window was modified")
+        return original
+
+
+def _source_form(text):
+    # Ignore whitespace and final statement stops only. Internal punctuation,
+    # quotation, questions, and every lexical character remain significant.
+    return "".join(text.split()).rstrip("。.")
 
 
 def _asset(bank, code, unit):
@@ -24,8 +61,8 @@ def _asset(bank, code, unit):
     key = unit.get("key")
     clip_id = unit.get("clip_id")
     entries = bank.entries.get(key, ())
-    if not clip_id and unit.get("allow_unique_key_lookup") is True and len(entries) == 1:
-        clip_id = entries[0]["clip_id"]
+    if not key or not clip_id:
+        raise LearnedPlanRejected(f"Planner unit requires an exact motion asset: {code}")
     entry = next((e for e in entries if e["clip_id"] == clip_id), None)
     if entry is None or clip_id not in bank.latents_by_clip:
         raise LearnedPlanRejected(f"Required motion asset is unavailable for planner unit {code}")
@@ -39,7 +76,7 @@ def ground_learned_plan(text, codes, catalog, bank):
     """
     if not codes:
         raise LearnedPlanRejected("The learned HKSL planner abstained")
-    if catalog.get("language") != "hksl" or list(codes) not in catalog.get("renderable_plans", ()):
+    if len(codes) != 1 or catalog.get("language") != "hksl" or list(codes) not in catalog.get("renderable_plans", ()):
         raise LearnedPlanRejected("This learned plan has no attested complete HKSL motion binding")
     ledgers = build_source_ledger(text)
     if len(ledgers) != 1:
@@ -49,14 +86,12 @@ def ground_learned_plan(text, codes, catalog, bank):
     if ledger.question_type != "none" or "?" in text or "？" in text or ledger.is_conditional_protasis:
         raise LearnedPlanRejected("The learned motion plan cannot realize these question or conditional controls")
 
-    if _COUNTED_OBJECT.search(ledger.text):
-        raise LearnedPlanRejected("The learned motion pack cannot realize counted-object source obligations")
-
-    units = [catalog["units"].get(code) for code in codes]
-    tokens = tuple(_asset(bank, code, unit) for code, unit in zip(codes, units, strict=True))
-    time_anchors = {anchor for unit in units for anchor in unit.get("time_anchors", ())}
-    if set(ledger.time_anchors) - time_anchors:
-        raise LearnedPlanRejected("The learned motion plan omits a source time reference")
+    code, = codes
+    unit = catalog["units"].get(code)
+    forms = unit.get("source_forms") if unit else None
+    if not isinstance(forms, (list, tuple)) or _source_form(text) not in forms:
+        raise LearnedPlanRejected("The complete source expression is not bound to this learned motion unit")
+    tokens = (_asset(bank, code, unit),)
     clause = CompiledClause(ledger, tokens, " ".join(token.gloss for token in tokens),
                             (), ledger.polarity, len(tokens), ())
     report = verify_compiled_utterance(text, (clause,))
