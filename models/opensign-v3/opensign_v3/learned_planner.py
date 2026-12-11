@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -36,6 +37,33 @@ def read_catalog(path: Path) -> dict:
         ):
             raise ValueError(f"Invalid planner catalog unit: {code!r}")
     return catalog
+
+
+def with_motion_bindings(catalog: dict, pack_path: Path | None, catalog_sha: str) -> dict:
+    """Keep model meanings independent of locally licensed motion references."""
+    result = dict(catalog, units={k: {"description": u["description"]} for k, u in catalog["units"].items()},
+                  renderable_plans=[])
+    result.setdefault("isolated_meanings", [v[0] for v in catalog.get("renderable_plans", []) if len(v) == 1])
+    if not pack_path:
+        return result
+    pack = json.loads(Path(pack_path).read_text(encoding="utf8"))
+    if (pack.get("schema") != "opendeaf.motion-bindings.v1" or pack.get("language") != catalog["language"]
+            or pack.get("semantic_catalog_sha256") != catalog_sha or not isinstance(pack.get("units"), dict)):
+        raise ValueError("Incompatible motion binding pack or semantic catalog")
+    used_forms = set()
+    for code, data in pack["units"].items():
+        if (code not in result["units"] or not isinstance(data, dict) or
+                any(not isinstance(data.get(k), str) or not data[k].strip() for k in ("key", "clip_id"))):
+            raise ValueError("Invalid motion binding identifier")
+        forms = data.get("source_forms")
+        if not isinstance(forms, list) or not forms or any(not isinstance(t, str) or not t.strip() for t in forms):
+            raise ValueError("Motion binding needs complete source expressions")
+        if used_forms.intersection(forms) or len(forms) != len(set(forms)):
+            raise ValueError("Ambiguous source expression in motion binding pack")
+        used_forms.update(forms)
+        result["units"][code].update(key=data["key"], clip_id=data["clip_id"], source_forms=forms, renderable=True)
+        result["renderable_plans"].append([code])
+    return result
 
 
 def resolve_base(base_model: str, revision: str) -> Path:
@@ -140,7 +168,7 @@ class LearnedPlanner:
         self.system = instruction(catalog)
 
     @classmethod
-    def load(cls, adapter_dir, *, base_model=None, device="cuda"):
+    def load(cls, adapter_dir, *, base_model=None, device="cuda", bindings=None):
         from peft import PeftModel
 
         root = Path(adapter_dir)
@@ -150,7 +178,9 @@ class LearnedPlanner:
         for filename in ("adapter_model.safetensors", "adapter_config.json", "catalog.json"):
             if file_sha(root / filename) != manifest["files"][filename]:
                 raise ValueError(f"Planner artifact hash mismatch: {filename}")
-        catalog = read_catalog(root / "catalog.json")
+        catalog = with_motion_bindings(read_catalog(root / "catalog.json"),
+                                       bindings or os.getenv("OPENDEAF_V3_PLANNER_BINDINGS"),
+                                       manifest["files"]["catalog.json"])
         base = resolve_base(str(base_model or manifest["base_id"]), manifest["base_revision"])
         if base_fingerprints(base) != manifest["base_files"]:
             raise ValueError("Planner base model or tokenizer differs from training")

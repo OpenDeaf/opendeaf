@@ -178,3 +178,27 @@ def test_complete_answer_ranking_is_length_normalized_and_gradient_favors_gold(m
     total.backward()
     assert (losses.grad[:2] > 0).all()
     assert (losses.grad[2:] < 0).all()
+
+
+def test_motion_bindings_are_separate_and_cannot_change_semantic_prompt(tmp_path):
+    from opensign_v3.learned_planner import file_sha, instruction, read_catalog, with_motion_bindings
+    root = Path(__file__).resolve().parents[3]
+    catalog_path = root / "data/planner-hksl/catalog.json"
+    pack_path = root / "data/motion-bindings/hksl-research-v1.json"
+    cat = read_catalog(catalog_path)
+    sha = file_sha(catalog_path)
+    unbound = with_motion_bindings(cat, None, sha)
+    assert unbound["renderable_plans"] == []
+    assert "clip_id" not in unbound["units"]["GIVE_ME"]
+    bound = with_motion_bindings(cat, pack_path, sha)
+    assert bound["units"]["GIVE_ME"]["source_forms"] == ["畀我", "給我"]
+    assert len(bound["renderable_plans"]) == 4
+    assert instruction(unbound) == instruction(bound)
+    with pytest.raises(ValueError, match="Incompatible"):
+        with_motion_bindings(cat, pack_path, "wrong-hash")
+    pack = json.loads(pack_path.read_text())
+    pack["units"]["GIVE_ME"]["source_forms"] = ["畀你"]
+    broken = tmp_path / "pack.json"
+    broken.write_text(json.dumps(pack))
+    with pytest.raises(ValueError, match="Ambiguous"):
+        with_motion_bindings(cat, broken, sha)

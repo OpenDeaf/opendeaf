@@ -238,7 +238,8 @@ class MotionV3Runtime:
         dtype = os.getenv("OPENDEAF_V3_DTYPE", "bfloat16")
         base = (vae_dir, cfm_dir, text_encoder_model, device, dtype)
         planner = os.getenv("OPENDEAF_V3_PLANNER_ADAPTER", "").strip()
-        return base + (planner, os.getenv("OPENDEAF_V3_PLANNER_BASE_MODEL") or None) if planner else base
+        return base + (planner, os.getenv("OPENDEAF_V3_PLANNER_BASE_MODEL") or None,
+                       os.getenv("OPENDEAF_V3_PLANNER_BINDINGS") or None) if planner else base
 
     def ensure_loaded(
         self, config: tuple[str | None, ...] | None = None
@@ -246,7 +247,9 @@ class MotionV3Runtime:
         """Single-flight checkpoint loader committing state ONLY after load & info succeed."""
         target = self._desired_config() if config is None else config
         vae_dir, cfm_dir, text_encoder_model, device, dtype = target[:5]
-        planner_options = dict(planner_adapter=target[5], planner_base_model=target[6]) if len(target) == 7 else {}
+        planner_options = dict(planner_adapter=target[5], planner_base_model=target[6]) if len(target) >= 7 else {}
+        if len(target) == 8:
+            planner_options["planner_bindings"] = target[7]
         with self._load_lock:
             if self._loaded_state is not None:
                 if self._loaded_state.config == target:
@@ -356,6 +359,12 @@ class MotionV3Runtime:
         applied = _controls_applied(engine_info, plan, options.get("nmm_tags", ()))
         schedule = options.get("anchor_schedule")
         prepare = getattr(engine, "prepare_anchor_schedule", None)
+        learned = getattr(engine, "planner_adapter", None) and options.get("sign_language", "hksl").strip().lower() == "hksl"
+        if learned:
+            if "anchor_schedule" in options:
+                raise MotionPlanRejected("The bridge prepares learned HKSL schedules from the full source text")
+            if options.get("nmm_tags") or options.get("caption_register") is not None:
+                raise MotionPlanRejected("The isolated HKSL motion binding cannot carry caller conditioning overrides")
         if callable(prepare) and "anchor_schedule" not in options:
             schedule = _prepare_schedule(engine, text, plan=plan, sign_language=options.get("sign_language", "hksl"),
                                duration_frames=options.get("duration_frames"),
@@ -560,9 +569,9 @@ class MotionV3Runtime:
         violations: list[str] = []
 
         schedule = anchor_schedule
+        loaded = self._loaded_state
         if anchor_schedule is _PREVIEW_PLAN:
             schedule = None
-            loaded = self._loaded_state
             bank = getattr(loaded.engine, "lexicon_bank", None) if loaded is not None else None
             if sign_language.strip().lower() == "hksl" and loaded is not None and (
                     bank is not None or getattr(loaded.engine, "planner_adapter", None)):
@@ -574,6 +583,15 @@ class MotionV3Runtime:
                             violations.append(str(exc))
                     else:
                         schedule = bank.plan_utterance_anchors(text, sign_language="hksl")
+        elif schedule is not None and loaded is not None and getattr(loaded.engine, "planner_adapter", None):
+            from opensign_v3.learned_plan_handoff import LearnedPlanRejected
+            try:
+                if sign_language.strip().lower() != "hksl":
+                    raise LearnedPlanRejected("A learned HKSL schedule requires an HKSL receipt")
+                schedule = loaded.engine._issued_learned_schedules.accepted(text, schedule)
+            except LearnedPlanRejected:
+                violations.append("unissued_or_modified_learned_schedule")
+                schedule = None
         if schedule is None:
             violations.append("preview_schedule_unavailable" if anchor_schedule is _PREVIEW_PLAN
                               else "rendered_schedule_unavailable")

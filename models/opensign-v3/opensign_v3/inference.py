@@ -5,7 +5,7 @@ import json
 import math
 import os
 import threading
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -19,7 +19,7 @@ from ._pipeline import CFG_SCALES, load_cfm, load_vae, motion_frames, resolve_ch
 from .cache_embeddings import DTYPES, CaptionEncoder, resolve_device
 from .cfm import HistoryKVCache
 from .dataset import conditioning_prompt
-from .learned_plan_handoff import LearnedPlanRejected, ground_learned_plan
+from .learned_plan_handoff import IssuedLearnedSchedules, LearnedPlanRejected, ground_learned_plan
 from .rig import CausalLieOneEuroFilter, dual_portal_tongue_gate, matrix_to_rot6d, rot6d_to_matrix, so3_exp, so3_log
 
 if TYPE_CHECKING:
@@ -541,6 +541,32 @@ def _clause_field(clause, key, default=None):
     return clause.get(key, default) if isinstance(clause, Mapping) else getattr(clause, key, default)
 
 
+def _check_learned_context(plan, *, nmm_tags=(), caption_register=None):
+    if nmm_tags or caption_register is not None:
+        raise LearnedPlanRejected("The isolated HKSL motion binding cannot carry caller conditioning overrides")
+    if not plan:
+        return
+    if len(plan) != 1:
+        raise LearnedPlanRejected("The isolated HKSL motion binding requires a single source clause")
+    context = plan[0]
+    if isinstance(context, str):
+        return
+    if isinstance(context, Mapping):
+        keys = set(context)
+    elif is_dataclass(context):
+        keys = {f.name for f in fields(context)}
+    else:
+        keys = set(vars(context)) if hasattr(context, "__dict__") else {""}
+    metadata = {"text", "clause_index", "char_start", "char_end", "duration_frames", "sign_language",
+                "source_span_id", "is_high_stakes"}
+    defaults = {"polarity": "affirmative", "sentence_type": "declarative", "negation_realization": "none"}
+    controls = {"nmm_tags", "controls_requested"}
+    if (keys - metadata - defaults.keys() - controls
+            or any(_clause_field(context, key, value) != value for key, value in defaults.items())
+            or any(_clause_field(context, key) for key in controls)):
+        raise LearnedPlanRejected("The isolated HKSL motion binding cannot carry caller clause overrides")
+
+
 def _stream_clauses(text, plan):
     if plan:
         for i, clause in enumerate(plan):
@@ -623,7 +649,8 @@ _AUTO_SCHEDULE = object()
 
 class OpenSignV3Engine:
     def __init__(self, vae, cfm, encoder, device, dtype, *, supported_controls=(), calibration_version=RIG_ID,
-                 include_language_prefix: bool = False, lexicon_bank=None, planner_adapter=None, planner_base_model=None):
+                 include_language_prefix: bool = False, lexicon_bank=None, planner_adapter=None,
+                 planner_base_model=None, planner_bindings=None):
         self.vae, self.cfm, self.encoder = vae, cfm, encoder
         self.device, self.dtype = device, dtype
         self.supported_controls = canonical_controls(supported_controls)
@@ -632,8 +659,10 @@ class OpenSignV3Engine:
         self.lexicon_bank = lexicon_bank
         self.planner_adapter = planner_adapter
         self._planner_base_model = planner_base_model
+        self._planner_bindings = planner_bindings
         self._learned_planner = None
         self._planner_lock = threading.Lock()
+        self._issued_learned_schedules = IssuedLearnedSchedules()
         if self.lexicon_bank is not None and hasattr(self.lexicon_bank, "attach_semantic_encoder"):
             self.lexicon_bank.attach_semantic_encoder(encoder)
         if (
@@ -659,7 +688,8 @@ class OpenSignV3Engine:
                          text_encoder_model: str | None = None, text_encoder_backend: str = "auto",
                          device: str = "auto", dtype: str = "bfloat16",
                          lexicon_bank_path: str | Path | None = None,
-                         planner_adapter: str | Path | None = None, planner_base_model: str | None = None) -> OpenSignV3Engine:
+                         planner_adapter: str | Path | None = None, planner_base_model: str | None = None,
+                         planner_bindings: str | Path | None = None) -> OpenSignV3Engine:
         device = resolve_device(device)
         if dtype not in DTYPES:
             raise ValueError(f"Unsupported dtype {dtype}")
@@ -690,7 +720,8 @@ class OpenSignV3Engine:
                    include_language_prefix=bool(meta.get("include_language_prefix", False)),
                    lexicon_bank=bank,
                    planner_adapter=planner_adapter or os.getenv("OPENDEAF_V3_PLANNER_ADAPTER", "").strip() or None,
-                   planner_base_model=planner_base_model or os.getenv("OPENDEAF_V3_PLANNER_BASE_MODEL", "").strip() or None)
+                   planner_base_model=planner_base_model or os.getenv("OPENDEAF_V3_PLANNER_BASE_MODEL", "").strip() or None,
+                   planner_bindings=planner_bindings or os.getenv("OPENDEAF_V3_PLANNER_BINDINGS", "").strip() or None)
 
     def info(self) -> dict[str, Any]:
         return {"ready": True, "device": str(self.device), "dtype": self.dtype,
@@ -819,7 +850,16 @@ class OpenSignV3Engine:
 
     def prepare_anchor_schedule(self, text, *, sign_language="hksl", plan=None, duration_frames=None, use_lexicon=True):
         """Compile once and publish the exact anchor timeline the renderer can consume."""
-        if not use_lexicon or sign_language.strip().lower() != "hksl":
+        if sign_language.strip().lower() != "hksl":
+            if self.planner_adapter and any((_clause_field(c, "sign_language") or sign_language).strip().lower() == "hksl"
+                                            for c in plan or ()):
+                raise LearnedPlanRejected("HKSL clauses require an HKSL utterance and an accepted learned schedule")
+            return None
+        if self.planner_adapter:
+            _check_learned_context(plan)
+            if not use_lexicon:
+                raise LearnedPlanRejected("The learned HKSL path requires the motion bank")
+        elif not use_lexicon:
             return None
         if (self.lexicon_bank is None or self.cfm.config.mode != "euclidean_fk"
                 or any((_clause_field(c, "sign_language") or sign_language).strip().lower() != "hksl"
@@ -831,17 +871,25 @@ class OpenSignV3Engine:
         if self.planner_adapter:
             with self._planner_lock:
                 if self._learned_planner is None:
-                    from .learned_planner import LearnedPlanner
-                    self._learned_planner = LearnedPlanner.load(
-                        self.planner_adapter, base_model=self._planner_base_model, device=self.device)
+                    try:
+                        from .learned_planner import LearnedPlanner
+                        self._learned_planner = LearnedPlanner.load(
+                            self.planner_adapter, base_model=self._planner_base_model, device=self.device,
+                            bindings=self._planner_bindings)
+                    except Exception as exc:
+                        # Loader backends report different exceptions for missing or corrupt
+                        # weights, a mismatched base, and invalid catalog/binding formats.
+                        raise LearnedPlanRejected("The learned HKSL planner or motion binding pack could not be loaded") from exc
                 codes = self._learned_planner.plan(text, language="hksl")
                 options["compiled"] = ground_learned_plan(text, codes, self._learned_planner.catalog, self.lexicon_bank)
         schedule = self.lexicon_bank.plan_utterance_anchors(text, sign_language=sign_language, device=self.device, **options)
         if schedule is not None:
             contexts = self._schedule_contexts(schedule, plan)
             schedule = self._fit_schedule_timing(schedule, contexts, duration_frames) if contexts is not None else None
-        if self.planner_adapter and schedule is None:
-            raise LearnedPlanRejected("The learned HKSL plan does not fit the requested clause spans or frame budget")
+        if self.planner_adapter:
+            if schedule is None:
+                raise LearnedPlanRejected("The learned HKSL plan does not fit the requested clause spans or frame budget")
+            return self._issued_learned_schedules.issue(schedule)
         return schedule
 
     @torch.inference_mode()
@@ -886,11 +934,19 @@ class OpenSignV3Engine:
 
         # Lazily expand clauses into zero-truncation multi-window HKSL anchor plans
         use_bank = use_lexicon and self.lexicon_bank is not None and self.cfm.config.mode == "euclidean_fk"
+        learned_hksl = self.planner_adapter and sign_language.strip().lower() == "hksl"
+        if learned_hksl:
+            _check_learned_context(plan, nmm_tags=nmm_tags, caption_register=caption_register)
+            if not use_bank:
+                raise LearnedPlanRejected("The learned HKSL path requires the motion bank")
+        elif self.planner_adapter and any((_clause_field(c, "sign_language") or sign_language).strip().lower() == "hksl"
+                                          for c in plan or ()):
+            raise LearnedPlanRejected("HKSL clauses require an HKSL utterance and an accepted learned schedule")
         if anchor_schedule is _AUTO_SCHEDULE:
             anchor_schedule = self.prepare_anchor_schedule(text, sign_language=sign_language, plan=plan,
                                                           duration_frames=duration_frames, use_lexicon=use_lexicon)
-        if anchor_schedule is None and self.planner_adapter and use_lexicon and sign_language.strip().lower() == "hksl":
-            raise LearnedPlanRejected("The learned HKSL path requires an accepted schedule")
+        if learned_hksl:
+            anchor_schedule = self._issued_learned_schedules.accepted(text, anchor_schedule)
         contexts = None
         if anchor_schedule is not None:
             if (not use_bank or sign_language.strip().lower() != "hksl" or anchor_schedule.source_text != text
@@ -946,9 +1002,9 @@ class OpenSignV3Engine:
             clause_spatial = getattr(anchor_plan, "spatial", None) if anchor_plan is not None else None
             cond = self._conditioning(
                 cond_phrase,
-                clause_lang,
-                (*nmm_tags, *controls),
-                caption_register=_clause_field(clause, "caption_register", caption_register),
+                "hksl" if learned_hksl else clause_lang,
+                () if learned_hksl else (*nmm_tags, *controls),
+                caption_register=None if learned_hksl else _clause_field(clause, "caption_register", caption_register),
             )
             clause_start = offset
             if anchor_plan is not None:
