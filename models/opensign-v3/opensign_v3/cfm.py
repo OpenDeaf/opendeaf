@@ -1501,6 +1501,23 @@ class ChunkFlowMatchingHead(nn.Module):
         )
         return vel
 
+    def _sampling_schedule(
+        self, steps: int, solver: ODESolver, cfg_scales: tuple[float, ...]
+    ) -> tuple[int, ODESolver, float | None, bool]:
+        """Apply the checkpoint's integration and guidance policy to either sampler."""
+        cfg = self.config
+        if cfg.use_shortcut_step_embed and cfg.shortcut_distilled_cfg:
+            # Preserve explicit low-step requests and map the legacy defaults to the
+            # student's trained Euler grid. The teacher's CFG is already distilled.
+            if steps >= 8 and cfg.shortcut_default_steps is not None:
+                steps = cfg.shortcut_default_steps
+                if type(steps) is not int or steps < 1:
+                    raise ValueError("shortcut_default_steps must be a positive integer")
+            solver = "euler"
+        step_size = 1.0 / steps if cfg.use_shortcut_step_embed else None
+        external_cfg = not cfg.shortcut_distilled_cfg and any(w != 1.0 for w in cfg_scales)
+        return steps, solver, step_size, external_cfg
+
     @torch.no_grad()
     def sample_chunk_cached(
         self,
@@ -1559,18 +1576,11 @@ class ChunkFlowMatchingHead(nn.Module):
                 else:
                     cur_idx = torch.arange(int(phase_off), int(phase_off) + chunk_frames, device=device).unsqueeze(0)
                 chunk_pad = cur_idx < torch.ceil(dur_vec).long().unsqueeze(1)
-            eff_steps = num_steps
-            eff_solver = solver
-            if self.config.use_shortcut_step_embed and self.config.shortcut_distilled_cfg:
-                if self.config.shortcut_default_steps is not None and num_steps >= 8:
-                    eff_steps = int(self.config.shortcut_default_steps)
-                eff_solver = "euler"
+            eff_steps, eff_solver, step_h, use_cfg_any = self._sampling_schedule(num_steps, solver, cfg_scales)
             dt = 1.0 / float(eff_steps)
-            step_h = dt if self.config.use_shortcut_step_embed else None
             scales = self._guidance_scales(cond_tokens, cfg_scales, vae).to(ode_dtype)
             valid = _caption_mask(cond_tokens, cond_mask)
             zero_valid = torch.zeros_like(valid)
-            use_cfg_any = (not all(w == 1.0 for w in cfg_scales)) and (not self.config.shortcut_distilled_cfg)
             if use_cfg_any and cache.uncond is None:
                 cache.uncond = HistoryKVCache(window_frames=cache.window_frames)
 
@@ -2241,7 +2251,7 @@ class ChunkFlowMatchingHead(nn.Module):
         window_frames: int | None = None,
         generator: torch.Generator | None = None,
     ) -> CFMSampleOutput:
-        """Integrate the learned ODE from ``t = 0`` to ``t = 1`` in ``num_steps`` (FP32 ODE island)."""
+        """Integrate from t=0 to t=1 with the same checkpoint policy as streaming."""
         if num_steps < 1:
             raise ValueError(f"num_steps must be >= 1, got {num_steps}")
         if solver not in ("euler", "midpoint"):
@@ -2271,6 +2281,7 @@ class ChunkFlowMatchingHead(nn.Module):
 
             frame_idx = torch.arange(T, device=device).unsqueeze(0)
             padding_mask = frame_idx < torch.ceil(dur_vec).long().unsqueeze(1)
+            num_steps, solver, step_h, use_cfg_any = self._sampling_schedule(num_steps, solver, cfg_scales)
             dt = 1.0 / float(num_steps)
 
             scales = self._guidance_scales(cond_tokens, cfg_scales, vae).to(ode_dtype)
@@ -2282,6 +2293,8 @@ class ChunkFlowMatchingHead(nn.Module):
                 padding_mask=padding_mask,
             )
             extra_kw: dict[str, Any] = {}
+            if step_h is not None:
+                extra_kw["step_size"] = step_h
             if chunk_ids is not None:
                 extra_kw["chunk_ids"] = chunk_ids
             if first_chunk_frames is not None:
@@ -2298,7 +2311,7 @@ class ChunkFlowMatchingHead(nn.Module):
 
             def velocity(state, time, time_value):
                 # P1-04 exact CFG window: 1e-9 guard fixes IEEE 754 19*(1/20)=0.9500000000000001 (18/20 exact!)
-                if not (0.08 - 1e-9 <= time_value <= 0.95 + 1e-9) or all(w == 1 for w in cfg_scales):
+                if not (0.08 - 1e-9 <= time_value <= 0.95 + 1e-9) or not use_cfg_any:
                     return self(state, time, cond_tokens, dur_model, cond_mask=valid, **shared, **extra_kw).to(ode_dtype)
                 both = self(
                     torch.cat((state, state)),
