@@ -137,6 +137,36 @@ def pick_first_existing(candidates: tuple[Path, ...]) -> Path | None:
     return None
 
 
+FORBIDDEN_LEAK_PATTERNS = (
+    "/Users/",
+    "/Volumes/",
+    "/tcache/",
+    "hf_",
+    "ghp_",
+    "github_pat_",
+    "BEGIN PRIVATE KEY",
+    "BEGIN RSA PRIVATE KEY",
+)
+
+
+def validate_staged_repo(repo_dir: Path) -> None:
+    """Fail-closed validation of model card frontmatter, LICENSE, and zero path/secret leaks."""
+    readme = repo_dir / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    if not text.startswith("---\n") or "\n---\n" not in text[4:]:
+        raise ValueError(f"Model card missing valid YAML frontmatter: {readme}")
+    if "license:" not in text.split("\n---\n", 1)[0]:
+        raise ValueError(f"Model card YAML frontmatter missing license field: {readme}")
+
+    for p in repo_dir.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in {".md", ".json", ".txt", ".yaml", ".yml", ".sha256"}:
+            continue
+        content = p.read_text(encoding="utf-8", errors="ignore")
+        for pat in FORBIDDEN_LEAK_PATTERNS:
+            if pat in content:
+                raise ValueError(f"Release firewall blocked forbidden pattern {pat!r} in {p}")
+
+
 def stage_single_repo(
     spec: RepoStageSpec,
     *,
@@ -151,9 +181,13 @@ def stage_single_repo(
     repo_dir = staging_root / spec.repo_name
     repo_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Copy model card + Apache-2.0 LICENSE
+    # 1. Copy model card + full Apache-2.0 LICENSE (falling back to notice if standalone)
     shutil.copy2(card_src, repo_dir / "README.md")
-    (repo_dir / "LICENSE").write_text(APACHE_2_0_NOTICE, encoding="utf-8")
+    repo_license = Path(__file__).resolve().parents[1] / "LICENSE"
+    if repo_license.is_file():
+        shutil.copy2(repo_license, repo_dir / "LICENSE")
+    else:
+        (repo_dir / "LICENSE").write_text(APACHE_2_0_NOTICE, encoding="utf-8")
 
     # 2. Attach eval receipt if present
     receipt_src = pick_first_existing(spec.eval_receipt_candidates)
@@ -162,7 +196,7 @@ def stage_single_repo(
         shutil.copy2(receipt_src, repo_dir / "eval_receipt.json")
         receipt_copied = str(receipt_src)
 
-    # 3. Locate (and optionally stage) weight artifact
+    # 3. Locate (and optionally stage) weight artifact at repo root for native HF indexing
     artifact_src = pick_first_existing(spec.artifact_candidates)
     staged_weight_files: list[str] = []
     if artifact_src is not None and copy_weights:
@@ -177,6 +211,9 @@ def stage_single_repo(
         staged_weight_files = sorted(
             str(p.relative_to(repo_dir)) for p in dst_weights.rglob("*") if p.is_file()
         )
+
+    # 4. Run fail-closed frontmatter + secret/path firewall before signing checksums
+    validate_staged_repo(repo_dir)
 
     # 4. Compute deterministic SHA256SUMS.txt over all staged files (excluding itself)
     checksum_lines: list[str] = []

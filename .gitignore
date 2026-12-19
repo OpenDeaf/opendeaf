@@ -1,0 +1,64 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# Model Weights, Datasets & Large Binary Artifacts
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.bin
+*.gguf
+*.mlpackage/
+*.mlmodelc/
+*.vrm
+*.tar
+*.tar.zst
+*.zst
+*.sqlite
+*.sqlite3
+*.db
+artifacts/
+checkpoints/
+hf-staging/
+
+# Apple / Xcode / Swift
+.DS_Store
+.AppleDouble
+.LSOverride
+*.xcuserstate
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Editors & Logs
+.vscode/
+.idea/
+*.swp
+*.swo
+*.log

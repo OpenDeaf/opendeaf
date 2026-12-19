@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opendeaf"
+version = "1.0.0"
+description = "OpenDeaf: Apache-2.0 open-weights 3D sign language foundation models, clean-room document translator, data engine, and offline iOS app"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "numpy>=1.26.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+]
+
+[tool.setuptools]
+packages = [
+    "opendeaf_doc_translator",
+    "opendeaf_doc_translator.ingest",
+    "opendeaf_doc_translator.planners",
+    "opendeaf_pose",
+    "opensign_v3",
+    "opendeaf_bridge",
+]
+
+[tool.setuptools.package-dir]
+opendeaf_doc_translator = "packages/doc_translator/opendeaf_doc_translator"
+opendeaf_pose = "packages/pose/python/opendeaf_pose"
+opensign_v3 = "models/opensign-v3/opensign_v3"
+opendeaf_bridge = "services/bridge/opendeaf_bridge"
+
+[project.optional-dependencies]
+pdf = [
+    "pypdf>=5.0.0",
+    "docling>=2.0.0",
+]
+ml = [
+    "jieba==0.42.1",
+    "opencc-purepy==1.5.3",
+    "torch>=2.4.0",
+    "transformers>=4.48.0",
+    "safetensors>=0.4.5",
+    "zstandard>=0.23.0",
+]
+bridge = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.28.0",
+    "python-multipart>=0.0.18",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = [
+    ".",
+    "packages/pose/python",
+    "packages/doc_translator",
+    "models/opensign-v3",
+    "scripts",
+    "services/bridge",
+]
+testpaths = [
+    "packages/doc_translator/tests",
+    "packages/pose/python/tests",
+    "scripts/data_engine",
+    "models/opensign-v3/tests",
+    "services/bridge/tests",
+]

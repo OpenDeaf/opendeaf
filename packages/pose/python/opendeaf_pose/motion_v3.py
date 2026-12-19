@@ -348,11 +348,13 @@ class LociAnchors(BaseModel):
     LOC_R: Anchor | None
     LOC_CENTER: Anchor | None = None
     LOC_TOP: Anchor | None = None
+    LOC_FL: Anchor | None = None
+    LOC_FR: Anchor | None = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler):
         data = handler(self)
-        for locus in ("LOC_CENTER", "LOC_TOP"):
+        for locus in ("LOC_CENTER", "LOC_TOP", "LOC_FL", "LOC_FR"):
             if locus not in self.model_fields_set:
                 data.pop(locus, None)
         return data

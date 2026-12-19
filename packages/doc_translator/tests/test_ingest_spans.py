@@ -44,7 +44,7 @@ def _build_test_docx_bytes() -> bytes:
     <w:p>
       <w:r><w:t>申請人須繳付 HK$12,500</w:t></w:r>
       <w:r><w:footnoteReference w:id="1"/></w:r>
-      <w:r><w:t>，聯絡電郵 applicant@example.hk。</w:t></w:r>
+      <w:r><w:t>，聯絡電郵 applicant@example.com。</w:t></w:r>
     </w:p>
     <w:tbl>
       <w:tr>
@@ -268,7 +268,7 @@ def test_docx_pure_stdlib_headings_merged_table_and_footnotes() -> None:
 
     # Email inside paragraph indexed non-destructively
     assert any(p.category == "email" for p in doc.pii_spans)
-    assert "applicant@example.hk" in doc.canonical_text
+    assert "applicant@example.com" in doc.canonical_text
     assert "[EMAIL]" in doc.redacted_excerpt(p1.span)
 
 
@@ -370,7 +370,7 @@ def test_live_asr_builder_monotonic_spans_and_nbest() -> None:
 def test_pcpd_pii_non_destructive_and_excludes_public_hotlines() -> None:
     text = (
         "病人陳大文，HKID A123456(7)，手提 +852 9123-4567，"
-        "銀行戶口 012-345-6-789012-3，電郵 chan@hk.org。"
+        "銀行戶口 012-345-6-789012-3，電郵 chan@example.com。"
         "緊急求助請打 999，政府熱線 1823，防騙熱線 18222。"
     )
     doc = ingest_txt(text, doc_id="pii_test", domain="medical")
@@ -379,7 +379,7 @@ def test_pcpd_pii_non_destructive_and_excludes_public_hotlines() -> None:
     assert "A123456(7)" in doc.canonical_text
     assert "+852 9123-4567" in doc.canonical_text
     assert "012-345-6-789012-3" in doc.canonical_text
-    assert "chan@hk.org" in doc.canonical_text
+    assert "chan@example.com" in doc.canonical_text
 
     categories = {p.category for p in doc.pii_spans}
     assert categories == {"hkid", "hk_phone", "bank_account", "email"}

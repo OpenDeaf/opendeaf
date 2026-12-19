@@ -242,10 +242,14 @@ def get_document_router(
         def _pro35_model_fn(prompt: str, doc: SourceDocument, ledger: Any, discourse: Any) -> Any:
             base_plan = fallback.plan(doc, ledger, discourse)
             ledger_by_id = {c.clause_id: c for c in ledger.clauses}
+            redact_remote = os.environ.get("OPENDEAF_REDACT_REMOTE_PII", "1") != "0"
             items: list[tuple[str, str]] = []
             for node in base_plan.clauses:
                 lc = ledger_by_id.get(node.clause_id)
-                c_text = lc.text if lc is not None else doc.slice_span(node.source_span)
+                if redact_remote and doc.pii_spans:
+                    c_text = doc.redacted_excerpt(node.source_span)
+                else:
+                    c_text = lc.text if lc is not None else doc.slice_span(node.source_span)
                 surface = node.sign_units[0].gloss if node.sign_units else c_text[:24]
                 items.append((c_text, surface))
             resp = _call_live_pro35_status6(endpoint, items)

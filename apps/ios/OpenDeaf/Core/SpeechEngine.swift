@@ -39,6 +39,9 @@ import SwiftUI
       try session.setActive(true)
       let req = SFSpeechAudioBufferRecognitionRequest()
       req.shouldReportPartialResults = true
+      if recognizer.supportsOnDeviceRecognition {
+        req.requiresOnDeviceRecognition = true
+      }
       request = req
       self.recognizer = recognizer
       let input = engine.inputNode
