@@ -17,7 +17,7 @@ from opendeaf_pose.motion_v3 import MotionFrame, RIG_ID
 
 from ._pipeline import CFG_SCALES, load_cfm, load_vae, motion_frames, resolve_checkpoint_dir
 from .cache_embeddings import DTYPES, CaptionEncoder, resolve_device
-from .cfm import HistoryKVCache
+from .cfm import HistoryKVCache, STATUS_TAGS, encode_status_discourse_vector
 from .dataset import conditioning_prompt
 from .learned_plan_handoff import IssuedLearnedSchedules, LearnedPlanRejected, ground_learned_plan
 from .rig import CausalLieOneEuroFilter, dual_portal_tongue_gate, matrix_to_rot6d, rot6d_to_matrix, so3_exp, so3_log
@@ -216,7 +216,7 @@ def bridge_clauses_so3(
 
 
 def so3_right_jacobian_inv(x: torch.Tensor) -> torch.Tensor:
-    """Exact closed-form inverse right Jacobian J_r(x)^{-1} on SO(3) (Council 2 Section 4).
+    """Exact closed-form inverse right Jacobian J_r(x)^{-1} on SO(3).
 
     Maps body-frame angular velocity omega = (R^T R_dot)^v to exponential-chart derivative
     x_dot = J_r(x)^{-1} omega so cubic Hermite splines satisfy exact C^1 velocity matching
@@ -303,8 +303,8 @@ def stitch_seam_c1(
     """Enforce exact C^1 pose & angular-velocity continuity across a chunk/clause seam.
 
     Uses cubic Hermite interpolation in SO(3) tangent space around the last emitted pose
-    ``R_0`` with exact inverse right Jacobian ``x_dot_1 = J_r(x_1)^{-1} omega_1`` (Council 2
-    C^1 Boundary Velocity Continuity Theorem) and Euclidean Hermite interpolation for root
+    ``R_0`` with exact inverse right Jacobian ``x_dot_1 = J_r(x_1)^{-1} omega_1`` (C^1
+    boundary velocity continuity) and Euclidean Hermite interpolation for root
     & ARKit-52 face channels.
     """
     t_next = int(next_root.shape[0])
@@ -703,8 +703,30 @@ class OpenSignV3Engine:
         meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
         backend = meta.get("backend", "hf") if text_encoder_backend == "auto" else text_encoder_backend
         name = text_encoder_model or meta.get("model_name", "Qwen/Qwen3-4B")
-        encoder = CaptionEncoder(name, backend, device=device, dtype=meta.get("encoder_dtype", dtype),
-                                 cond_dim=config.cond_dim, max_text_len=meta.get("max_text_len", 64))
+        backbone_type = (
+            os.getenv("OPENDEAF_V3_BACKBONE_TYPE", "").strip()
+            or meta.get("backbone_type", "auto")
+        )
+        env_lora = os.getenv("OPENDEAF_V3_LORA_ADAPTER", "").strip()
+        lora_adapter_dir = env_lora if env_lora else meta.get("lora_adapter_dir")
+        if lora_adapter_dir and not Path(lora_adapter_dir).exists() and not env_lora:
+            lora_adapter_dir = None
+        merge_lora_env = os.getenv("OPENDEAF_V3_MERGE_LORA", "").strip().lower()
+        merge_lora = (
+            merge_lora_env in {"1", "true", "yes"}
+            if merge_lora_env
+            else bool(lora_adapter_dir)
+        )
+        strip_visual_env = os.getenv("OPENDEAF_V3_STRIP_VISUAL", "").strip().lower()
+        strip_visual = strip_visual_env not in {"0", "false", "no"}
+        encoder = CaptionEncoder(
+            name, backend, device=device, dtype=meta.get("encoder_dtype", dtype),
+            cond_dim=config.cond_dim, max_text_len=meta.get("max_text_len", 64),
+            backbone_type=backbone_type,
+            lora_adapter_dir=lora_adapter_dir,
+            merge_lora=merge_lora,
+            strip_visual=strip_visual,
+        )
         if encoder.cond_dim != config.cond_dim:
             raise ValueError("Text encoder width differs from checkpoint conditioning width")
         vae_metadata = json.loads((resolve_checkpoint_dir(vae_dir) / "vae_config.json").read_text())
@@ -722,6 +744,26 @@ class OpenSignV3Engine:
                    planner_adapter=planner_adapter or os.getenv("OPENDEAF_V3_PLANNER_ADAPTER", "").strip() or None,
                    planner_base_model=planner_base_model or os.getenv("OPENDEAF_V3_PLANNER_BASE_MODEL", "").strip() or None,
                    planner_bindings=planner_bindings or os.getenv("OPENDEAF_V3_PLANNER_BINDINGS", "").strip() or None)
+
+    @classmethod
+    def from_unified(
+        cls,
+        unified_dir: str | Path,
+        *,
+        device: str = "auto",
+        dtype: str = "bfloat16",
+        lexicon_bank_path: str | Path | None = None,
+    ) -> "OpenSignV3Engine":
+        """Load an All-in-One OpenDeaf1-* unified package directly into OpenSignV3Engine."""
+        from .unified_model import OpenDeafModel
+
+        unified = OpenDeafModel.from_pretrained(
+            unified_dir,
+            device=device,
+            dtype=dtype,
+            lexicon_bank_path=lexicon_bank_path,
+        )
+        return unified.engine
 
     def info(self) -> dict[str, Any]:
         return {"ready": True, "device": str(self.device), "dtype": self.dtype,
@@ -1000,10 +1042,54 @@ class OpenSignV3Engine:
             )
             clause_nmm_cues = tuple(getattr(anchor_plan, "nmm_cues", ())) if anchor_plan is not None else ()
             clause_spatial = getattr(anchor_plan, "spatial", None) if anchor_plan is not None else None
+            effective_tags = () if learned_hksl else (*nmm_tags, *controls)
+            clause_ds: torch.Tensor | None = None
+            if (
+                not learned_hksl
+                and getattr(self.cfm.config, "discourse_dim", 0) >= 46
+                and any(t.startswith("[STATUS_") for t in self.supported_controls)
+            ):
+                status_tag = next((t for t in effective_tags if t.startswith("[STATUS_")), None)
+                status_name: str | None = None
+                if status_tag is not None:
+                    cand = status_tag[len("[STATUS_") : -1]
+                    if cand in STATUS_TAGS:
+                        status_name = cand
+                elif anchor_plan is not None:
+                    cue_kinds = {getattr(c, "kind", "") for c in clause_nmm_cues}
+                    if "NEG_BACKWARD_TILT" in cue_kinds:
+                        status_name = (
+                            "NOT_YET"
+                            if any(m in phrase for m in ("仲未", "還未", "仍未", "尚未", "暫未"))
+                            else "NEGATED"
+                        )
+                    elif "POLAR_BROW_RAISE" in cue_kinds or "WH_BROW_RAISE_GAZE" in cue_kinds:
+                        status_name = "UNSPECIFIED"
+                nmm_flag_tags = [
+                    t for t in effective_tags
+                    if t in (
+                        "[HKSL_POLAR_BROW_RAISE]",
+                        "[HKSL_WH_BROW_RAISE_GAZE]",
+                        "[HKSL_CONDITIONAL_BROW_FORWARD]",
+                        "[HKSL_NEG_BACKWARD_TILT]",
+                        "[HKSL_TOPIC_BROW_RAISE]",
+                    )
+                ]
+                if status_name is not None or nmm_flag_tags:
+                    if status_name is not None and f"[STATUS_{status_name}]" not in effective_tags:
+                        effective_tags = (*effective_tags, f"[STATUS_{status_name}]")
+                    probs = [1.0 if s == status_name else 0.0 for s in STATUS_TAGS] if status_name is not None else None
+                    clause_ds = encode_status_discourse_vector(
+                        status_name,
+                        status_probs=probs,
+                        nmm_flags=nmm_flag_tags or None,
+                        discourse_dim=int(self.cfm.config.discourse_dim),
+                        device=self.device,
+                    ).unsqueeze(0)
             cond = self._conditioning(
                 cond_phrase,
                 "hksl" if learned_hksl else clause_lang,
-                () if learned_hksl else (*nmm_tags, *controls),
+                effective_tags,
                 caption_register=None if learned_hksl else _clause_field(clause, "caption_register", caption_register),
             )
             clause_start = offset
@@ -1014,7 +1100,7 @@ class OpenSignV3Engine:
             else:
                 length = _clause_field(clause, "duration_frames")
                 if length is None:
-                    length = math.ceil(self.cfm.predict_duration(cond).mean_frames.item())
+                    length = math.ceil(self.cfm.predict_duration(cond, discourse_state=clause_ds).mean_frames.item())
                 if type(length) is not int or length <= 0:
                     raise ValueError("Clause duration_frames must be a positive integer")
                 horizon = end = offset + length
@@ -1036,6 +1122,7 @@ class OpenSignV3Engine:
                     a_mask = anchor_plan.anchor_mask[:, loc0:loc1]
                 sample_kw = dict(
                     kv_cache=cache, frame_offset=offset,
+                    discourse_state=clause_ds,
                     anchor_latents=a_lat, anchor_mask=a_mask,
                     num_steps=num_steps, solver=solver,
                     cfg_scales=tuple(cfg_scales), window_frames=window_frames, generator=generator,
@@ -1080,7 +1167,7 @@ class OpenSignV3Engine:
                 rot, root, face = smoother.filter_sequence(rot, root, face)
                 if use_vel_barrier:
                     # Certify final emitted trajectory AFTER smoothing so no downstream filter
-                    # can invalidate the SafeFlowMatcher angular velocity bound (Council 2 §5).
+                    # can invalidate the SafeFlowMatcher angular velocity bound.
                     rot = apply_kinematic_velocity_barrier(
                         rot, prev_tail[1] if prev_tail is not None else None
                     )

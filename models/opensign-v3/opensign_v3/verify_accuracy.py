@@ -7,10 +7,10 @@ absolute ARKit weight error. Retrieval uses observed 3D motion only.
 
 Usage:
     python -m opensign_v3.verify_accuracy \\
-        --shards /workspace/opendeaf-training/prepared/opensign_v3_phase1b \\
-        --vae-dir /workspace/opendeaf-training/checkpoints/opensign_v3_phase1b/vae/best \\
-        --cfm-dir /workspace/opendeaf-training/checkpoints/opensign_v3_phase1b/cfm_c1/best \\
-        --embedding-cache /workspace/opendeaf-training/prepared/opensign_v3_phase1b/qwen3_4b_cache.sqlite \\
+        --shards ./artifacts/prepared/opensign_v3 \\
+        --vae-dir ./artifacts/checkpoints/vae/best \\
+        --cfm-dir ./artifacts/checkpoints/cfm/best \\
+        --embedding-cache ./artifacts/prepared/qwen_cache.sqlite \\
         --split val --max-clips 64 --report-json accuracy_report.json
 """
 

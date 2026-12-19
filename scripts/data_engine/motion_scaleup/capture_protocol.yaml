@@ -1,0 +1,190 @@
+# OpenDeaf1 Track 4 — Commercial-Safe Tier-A HKSL 3D Motion Capture & Ingestion Protocol
+# Target: Scale clean-room continuous 3D HKSL motion to push 3D signing accuracy
+# from 84.11 mm MPJPE / 42.3% R@1 toward <50 mm MPJPE / >70% R@1.
+
+schema_version: "opendeaf.hksl_capture_protocol.v1"
+protocol_id: "hksl_tier_a_cleanroom_3d_capture_v1"
+sign_language:
+  iso639_3: "hks"
+  name: "Hong Kong Sign Language (HKSL)"
+  spoken_pair_bcp47: "yue-Hant-HK"
+  coordinate_frame: "right_handed_meters_y_up_z_forward"
+  canonical_rig_id: "opensign.vrm55.v1"
+  canonical_motion_schema: "opendeaf.motion.v3"
+
+# ---------------------------------------------------------------------------
+# 1. Camera, Framing & Studio Environment Rules
+# ---------------------------------------------------------------------------
+camera_framing:
+  primary_camera:
+    role: "frontal_signing_envelope"
+    target_resolution_px: [1920, 1080]
+    min_resolution_px: 192
+    aspect_ratio: "16:9"
+    focal_length_35mm_eq_range: [35, 50]
+    distance_to_signer_m_range: [1.8, 2.5]
+    camera_height_reference: "signer_sternum_to_chin_midpoint"
+  auxiliary_cameras:
+    optional_stereo_yaw_deg: [-30, 30]
+    hardware_genlock_or_clap_sync_max_skew_ms: 8.0
+  signing_space_crop:
+    vertical_bounds: "mid_thigh_to_20pct_headroom_above_crown"
+    horizontal_bounds: "full_extended_elbows_plus_15pct_lateral_margin"
+    zero_hand_clipping_rule: "All 10 fingertips must stay strictly inside [0.05, 0.95] normalized frame bounds during active signing."
+  background_and_clothing:
+    backdrop: "matte_neutral_solid_non_skin_tone_grey_or_navy"
+    lighting_cri_min: 90
+    lighting_flicker_free_hz_min: 100
+    signer_clothing: "solid_matte_long_or_three_quarter_sleeve_contrasting_with_skin_tone_no_stripes_or_jewelry"
+
+# ---------------------------------------------------------------------------
+# 2. 60 FPS Capture -> 30 FPS Canonical Shutter & Motion-Blur Rules
+# ---------------------------------------------------------------------------
+frame_rate_and_shutter:
+  capture_fps: 60.0
+  canonical_fps: 30.0
+  shutter_speed_s_range: [0.004, 0.008333]  # 1/250s to 1/120s (<= 180-deg shutter angle at 60 FPS)
+  auto_exposure_locked: true
+  decimation_policy:
+    method: "sharpness_preserving_2to1_window_select"
+    description: >
+      Capture at 60 FPS with fast shutter (1/120s-1/250s) to freeze rapid HKSL fingerspelling
+      and numeral transitions, then downsample 2:1 to canonical 30 FPS by selecting the higher
+      Laplacian-variance frame in each consecutive pair (capped to <= 1-frame phase jitter).
+  pose_qc_fps_thresholds:
+    min_fps_keep: 24.0
+    min_fps_reject: 20.0
+  laplacian_blur_rules:
+    variance_threshold: 50.0
+    max_blur_ratio_keep: 0.15
+    max_blur_ratio_quarantine: 0.30
+    reject_above_blur_ratio: 0.30
+
+# ---------------------------------------------------------------------------
+# 3. RTMW-WholeBody 133-kp + Commercial-Safe 3D Lifting QC Thresholds
+# ---------------------------------------------------------------------------
+pose_extraction_and_lifting_qc:
+  keypoint_detector_2d:
+    name: "RTMW-WholeBody-133"
+    license_spdx: "Apache-2.0"
+    num_keypoints: 133
+    min_torso_conf_keep: 0.65
+    min_torso_conf_reject: 0.50
+    min_hand_conf_keep: 0.50
+    min_hand_conf_reject: 0.35
+  lifting_and_retargeting:
+    allowed_commercial_rigs:
+      - rig_id: "opensign.vrm55.v1"
+        license_spdx: "Apache-2.0"
+        representation: "root_xyz[3] + rot6d[55,6] + ARKit-52[52]"
+      - rig_id: "Meta MHR"
+        license_spdx: "Apache-2.0"
+        representation: "commercial_safe_momentum_human_rig_retargeted_to_vrm55"
+      - rig_id: "NAVER Anny"
+        license_spdx: "Apache-2.0"
+        representation: "commercial_safe_parametric_body_retargeted_to_vrm55"
+      - rig_id: "VRM 1.0"
+        license_spdx: "MIT"
+        representation: "vrm1_humanoid_retargeted_to_vrm55"
+    forbidden_rigs_hard_block:
+      - "SMPL-X"
+      - "SMPL"
+      - "MANO"
+      - "WiLoR"
+    reprojection_3d_to_2d:
+      max_error_keep: 0.04
+      max_error_quarantine: 0.06
+    kinematic_invariants:
+      max_bone_length_cv_keep: 0.05
+      max_bone_length_cv_quarantine: 0.08
+      max_wrist_teleport_m_per_frame_keep: 0.15
+      max_wrist_teleport_m_per_frame_quarantine: 0.25
+      max_wrist_teleport_ratio_quarantine: 0.02
+      max_wrist_gimbal_deg_per_frame_keep: 60.0
+      max_wrist_gimbal_deg_per_frame_quarantine: 90.0
+      max_wrist_gimbal_ratio_quarantine: 0.02
+      max_self_penetration_mm: 0.0
+      zero_nan_inf_required: true
+      tail_retraction_trim_required: true
+
+# ---------------------------------------------------------------------------
+# 4. Consent, Release & Clean-Room Provenance Metadata Schema
+# ---------------------------------------------------------------------------
+consent_release_metadata_schema:
+  schema_id: "opendeaf.consent_release.v1"
+  allowed_release_licenses_tier_a:
+    - "CC0-1.0"
+    - "CC-BY-4.0"
+  required_fields:
+    signer_pseudonym_id:
+      type: "string"
+      pattern: "^hksl_signer_[a-z0-9_]{6,32}$"
+      description: "Non-PII pseudonymous identifier (never store legal name or HKID in shards)."
+    consent_form_version:
+      type: "string"
+      example: "opendeaf-hksl-consent-2026-v1"
+    release_license_spdx:
+      type: "enum"
+      values: ["CC0-1.0", "CC-BY-4.0"]
+    commercial_open_weights_granted:
+      type: "boolean"
+      must_equal: true
+    raw_video_revocable:
+      type: "boolean"
+      must_equal: true
+      description: "Signer retains right to request deletion of identifiable raw RGB video."
+    deidentified_3d_pose_cc_by_granted:
+      type: "boolean"
+      must_equal: true
+      description: "De-identified rot6d + ARKit-52 3D motion tensors cleared for open-weights training."
+    pii_redacted:
+      type: "boolean"
+      must_equal: true
+    hksl_fluency_profile:
+      type: "enum"
+      values: ["deaf_native_hksl", "deaf_early_hksl", "coda_certified_hksl"]
+    handedness:
+      type: "enum"
+      values: ["right", "left", "ambidextrous"]
+    signed_date_iso8601:
+      type: "string"
+      pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+    witness_or_org_id:
+      type: "string"
+    consent_sha256:
+      type: "string"
+      pattern: "^[0-9a-f]{64}$"
+
+# ---------------------------------------------------------------------------
+# 5. Deaf Signer Compensation & Linguistic Review Checklist
+# ---------------------------------------------------------------------------
+deaf_signer_compensation_and_review:
+  compensation_policy:
+    currency: "HKD"
+    native_deaf_signer_studio_hourly_hkd_min: 450
+    deaf_linguistic_qa_reviewer_hourly_hkd_min: 550
+    community_verified_sentence_clip_bonus_hkd: 18
+    travel_and_refreshment_allowance_hkd_per_session: 200
+    max_continuous_signing_minutes_before_break: 25
+    mandatory_rest_minutes_per_block: 10
+    payment_terms: "Net-7 business days via FPS or bank transfer; zero unpaid 'exposure' captures."
+    governance_principle: "Nothing About Us Without Us — Hong Kong Deaf signers co-own prompt curation and final QA."
+  linguistic_review_checklist:
+    - id: "hksl_authenticity_not_signed_chinese"
+      description: "Confirm authentic HKSL word order (Time-Topic-Comment, Figure-Ground, clause-final negation/WH) rather than word-for-word Signed Cantonese."
+      required: true
+    - id: "sze2022_nmm_negation_authenticity"
+      description: "Verify authentic HKSL Sze (2022) non-manual markers: subtle backward head tilt + brow tension for manual negation; NEVER force Western ASL headshake on pure manual negation."
+      required: true
+    - id: "four_way_negation_modality_contrast"
+      description: "Verify clean manual + NMM separation across 冇 (NEGATED), 仲未 (NOT_YET), 唔准/唔可以 (PROHIBITED), and 唔使/不需要 (NOT_REQUIRED)."
+      required: true
+    - id: "hksl_numeral_and_hkd_currency_accuracy"
+      description: "Verify HKSL one-hand/two-hand numerals (0-9, 10 crossed-index, 100, 1000, 10000), dosage units, dates, and HKD currency signs."
+      required: true
+    - id: "spatial_locus_injectivity"
+      description: "Verify multi-referent spatial loci (L1/R1/L2/R2) remain consistent across clauses and agreeing/directional verbs sweep cleanly actor -> recipient."
+      required: true
+    - id: "handshape_visibility_and_retake_trigger"
+      description: "Flag any blurred fingerspelling, chin/chest hand occlusion, or cut-off wrists for immediate studio retake before leaving the set."
+      required: true

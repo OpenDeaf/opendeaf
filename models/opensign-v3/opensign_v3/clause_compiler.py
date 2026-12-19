@@ -54,7 +54,7 @@ NON_NEGATIVE_IDIOMS: tuple[str, ...] = (
 
 # These are source-side operators, not translations into individual HKSL signs.
 _MODAL_CLASS = {
-    **dict.fromkeys(("唔使", "不用", "不必", "無須", "无须", "毋須", "無需", "无需", "無需要", "无需要", "唔需要", "不需要"), "neg_modal"),
+    **dict.fromkeys(("唔使", "唔駛", "不用", "不必", "無須", "无须", "毋須", "無需", "无需", "無需要", "无需要", "唔需要", "不需要"), "neg_modal"),
     **dict.fromkeys(("唔好", "不要", "禁止", "嚴禁", "严禁", "切勿", "唔准", "不准", "唔可以", "不可以", "不可", "別", "别"), "prohibitive"),
 }
 
@@ -90,6 +90,7 @@ PROTECTED_CANTONESE_COMPOUNDS: dict[str, tuple[str, ...]] = {
     "有冇": ("有沒有",),
     "如果": ("如果",),
     "只要": ("如果",),
+    "除非": ("除非",),
     "雖然": ("雖然",),
     "但係": ("但是",),
     "但是": ("但是",),
@@ -178,8 +179,6 @@ PROTECTED_CANTONESE_COMPOUNDS: dict[str, tuple[str, ...]] = {
     "地鐵站": ("港鐵",),
     "出口": ("出",),
     "緊急求助熱線": ("急", "幫助", "電話"),
-    "醫療券": ("醫療券",),
-    "預算案": ("預算案",),
     "強制檢測": ("必須", "檢查"),
     "星期一": ("星期一",),
     "星期二": ("星期二",),
@@ -223,6 +222,7 @@ PROTECTED_CANTONESE_COMPOUNDS: dict[str, tuple[str, ...]] = {
     "可以": ("可以",),
     "點解": ("點解",),
     "今日": ("今日",),
+    "午飯": ("午餐",),
     "聽日": ("聽日",),
     "昨天": ("昨天",),
     "尋日": ("昨天",),
@@ -248,12 +248,25 @@ PROTECTED_CANTONESE_COMPOUNDS: dict[str, tuple[str, ...]] = {
 }
 
 # Punctuation & Cantonese discourse boundary markers that start a NEW independent clause
-_PUNCT_BOUNDARY_RE = re.compile(r"[。！？!?；;，,、…\n]+|(?<!\d)\.|\.(?!\d)")
+# Protect decimal points (3.5) and thousands-grouped commas (12,500 / 250,000) from clause splitting.
+_PUNCT_BOUNDARY_RE = re.compile(
+    r"[。！？!?；;，、…\n]+|(?<!\d)\.|\.(?!\d)|(?<!\d),|,(?!\d{3}(?!\d))"
+)
 _CANTONESE_CLAUSE_STARTERS: tuple[str, ...] = (
-    "只要", "就可以", "但係", "但是", "所以", "因為", "叫我哋", "留返",
+    "只要", "除非", "就可以", "但係", "但是", "所以", "因為", "叫我哋", "留返",
     "記住", "係咪", "市民請", "請前往", "前面", "而家", "即刻",
     "就唔好", "喺屋企", "大概", "好容易", "兩碗", "我俾", "你找返",
     "叫白車", "同埋",
+)
+# Unpunctuated Cantonese modal imperatives that start a new clause when appearing mid-utterance
+# (e.g. "我今日仲未食午飯唔使等我" -> "我今日仲未食午飯" + "唔使等我"), guarded against splitting
+# double negation ("我唔係唔好" / "並非不需要") or prefixed forms ("就唔好" / "千祈唔好").
+_CANTONESE_MODAL_CLAUSE_STARTERS: tuple[str, ...] = (
+    "千祈唔好", "唔可以", "請勿", "唔使", "唔駛", "不用", "無須", "無需", "不必", "唔准", "唔好",
+)
+_NO_SPLIT_BEFORE_MODAL: tuple[str, ...] = (
+    "就", "係", "是", "並非", "并非", "都", "仲", "好", "真係", "千祈", "唔係", "不是",
+    "亦", "又", "定", "或", "或者", "同", "同埋", "及", "與", "而", "但",
 )
 
 # Standalone Cantonese filler particles stripped ONLY outside multi-char compounds
@@ -270,10 +283,13 @@ _NON_OPERATOR_WORD_RE = re.compile(
     "|".join(re.escape(word) for word in sorted(NON_NEGATIVE_IDIOMS, key=len, reverse=True))
     + "|" + _A_NOT_A_RE.pattern
 )
-_NEG_LEX_RE = re.compile(_MODAL_PATTERN + r"|唔係|唔會|唔得|唔知|唔識|唔明|唔|冇|沒有|没有|未|不是|不會|不")
+_NEG_LEX_RE = re.compile(_MODAL_PATTERN + r"|並非|并非|唔係|唔會|唔得|唔知|唔識|唔明|唔|冇|沒有|没有|未|不是|不會|不")
 _WH_RE = re.compile(r"點解|為什麼|點樣|怎樣|邊個|誰|邊度|哪裡|幾時|何時|幾點|幾多|多少|乜嘢|咩|什麼|甚麼")
-_POLAR_RE = re.compile(r"[?？]$|未[呀啊呢啦]?$|嗎$|嘛$|係咪|係唔係|有冇|有沒有")
-_COND_RE = re.compile(r"^(?:如果|只要|假如|假若|若果|萬一)")
+_POLAR_RE = re.compile(r"[?？]$|嗎$|嘛$|係咪|係唔係|有冇|有沒有")
+_COND_RE = re.compile(r"^(?:如果|只要|假如|假若|若果|萬一|除非)")
+_DECLARATIVE_MEI_PREFIXES: frozenset[str] = frozenset("仲還还仍尚暫暂從从並并絕绝都重")
+_CLAUSE_FINAL_MEI_RE = re.compile(r"未([呀啊呢啦嗎吗]?)(?=$|[?？!！。，,\s])")
+_COORD_NEG_LINK_RE = re.compile(r"[又亦或同埋並且而且及與]")
 _TIME_WORDS: tuple[str, ...] = (
     "以前", "尋日", "琴日", "昨天", "尋晚", "琴晚", "今朝", "今日", "今天", "今晚",
     "而家", "宜家", "依家", "現在", "一陣", "聽朝", "聽日", "明天", "聽晚",
@@ -281,6 +297,7 @@ _TIME_WORDS: tuple[str, ...] = (
 )
 _HIGH_STAKES_RE = re.compile(
     r"毫克|mg|過敏|手術|同意書|急症室|白車|救護車|流血|頭暈|跌親|心口痛|高燒|"
+    r"藥|药|劑量|處方|"
     r"八號|烈風|暴風|黑雨|黑色暴雨|停課|停水|疏散|庇護中心|緊急|求助|999|九九九|覆診|瑪麗醫院"
 )
 
@@ -301,6 +318,7 @@ class SourceClauseLedger:
     quantities: tuple[QuantityObligation, ...]
     time_anchors: tuple[str, ...]
     is_high_stakes: bool
+    is_double_negation: bool = False
 
 
 @dataclass(frozen=True)
@@ -363,7 +381,50 @@ class CompiledUtterance:
     grammar_meta: dict[str, Any] = field(default_factory=dict)
 
 
-def _source_words(text: str) -> tuple[str, ModalBoundaries]:
+def _is_interrogative_final_mei(
+    s: str,
+    m: re.Match[str],
+    *,
+    has_question_punct: bool = False,
+) -> bool:
+    """True ONLY when clause-final `未` is a polar completion question ("have you V-ed yet?").
+
+    Declarative `仲未。` / `還未` / `仍未` / `尚未` / standalone `未。` MUST return False
+    so they are never stripped into false affirmatives.
+    """
+    if m.start() > 0 and s[m.start() - 1] in _DECLARATIVE_MEI_PREFIXES:
+        return False
+    prefix = s[:m.start()].strip()
+    if not prefix:
+        return False
+    after = s[m.end():m.end() + 1]
+    if after in ("。", "！", "!"):
+        return False
+    particle = m.group(1)
+    if particle:
+        return True
+    if has_question_punct or after in ("?", "？"):
+        return True
+    if any(marker in prefix for marker in ("咗", "了", "完", "好")):
+        return True
+    return False
+
+
+def _mask_interrogative_final_mei(s: str, *, has_question_punct: bool = False) -> tuple[str, bool]:
+    """Mask interrogative clause-final `未[呀啊呢啦]?` spans; return (masked_str, matched_polar_mei)."""
+    matched_polar = False
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal matched_polar
+        if _is_interrogative_final_mei(s, m, has_question_punct=has_question_punct):
+            matched_polar = True
+            return " " * len(m[0])
+        return m[0]
+
+    return _CLAUSE_FINAL_MEI_RE.sub(_repl, s), matched_polar
+
+
+def _source_words(text: str, *, has_question_punct: bool = False) -> tuple[str, ModalBoundaries]:
     """Use identical source spans for operator detection and sign lookup."""
     idioms = tuple(m.span() for m in _NON_OPERATOR_WORD_RE.finditer(text))
     chars = list(text)
@@ -372,13 +433,14 @@ def _source_words(text: str) -> tuple[str, ModalBoundaries]:
     boundaries = modal_boundaries("".join(chars))
     for a, b in boundaries.lexical:
         chars[a:b] = " " * (b - a)
-    # Clause-final 未呀/未？ is a polar completion question ("have you yet?"), not declarative negation
-    masked = re.sub(r"未[呀啊呢啦]?(?=$|[?？!！。，,\s])", lambda m: " " * len(m[0]), "".join(chars))
+    # Only mask clause-final 未 when genuine polar completion question context holds
+    # (e.g. `你食咗飯未呀？`, `食咗飯未`), NEVER declarative `仲未。` / `還未` / `尚未`.
+    masked, _ = _mask_interrogative_final_mei("".join(chars), has_question_punct=has_question_punct)
     return masked, ModalBoundaries(idioms + boundaries.lexical, boundaries.unresolved)
 
 
-def clean_non_negative_idioms(text: str) -> str:
-    return _source_words(text)[0]
+def clean_non_negative_idioms(text: str, *, has_question_punct: bool = False) -> str:
+    return _source_words(text, has_question_punct=has_question_punct)[0]
 
 
 def modal_classes(negation_ops: Sequence[str]) -> tuple[str, ...]:
@@ -414,21 +476,31 @@ def split_cantonese_clauses(text: str) -> list[tuple[int, int, str]]:
         lead = text[pos:].find(tail)
         coarse.append((pos + lead, pos + lead + len(tail), tail))
 
-    # Pass 2: Discourse boundary splitting inside long unpunctuated runs
+    # Pass 2: Discourse & unpunctuated modal-clause boundary splitting
     refined: list[tuple[int, int, str]] = []
     for c_start, c_end, seg in coarse:
-        if len(seg) <= 10:
+        if len(seg) < 6:
             refined.append((c_start, c_end, seg))
             continue
         cut_points: list[int] = [0]
         i = 3  # Never split inside the first 3 chars of a clause
         while i < len(seg) - 2:
             matched_starter = None
-            for starter in _CANTONESE_CLAUSE_STARTERS:
-                if seg.startswith(starter, i):
-                    matched_starter = starter
-                    break
-            if matched_starter is not None and (i - cut_points[-1]) >= 4:
+            min_gap = 4
+            if len(seg) > 10:
+                for starter in _CANTONESE_CLAUSE_STARTERS:
+                    if seg.startswith(starter, i):
+                        matched_starter = starter
+                        break
+            if matched_starter is None:
+                prefix = seg[:i]
+                if not prefix.endswith(_NO_SPLIT_BEFORE_MODAL):
+                    for m_starter in _CANTONESE_MODAL_CLAUSE_STARTERS:
+                        if seg.startswith(m_starter, i) and i + len(m_starter) < len(seg):
+                            matched_starter = m_starter
+                            min_gap = 3
+                            break
+            if matched_starter is not None and (i - cut_points[-1]) >= min_gap:
                 cut_points.append(i)
                 i += len(matched_starter)
             else:
@@ -452,17 +524,46 @@ def build_source_ledger(
     clauses = split_cantonese_clauses(text)
     ledgers: list[SourceClauseLedger] = []
     for idx, (c_start, c_end, c_text) in enumerate(clauses):
-        masked, boundaries = _source_words(c_text)
-        neg_matches = tuple(m.group() for m in _NEG_LEX_RE.finditer(masked)
-                            if m.start() not in boundaries.unresolved)
+        next_start = clauses[idx + 1][0] if idx + 1 < len(clauses) else len(text)
+        trailing_punct = text[c_end:next_start]
+        has_q_punct = ("?" in trailing_punct or "？" in trailing_punct)
+        masked, boundaries = _source_words(c_text, has_question_punct=has_q_punct)
+        _, has_polar_mei = _mask_interrogative_final_mei(c_text, has_question_punct=has_q_punct)
+        neg_match_objs = [
+            m for m in _NEG_LEX_RE.finditer(masked)
+            if m.start() not in boundaries.unresolved
+        ]
+        neg_matches = tuple(m.group() for m in neg_match_objs)
         modalities = modal_classes(neg_matches)
         is_prohibitive = "prohibitive" in modalities
+        is_hs = bool(_HIGH_STAKES_RE.search(c_text))
+        is_double_neg = False
 
         if boundaries.unresolved:
             polarity: Polarity = "unresolved"
             is_prohibitive = False
         elif "neg_modal" in modalities and not is_prohibitive:
             polarity = "neg_modal"
+        elif not modalities and len(neg_match_objs) >= 2:
+            # Distinguish coordinated negation (唔食又唔飲) from nested double non-modal
+            # negation (唔係唔食藥, 並非沒有資格). Never collapse double negation to single negative!
+            between = c_text[neg_match_objs[0].end():neg_match_objs[1].start()]
+            is_coordinated = bool(_COORD_NEG_LINK_RE.search(between))
+            if is_coordinated:
+                polarity = "negative"
+            elif len(neg_match_objs) == 2:
+                is_double_neg = True
+                if is_hs:
+                    polarity = "unresolved"
+                else:
+                    # Check there is non-negator semantic content remaining after stripping double neg
+                    residual = c_text
+                    for m_neg in reversed(neg_match_objs):
+                        residual = residual[:m_neg.start()] + residual[m_neg.end():]
+                    polarity = "affirmative" if residual.strip() else "unresolved"
+            else:
+                # >=3 nested non-modal negations in a single clause: fail-closed unresolved
+                polarity = "unresolved"
         elif neg_matches:
             polarity = "negative"
         else:
@@ -470,7 +571,7 @@ def build_source_ledger(
 
         if _WH_RE.search(c_text):
             qtype: QuestionType = "wh"
-        elif _A_NOT_A_RE.search(c_text) or _POLAR_RE.search(c_text):
+        elif _A_NOT_A_RE.search(c_text) or _POLAR_RE.search(c_text) or has_polar_mei or has_q_punct:
             qtype = "polar"
         else:
             qtype = "none"
@@ -478,7 +579,6 @@ def build_source_ledger(
         is_cond = bool(_COND_RE.search(c_text))
         quantities = tuple(extract_numeral_obligations(c_text, two_digit_style=two_digit_style))
         time_anchors = tuple(tw for tw in _TIME_WORDS if tw in c_text)
-        is_hs = bool(_HIGH_STAKES_RE.search(c_text))
 
         ledgers.append(SourceClauseLedger(
             clause_index=idx,
@@ -493,6 +593,7 @@ def build_source_ledger(
             quantities=quantities,
             time_anchors=time_anchors,
             is_high_stakes=is_hs,
+            is_double_negation=is_double_neg,
         ))
     return ledgers
 
@@ -502,7 +603,7 @@ _HKSL_TIME_GLOSSES: frozenset[str] = frozenset({
     "星期二", "星期三", "星期四", "星期五", "星期六", "星期日",
 })
 _HKSL_NEG_GLOSSES: frozenset[str] = frozenset(_MODAL_CLASS) | frozenset({
-    "不", "唔", "唔要", "唔得", "唔係", "不是", "沒有", "冇", "不會", "不知道", "尚未", "唔明", "不明白",
+    "不", "唔", "唔要", "唔得", "唔係", "不是", "並非", "并非", "沒有", "冇", "不會", "不知道", "尚未", "唔明", "不明白",
 })
 _HKSL_WH_GLOSSES: frozenset[str] = frozenset({
     "點解", "為什麼", "點樣", "怎樣", "誰", "邊度", "哪裡", "何時", "幾點", "什麼", "甚麼", "多少",
@@ -577,9 +678,10 @@ def compile_hksl_utterance(
         if hit is not None and _MODAL_CLASS.get(hit[0]) != modal:
             # A bank alias such as 唔好 → 不好 may describe quality, not prohibition.
             hit = None
-        # Fallback for 百 -> 一百 when standalone 百 isn't in bank
+        # Never alias place-value "百" -> atomic "一百" (corrupts 123/200/500!).
+        # Only allow an explicit place-value unit sign "百_UNIT" if present in the bank.
         if hit is None and gloss == "百" and bank is not None:
-            hit = bank._lookup_key("一百")
+            hit = bank._lookup_key("百_UNIT")
         if hit is not None:
             mkey, entry = hit
             return CompiledToken(
@@ -659,12 +761,15 @@ def compile_hksl_utterance(
         }
         # Keep source operators intact even if a longer bank label spans the boundary,
         # or if the bank has only a prohibitive sign for an optional instruction.
-        masked, boundaries = _source_words(c_text)
+        next_start = ledgers[ledger.clause_index + 1].char_start if ledger.clause_index + 1 < len(ledgers) else len(text)
+        trailing_punct = text[ledger.char_end:next_start]
+        has_q_punct = ("?" in trailing_punct or "？" in trailing_punct)
+        masked, boundaries = _source_words(c_text, has_question_punct=has_q_punct)
         lexical_words = dict(boundaries.lexical)
         word_interiors = {j for a, b in lexical_words.items() for j in range(a + 1, b)}
         operator_spans = {
             m.start(): m for m in _NEG_LEX_RE.finditer(masked)
-            if m.group() in _MODAL_CLASS or m.end() in lexical_words
+            if m.group() in _MODAL_CLASS or m.end() in lexical_words or ledger.is_double_negation
         }
 
         raw_tokens: list[CompiledToken] = []
@@ -691,8 +796,24 @@ def compile_hksl_utterance(
             if i in qty_by_start:
                 flush_oov()
                 q = qty_by_start[i]
-                for g in q.glosses:
-                    raw_tokens.append(resolve_single_gloss(q.surface if len(q.glosses) == 1 else g, g, "numeral"))
+                # Keep atomic "一百" strictly for exact value 100 when the bank has atomic "一百"
+                # and no standalone place-value "百"/"百_UNIT". Compound numerals (123, 200, 500)
+                # MUST use place-value "百" / "百_UNIT" and NEVER alias to "一百".
+                use_atomic_100 = (
+                    q.kind in ("cardinal", "currency")
+                    and q.value == 100
+                    and len(q.glosses) >= 2
+                    and q.glosses[:2] == ("一", "百")
+                    and bank is not None
+                    and bank._lookup_key("一百") is not None
+                )
+                if use_atomic_100:
+                    raw_tokens.append(resolve_single_gloss("一百", "一百", "numeral"))
+                    for g in q.glosses[2:]:
+                        raw_tokens.append(resolve_single_gloss(g, g, "numeral"))
+                else:
+                    for g in q.glosses:
+                        raw_tokens.append(resolve_single_gloss(q.surface if len(q.glosses) == 1 else g, g, "numeral"))
                 i = q.char_end
                 continue
 
@@ -915,9 +1036,20 @@ def verify_compiled_utterance(
         prev_end = c.ledger.char_end
 
     # 3. Match each entire quantity once. In particular, one 九 cannot certify 999.
+    # Keep atomic "一百" distinct from place-value "百" / "百_UNIT":
+    #   - "百_UNIT" normalizes to place-value "百"
+    #   - atomic "一百" expands to ("一", "百"), so ("一百",) matches 100 ONLY, while
+    #     corrupted ("二", "一百") -> ("二", "一", "百") or ("一", "一百", "二", "十", "三") FAILS!
     for c in clauses:
-        available = [t.matched_key or t.gloss for t in c.tokens]
-        available = ["百" if key == "一百" else key for key in available]
+        available: list[str] = []
+        for t in c.tokens:
+            key = t.matched_key or t.gloss
+            if key == "百_UNIT":
+                available.append("百")
+            elif key == "一百":
+                available.extend(("一", "百"))
+            else:
+                available.append(key)
         # Longer quantities get first choice of matching positions; independent quantities
         # may change order, but the digits and units inside each one must stay together.
         for q in sorted(c.ledger.quantities, key=lambda item: len(item.glosses), reverse=True):
@@ -938,7 +1070,7 @@ def verify_compiled_utterance(
                 remaining_source[q.char_start:q.char_end] = [" "] * (q.char_end - q.char_start)
             literal_text = "".join(remaining_source)
             for i, key in enumerate(available):
-                if (key in ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "百", "千", "萬")
+                if (key in ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "百", "千", "萬", "億")
                         and (i > 0 and not available[i - 1] or i + 1 < len(available) and not available[i + 1])
                         and key not in literal_text):
                     qty_ok = False

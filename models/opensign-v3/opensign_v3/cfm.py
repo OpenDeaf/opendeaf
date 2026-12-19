@@ -33,9 +33,10 @@ Phase 1C v5.0 upgrades (100% backward-compatible with legacy v2.1 checkpoints):
 
 from __future__ import annotations
 
+import copy
 import math
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field, fields
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any, Literal
 
 import torch
@@ -49,10 +50,13 @@ from .losses import (
     _masked_mean,
     _normalize_bone_mask,
     _normalize_face_mask,
+    rotation_geodesic_loss,
 )
 from .rig import (
     FRAME_FLAT_DIM,
     GAZE_ARKIT_INDICES,
+    HEAD_IDX,
+    NECK_IDX,
     NUM_BONES,
     NUM_FACE_CHANNELS,
     TONGUE_ARKIT_INDEX,
@@ -86,6 +90,310 @@ _CENSOR_NAME_TO_CODE: dict[str, int] = {
     "lower_bound_ge": CENSOR_LOWER_GE,
     "interior_uninformative": CENSOR_INTERIOR_UNINFORMATIVE,
 }
+
+# Pillar A: Native Qwen3.5-4B + r30m17 semantic status, HKSL NMM & 128D discourse_state schema
+STATUS_TAGS: tuple[str, ...] = (
+    "ASSERTED",
+    "NEGATED",
+    "NOT_YET",
+    "PROHIBITED",
+    "UNSPECIFIED",
+    "NOT_REQUIRED",
+)
+STATUS_CONTROL_TAGS: tuple[str, ...] = tuple(f"[STATUS_{tag}]" for tag in STATUS_TAGS)
+
+HKSL_NMM_FLAG_NAMES: tuple[str, ...] = (
+    "hksl_polar_brow_raise",
+    "hksl_wh_brow_raise_gaze",
+    "hksl_conditional_brow_forward",
+    "hksl_neg_backward_tilt",
+    "hksl_topic_brow_raise",
+)
+HKSL_NMM_CONTROL_TAGS: tuple[str, ...] = (
+    "[HKSL_POLAR_BROW_RAISE]",
+    "[HKSL_WH_BROW_RAISE_GAZE]",
+    "[HKSL_CONDITIONAL_BROW_FORWARD]",
+    "[HKSL_NEG_BACKWARD_TILT]",
+    "[HKSL_TOPIC_BROW_RAISE]",
+)
+PILLAR_A_CONTROLS: tuple[str, ...] = STATUS_CONTROL_TAGS + HKSL_NMM_CONTROL_TAGS
+
+DISCOURSE_LOCUS_SLOTS: tuple[str, ...] = (
+    "NONE",
+    "SIGNER",
+    "ADDRESSEE",
+    "LOC_L",
+    "LOC_R",
+    "LOC_FAR_L",
+    "LOC_FAR_R",
+)
+DISCOURSE_RELATIONS: tuple[str, ...] = (
+    "NONE",
+    "CONTRAST",
+    "CONDITION",
+    "CAUSE",
+    "RESULT",
+    "BEFORE",
+    "SEQUENCE",
+    "PURPOSE",
+)
+
+_NMM_KEY_TO_IDX: dict[str, int] = {}
+for _idx, (_fname, _ctag) in enumerate(zip(HKSL_NMM_FLAG_NAMES, HKSL_NMM_CONTROL_TAGS, strict=True)):
+    _NMM_KEY_TO_IDX[_fname] = _idx
+    _NMM_KEY_TO_IDX[_fname.upper()] = _idx
+    _NMM_KEY_TO_IDX[_ctag] = _idx
+    _NMM_KEY_TO_IDX[_ctag.lower()] = _idx
+
+
+def _resolve_status_index(status: str | int) -> int:
+    if isinstance(status, bool):
+        raise ValueError(f"Invalid status {status!r}")
+    if isinstance(status, int):
+        if not (0 <= status < len(STATUS_TAGS)):
+            raise ValueError(f"Status index out of range [0, {len(STATUS_TAGS) - 1}]: {status}")
+        return status
+    norm = str(status).strip().upper()
+    if norm.startswith("[STATUS_") and norm.endswith("]"):
+        norm = norm[len("[STATUS_") : -1]
+    if norm not in STATUS_TAGS:
+        raise ValueError(f"Unknown status tag {status!r}; expected one of {STATUS_TAGS}")
+    return STATUS_TAGS.index(norm)
+
+
+def encode_status_discourse_vector(
+    status: str | int | None = None,
+    *,
+    status_probs: Sequence[float] | torch.Tensor | None = None,
+    nmm_flags: Mapping[str, float | bool] | Sequence[str | float | bool] | None = None,
+    actor_locus: str = "NONE",
+    recipient_locus: str = "NONE",
+    role_shift_locus: str = "NONE",
+    relation: str = "NONE",
+    discourse_dim: int = 128,
+    dtype: torch.dtype = torch.float32,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Pack Pillar A semantic status, HKSL NMM flags, 7-slot loci & relation into Tensor[128].
+
+    Slot layout:
+      - ``0:6``   : hard 6-way status one-hot (``STATUS_TAGS``)
+      - ``6:12``  : soft 6-way status probabilities in ``[0, 1]``
+      - ``12:17`` : 5 HKSL NMM flags (``HKSL_NMM_FLAG_NAMES``) in ``[0, 1]``
+      - ``17:38`` : actor (``17:24``), recipient (``24:31``), role_shift (``31:38``) 7-slot loci
+      - ``38:46`` : 8-way discourse relation one-hot (``DISCOURSE_RELATIONS``)
+      - ``46:128``: reserved zeros
+    """
+    if discourse_dim < 46:
+        raise ValueError(f"discourse_dim must be >= 46, got {discourse_dim}")
+    vec = torch.zeros(discourse_dim, dtype=torch.float32)
+
+    probs_t: torch.Tensor | None = None
+    if status_probs is not None:
+        probs_t = torch.as_tensor(status_probs, dtype=torch.float32).reshape(-1)
+        if probs_t.numel() != len(STATUS_TAGS):
+            raise ValueError(f"Expected {len(STATUS_TAGS)} status_probs, got {probs_t.numel()}")
+        if not torch.isfinite(probs_t).all():
+            raise ValueError("status_probs must be finite")
+        probs_t = probs_t.clamp(0.0, 1.0)
+        vec[6:12] = probs_t
+
+    if status is not None:
+        s_idx = _resolve_status_index(status)
+        vec[s_idx] = 1.0
+        if probs_t is None:
+            vec[6 + s_idx] = 1.0
+    elif probs_t is not None:
+        s_idx = int(torch.argmax(probs_t).item())
+        vec[s_idx] = 1.0
+
+    if nmm_flags is not None:
+        if isinstance(nmm_flags, Mapping):
+            for k, v in nmm_flags.items():
+                key = str(k).strip()
+                if key not in _NMM_KEY_TO_IDX:
+                    raise ValueError(f"Unknown NMM flag {k!r}")
+                fv = float(v)
+                if not math.isfinite(fv):
+                    raise ValueError(f"Non-finite NMM flag value for {k!r}")
+                vec[12 + _NMM_KEY_TO_IDX[key]] = max(0.0, min(1.0, fv))
+        elif isinstance(nmm_flags, str):
+            key = nmm_flags.strip()
+            if key not in _NMM_KEY_TO_IDX:
+                raise ValueError(f"Unknown NMM flag {nmm_flags!r}")
+            vec[12 + _NMM_KEY_TO_IDX[key]] = 1.0
+        else:
+            items = list(nmm_flags)
+            if items and all(isinstance(x, (bool, int, float)) for x in items):
+                if len(items) != len(HKSL_NMM_FLAG_NAMES):
+                    raise ValueError(
+                        f"Numeric nmm_flags sequence must have length {len(HKSL_NMM_FLAG_NAMES)}, got {len(items)}"
+                    )
+                for idx, val in enumerate(items):
+                    fv = float(val)
+                    if not math.isfinite(fv):
+                        raise ValueError("Non-finite NMM flag value")
+                    vec[12 + idx] = max(0.0, min(1.0, fv))
+            else:
+                for item in items:
+                    key = str(item).strip()
+                    if key not in _NMM_KEY_TO_IDX:
+                        raise ValueError(f"Unknown NMM flag {item!r}")
+                    vec[12 + _NMM_KEY_TO_IDX[key]] = 1.0
+
+    for base_off, slot_name, label in (
+        (17, actor_locus, "actor_locus"),
+        (24, recipient_locus, "recipient_locus"),
+        (31, role_shift_locus, "role_shift_locus"),
+    ):
+        norm_slot = str(slot_name or "NONE").strip().upper()
+        if norm_slot not in DISCOURSE_LOCUS_SLOTS:
+            raise ValueError(f"Unknown {label} {slot_name!r}; expected one of {DISCOURSE_LOCUS_SLOTS}")
+        vec[base_off + DISCOURSE_LOCUS_SLOTS.index(norm_slot)] = 1.0
+
+    norm_rel = str(relation or "NONE").strip().upper()
+    if norm_rel not in DISCOURSE_RELATIONS:
+        raise ValueError(f"Unknown relation {relation!r}; expected one of {DISCOURSE_RELATIONS}")
+    vec[38 + DISCOURSE_RELATIONS.index(norm_rel)] = 1.0
+
+    return vec.to(device=device, dtype=dtype)
+
+
+class DiTLoRALinear(nn.Linear):
+    """Zero-dependency mergeable LoRA wrapper over ``nn.Linear`` (supports ``bias=True``)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = True,
+        *,
+        rank: int = 16,
+        alpha: float = 32.0,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> None:
+        if rank < 1:
+            raise ValueError(f"DiT LoRA rank must be positive, got {rank}")
+        super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
+        self.rank = int(rank)
+        self.alpha = float(alpha)
+        self.scale = self.alpha / float(self.rank)
+        self.weight.requires_grad_(False)
+        if self.bias is not None:
+            self.bias.requires_grad_(False)
+        self.lora_A = nn.Parameter(
+            torch.empty((self.rank, in_features), device=self.weight.device, dtype=torch.float32)
+        )
+        self.lora_B = nn.Parameter(
+            torch.zeros((out_features, self.rank), device=self.weight.device, dtype=torch.float32)
+        )
+        self.reset_lora_parameters()
+
+    @torch.no_grad()
+    def reset_lora_parameters(self) -> None:
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
+        self.lora_B.zero_()
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        *,
+        rank: int = 16,
+        alpha: float = 32.0,
+    ) -> "DiTLoRALinear":
+        if isinstance(linear, cls):
+            if linear.rank != int(rank) or abs(linear.alpha - float(alpha)) > 1e-6:
+                raise ValueError(
+                    f"Existing DiTLoRALinear has rank={linear.rank}, alpha={linear.alpha} "
+                    f"(requested rank={rank}, alpha={alpha})"
+                )
+            return linear
+        if not isinstance(linear, nn.Linear):
+            raise TypeError(f"Expected nn.Linear, got {type(linear).__name__}")
+        wrapped = cls(
+            linear.in_features,
+            linear.out_features,
+            bias=linear.bias is not None,
+            rank=rank,
+            alpha=alpha,
+            device=linear.weight.device,
+            dtype=linear.weight.dtype,
+        )
+        with torch.no_grad():
+            wrapped.weight.copy_(linear.weight)
+            if linear.bias is not None and wrapped.bias is not None:
+                wrapped.bias.copy_(linear.bias)
+        return wrapped
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        base_out = F.linear(input, self.weight, self.bias)
+        delta = F.linear(F.linear(input.float(), self.lora_A.float()), self.lora_B.float())
+        return base_out + (self.scale * delta).to(base_out.dtype)
+
+    @torch.no_grad()
+    def merge_and_unload(self) -> nn.Linear:
+        """Fold ``scale * (lora_B @ lora_A)`` into a plain ``nn.Linear`` preserving exact weights."""
+        merged = nn.Linear(
+            self.in_features,
+            self.out_features,
+            bias=self.bias is not None,
+            device=self.weight.device,
+            dtype=self.weight.dtype,
+        )
+        delta = self.scale * (self.lora_B.float() @ self.lora_A.float())
+        merged.weight.copy_((self.weight.float() + delta).to(self.weight.dtype))
+        if self.bias is not None and merged.bias is not None:
+            merged.bias.copy_(self.bias)
+        return merged
+
+
+def attach_dit_lora(model: nn.Module, rank: int = 16, alpha: float = 32.0) -> nn.Module:
+    """Attach mergeable :class:`DiTLoRALinear` to ``blocks[*].{self_qkv,self_proj,fc1,fc2,adaLN_modulation.1}``."""
+    raw = getattr(model, "_orig_mod", model)
+    if not hasattr(raw, "blocks"):
+        raise ValueError("Expected ChunkFlowMatchingHead with .blocks")
+    for blk in raw.blocks:
+        for attr in ("self_qkv", "self_proj", "fc1", "fc2"):
+            setattr(blk, attr, DiTLoRALinear.from_linear(getattr(blk, attr), rank=rank, alpha=alpha))
+        blk.adaLN_modulation[1] = DiTLoRALinear.from_linear(blk.adaLN_modulation[1], rank=rank, alpha=alpha)
+    return model
+
+
+def has_dit_lora(model: nn.Module) -> bool:
+    """Return True if ``model`` currently contains any unmerged :class:`DiTLoRALinear` layers."""
+    raw = getattr(model, "_orig_mod", model)
+    return any(isinstance(m, DiTLoRALinear) for m in raw.modules())
+
+
+@torch.no_grad()
+def merge_dit_lora(model: nn.Module, *, inplace: bool = True) -> nn.Module:
+    """Merge all :class:`DiTLoRALinear` layers back into plain ``nn.Linear`` (exact 177/181-tensor schema)."""
+    target = model if inplace else copy.deepcopy(getattr(model, "_orig_mod", model))
+    raw = getattr(target, "_orig_mod", target)
+    for parent in raw.modules():
+        for name, child in list(parent.named_children()):
+            if isinstance(child, DiTLoRALinear):
+                merged = child.merge_and_unload()
+                if isinstance(parent, (nn.Sequential, nn.ModuleList)):
+                    parent[int(name)] = merged
+                else:
+                    setattr(parent, name, merged)
+    return target
+
+
+@torch.no_grad()
+def init_discourse_zero(model: nn.Module) -> nn.Module:
+    """Zero ``discourse_proj[2].weight`` for exact 0-drift activation of 128D ``discourse_state``."""
+    raw = getattr(model, "_orig_mod", model)
+    if not hasattr(raw, "discourse_proj"):
+        raise ValueError("Expected ChunkFlowMatchingHead with .discourse_proj")
+    out_layer = raw.discourse_proj[2]
+    out_layer.weight.zero_()
+    if getattr(out_layer, "bias", None) is not None:
+        out_layer.bias.zero_()
+    return model
 
 
 @dataclass
@@ -123,7 +431,7 @@ class CFMConfig:
     window_frames: int | None = None
     latent_layout: Literal["4group", "6group"] = "4group"
     latent_6group_dims: tuple[int, int, int, int, int, int] = (32, 32, 32, 12, 3, 1)
-    # Wave 3 Shortcut Distillation settings (ICLR 2025 Shortcut Models + Council 2 §6)
+    # Shortcut Flow Matching distillation settings (Frans et al., ICLR 2025 Shortcut Models)
     use_shortcut_step_embed: bool = False
     shortcut_distilled_cfg: bool = False
     shortcut_default_steps: int | None = None
@@ -854,9 +1162,12 @@ def sample_flow_forcing_schedule(
 def compute_anchored_shortcut_loss(
     student_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     teacher_cfg_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-    x_t: torch.Tensor,
-    t: torch.Tensor,
+    x_t: torch.Tensor | None = None,
+    t: torch.Tensor | None = None,
     *,
+    z0: torch.Tensor | None = None,
+    z1: torch.Tensor | None = None,
+    target_student_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     anchor_step: float = 1.0 / 16.0,
     bootstrap_steps: tuple[float, ...] = (1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0),
     anchor_weight: float = 1.0,
@@ -866,51 +1177,117 @@ def compute_anchored_shortcut_loss(
 ) -> dict[str, torch.Tensor]:
     """Clash 1: CFG-distilled anchored shortcut flow matching loss.
 
+    When endpoints ``(z0, z1)`` are supplied, constructs separate linear-path states
+    ``x_anc = (1 - t_anc) * z0 + t_anc * z1`` and ``x_boot = (1 - t_boot) * z0 + t_boot * z1``
+    matched to each announced timestep, while preserving pure initial noise ``z0`` in any
+    unobserved dimensions (``mask <= 0``), including through ``x_mid``. Legacy single-state
+    ``x_t`` remains accepted for API compatibility when ``z0`` and ``z1`` are omitted.
+
     - **Anchor loss** (``h = 1/16``): distills frozen CFG teacher velocity
-      ``v_cfg(x_t, t)`` at ``t <= 1 - h``.
-    - **Self-consistency bootstrap loss** (``h in {1/8, 1/4, 1/2}``): matches
-      ``student(x_t, t, h)`` against the mean of two detached ``h/2`` velocities
-      ``0.5 * (v_1 + v_2)`` with strict ``t + h <= 1.0`` enforcement.
+      ``v_cfg(x_anc, t_anc)`` at ``t_anc <= 1 - h``.
+    - **Self-consistency bootstrap loss** (``h in bootstrap_steps``): matches
+      ``student(x_boot, t_boot, h)`` against the mean of two detached ``h/2`` velocities
+      ``0.5 * (v_1 + v_2)`` (evaluated with ``target_student_fn`` when given, else
+      ``student_fn``) with strict ``t_boot + h <= 1.0`` enforcement.
     """
-    with _autocast_disabled(x_t):
-        B = x_t.shape[0]
-        device = x_t.device
+    if t is None:
+        raise ValueError("t must be provided")
+    if (z0 is None) != (z1 is None):
+        raise ValueError("z0 and z1 must either both be provided or both be None")
+    use_endpoints = z0 is not None and z1 is not None
+    if use_endpoints:
+        assert z0 is not None and z1 is not None
+        if x_t is not None:
+            raise ValueError("Provide either (z0, z1) endpoints or legacy x_t, not both")
+        if z0.shape != z1.shape:
+            raise ValueError(f"z0 and z1 must have identical shapes, got {tuple(z0.shape)} vs {tuple(z1.shape)}")
+        ref = z0
+    else:
+        if x_t is None:
+            raise ValueError("Either (z0, z1) endpoints or x_t must be provided")
+        ref = x_t
+    if not (0.0 <= float(anchor_step) <= 1.0):
+        raise ValueError(f"anchor_step must lie in [0, 1], got {anchor_step}")
+    if len(bootstrap_steps) == 0 or any(not (0.0 < float(h) <= 1.0) for h in bootstrap_steps):
+        raise ValueError(f"bootstrap_steps must be non-empty with values in (0, 1], got {bootstrap_steps}")
+
+    with _autocast_disabled(ref):
+        B = ref.shape[0]
+        device = ref.device
+        in_dtype = ref.dtype
+        view_shape = (B, *([1] * (ref.ndim - 1)))
         tf = t.reshape(B).to(device=device, dtype=torch.float32)
 
-        # 1. Anchor term at h = 1/16, enforcing t + h <= 1.0
+        m_eff: torch.Tensor | None = None
+        active: torch.Tensor | None = None
+        if mask is not None:
+            m = mask.to(device=device, dtype=torch.float32)
+            if not torch.isfinite(m).all() or (m < 0.0).any():
+                raise ValueError("mask must be finite and non-negative")
+            while m.ndim < ref.ndim:
+                m = m.unsqueeze(-1)
+            m = m.expand_as(ref)
+            active = m > 0.0
+            m_eff = torch.where(active, m, torch.zeros_like(m))
+
+        z0_f: torch.Tensor | None = None
+        z1_obs: torch.Tensor | None = None
+        if use_endpoints:
+            assert z0 is not None and z1 is not None
+            z0_f = z0.to(device=device, dtype=torch.float32)
+            z1_f = z1.to(device=device, dtype=torch.float32)
+            z1_obs = torch.where(active, z1_f, torch.zeros_like(z1_f)) if active is not None else z1_f
+
+        def _interp_state(t_vec: torch.Tensor) -> torch.Tensor:
+            if not use_endpoints:
+                assert x_t is not None
+                return x_t
+            assert z0_f is not None and z1_obs is not None
+            tv = t_vec.view(view_shape)
+            blended = (1.0 - tv) * z0_f + tv * z1_obs
+            state_f = torch.where(active, blended, z0_f) if active is not None else blended
+            return state_f.to(in_dtype)
+
+        # 1. Anchor term at h = anchor_step, enforcing t_anc + h <= 1.0 with matched x_anc
         h_anc = torch.full((B,), float(anchor_step), device=device, dtype=torch.float32)
         t_anc = tf.clamp(0.0, 1.0 - float(anchor_step))
+        x_anc = _interp_state(t_anc)
         with torch.no_grad():
-            v_teacher = teacher_cfg_fn(x_t, t_anc).detach().float()
-        v_student_anc = student_fn(x_t, t_anc, h_anc).float()
-        anc_sq = (v_student_anc - v_teacher).square()
+            v_teacher = teacher_cfg_fn(x_anc, t_anc).detach().float()
+        v_student_anc = student_fn(x_anc, t_anc, h_anc).float()
 
-        # 2. Bootstrap self-consistency at h in {1/8, 1/4, 1/2}, strictly t + h <= 1.0
+        # 2. Bootstrap self-consistency at h in bootstrap_steps, strictly t_boot + h <= 1.0 with matched x_boot
         step_choices = torch.tensor(bootstrap_steps, device=device, dtype=torch.float32)
         pick = torch.randint(0, len(bootstrap_steps), (B,), device=device, generator=generator)
         h_boot = step_choices[pick]  # [B]
-        # Rescale/clamp t into [0, 1 - h_boot] so t + h_boot <= 1.0 strictly
-        t_boot = (tf * (1.0 - h_boot)).clamp(min=0.0)
+        # Rescale/clamp t into [0, 1 - h_boot] so t_boot + h_boot <= 1.0 strictly
+        t_boot = (tf.clamp(0.0, 1.0) * (1.0 - h_boot)).clamp(min=0.0)
+        x_boot = _interp_state(t_boot)
         h_half = 0.5 * h_boot
+        boot_target_fn = student_fn if target_student_fn is None else target_student_fn
         with torch.no_grad():
-            v1 = student_fn(x_t, t_boot, h_half).detach().float()
-            x_mid = x_t.float() + h_half.view(B, *([1] * (x_t.ndim - 1))) * v1
-            v2 = student_fn(x_mid.to(x_t.dtype), t_boot + h_half, h_half).detach().float()
+            v1 = boot_target_fn(x_boot, t_boot, h_half).detach().float()
+            x_mid_f = x_boot.float() + h_half.view(view_shape) * v1
+            if active is not None:
+                unobs_state = z0_f if use_endpoints else x_boot.float()
+                assert unobs_state is not None
+                x_mid_f = torch.where(active, x_mid_f, unobs_state)
+            v2 = boot_target_fn(x_mid_f.to(in_dtype), t_boot + h_half, h_half).detach().float()
             v_target_boot = 0.5 * (v1 + v2)
-        v_student_boot = student_fn(x_t, t_boot, h_boot).float()
-        boot_sq = (v_student_boot - v_target_boot).square()
+        v_student_boot = student_fn(x_boot, t_boot, h_boot).float()
 
-        if mask is not None:
-            m = mask.to(device=device, dtype=torch.float32)
-            while m.ndim < anc_sq.ndim:
-                m = m.unsqueeze(-1)
-            m = m.expand_as(anc_sq)
-            denom = m.sum().clamp(min=1.0)
-            anc_loss = (anc_sq * m).sum() / denom
-            boot_loss = (boot_sq * m).sum() / denom
+        if active is not None and m_eff is not None:
+            zeros = torch.zeros_like(v_student_anc)
+            v_teacher_obs = torch.where(active, v_teacher, zeros)
+            v_target_boot_obs = torch.where(active, v_target_boot, zeros)
+            anc_diff = torch.where(active, v_student_anc - v_teacher_obs, zeros)
+            boot_diff = torch.where(active, v_student_boot - v_target_boot_obs, zeros)
+            denom = m_eff.sum().clamp(min=1.0)
+            anc_loss = (anc_diff.square() * m_eff).sum() / denom
+            boot_loss = (boot_diff.square() * m_eff).sum() / denom
         else:
-            anc_loss = anc_sq.mean()
-            boot_loss = boot_sq.mean()
+            anc_loss = (v_student_anc - v_teacher).square().mean()
+            boot_loss = (v_student_boot - v_target_boot).square().mean()
 
         total = float(anchor_weight) * anc_loss + float(bootstrap_weight) * boot_loss
         return {
@@ -1149,7 +1526,9 @@ class ChunkFlowMatchingHead(nn.Module):
         base = self.null_discourse.to(device=device, dtype=dtype).expand(batch_size, -1)
         if discourse_state is None:
             return base
-        return base + self.discourse_proj(discourse_state.to(device=device, dtype=dtype))
+        ds = discourse_state.to(device=device, dtype=dtype)
+        active = (ds.abs().sum(dim=-1, keepdim=True) > 0).to(dtype)
+        return base + active * self.discourse_proj(ds)
 
     def predict_duration(
         self,
@@ -1823,6 +2202,23 @@ class ChunkFlowMatchingHead(nn.Module):
                 self.config.min_duration_frames, self.config.max_duration_frames
             ).to(target_dur.dtype)
 
+    def _face_latent_start(self, vae: MotionVAE | None, latent_dim: int) -> int:
+        base_vae = getattr(vae, "vae", vae) if vae is not None else None
+        if base_vae is not None and hasattr(base_vae, "config"):
+            c = base_vae.config
+            start = int(c.body_latent_dim) + int(c.lh_latent_dim) + int(c.rh_latent_dim)
+            if 0 <= start <= latent_dim:
+                return start
+        if self.config.latent_part_dims is not None and len(self.config.latent_part_dims) == 4:
+            start = int(sum(self.config.latent_part_dims[:3]))
+            if 0 <= start <= latent_dim:
+                return start
+        if self.config.latent_layout == "6group" and sum(self.config.latent_6group_dims) == latent_dim:
+            return int(sum(self.config.latent_6group_dims[:3]))
+        if latent_dim == 112:
+            return 96
+        return latent_dim
+
     def _guidance_scales(
         self, reference: torch.Tensor, scales: tuple[float, ...], vae: MotionVAE | None
     ) -> torch.Tensor:
@@ -1895,6 +2291,7 @@ class ChunkFlowMatchingHead(nn.Module):
         committed_state: torch.Tensor | None = None,
         committed_replace_mask: torch.Tensor | None = None,
         attention_padding_mask: torch.Tensor | None = None,
+        face_head_loss_scale: float = 1.0,
     ) -> dict[str, torch.Tensor]:
         """Compute C1 or C2 flow matching, censored duration, and optional paired-caption supervision."""
         B = cond_tokens.shape[0]
@@ -1953,9 +2350,16 @@ class ChunkFlowMatchingHead(nn.Module):
         t_in = t_f.to(dtype)
 
         losses: dict[str, torch.Tensor] = {"duration_loss": dur_loss}
-        criterion = self.motion_criterion if motion_loss_weights is None else OpenSignMotionLoss(motion_loss_weights)
+        fh_scale = float(face_head_loss_scale)
+        if fh_scale <= 0.0:
+            raise ValueError(f"face_head_loss_scale must be positive, got {face_head_loss_scale}")
+        if fh_scale == 1.0:
+            criterion = self.motion_criterion if motion_loss_weights is None else OpenSignMotionLoss(motion_loss_weights)
+        else:
+            base_w = self.motion_criterion.weights if motion_loss_weights is None else motion_loss_weights
+            criterion = OpenSignMotionLoss(replace(base_w, face=base_w.face * fh_scale))
 
-        def predict(state, tokens, mask):
+        def predict(state, tokens, mask, disc=discourse_state):
             if committed_state is not None and committed_replace_mask is not None:
                 state = torch.where(committed_replace_mask, committed_state.to(state.dtype), state)
             attn_pad = padding_mask if attention_padding_mask is None else attention_padding_mask
@@ -1964,7 +2368,7 @@ class ChunkFlowMatchingHead(nn.Module):
                 t_in,
                 tokens,
                 cond_dur,
-                discourse_state=discourse_state,
+                discourse_state=disc,
                 anchor_latents=anchor_latents,
                 anchor_mask=anchor_mask,
                 cond_mask=mask,
@@ -1975,15 +2379,16 @@ class ChunkFlowMatchingHead(nn.Module):
 
         def predict_true(state):
             if pair_indices is None:
-                return predict(state, cond_tokens, eff_cond_mask)
+                return predict(state, cond_tokens, eff_cond_mask, discourse_state)
             device_type = device.type if device.type != "cpu" else "cuda"
             devices = [device] if device.type != "cpu" else []
             with torch.random.fork_rng(devices=devices, device_type=device_type):
-                return predict(state, cond_tokens, eff_cond_mask)
+                return predict(state, cond_tokens, eff_cond_mask, discourse_state)
 
         def pair_loss(state, a, velocity_targets, foil_targets, channel_mask=None, is_c2_disp: bool = False):
             indices = pair_indices
-            b = predict(state, cond_tokens[indices], true_mask[indices])
+            foil_disc = None if discourse_state is None else discourse_state[indices]
+            b = predict(state, cond_tokens[indices], true_mask[indices], foil_disc)
             observed = (fmask * fmask[indices]).unsqueeze(-1)
             valid_pair = eff_cond_mask.any(-1) & true_mask[indices].any(-1) & observed.any(1).squeeze(-1)
             if channel_mask is not None:
@@ -2073,12 +2478,27 @@ class ChunkFlowMatchingHead(nn.Module):
 
             with _autocast_disabled(cond_tokens):
                 v_hat_f = v_hat.float()
+                if fh_scale != 1.0:
+                    face_start = self._face_latent_start(vae, z1.shape[-1])
+                    ch_w = torch.ones((1, 1, z1.shape[-1]), device=device, dtype=torch.float32)
+                    if face_start < z1.shape[-1]:
+                        ch_w[..., face_start:] = fh_scale
+                else:
+                    ch_w = None
                 if fm_mask is not None:
                     sq = torch.where(fm_mask > 0.5, (v_hat_f - u_t_f).square(), torch.zeros_like(v_hat_f))
-                    fm_loss = sq.sum() / fm_mask.sum().clamp(min=1.0)
+                    if ch_w is not None:
+                        w_eff = fm_mask * ch_w
+                        fm_loss = (sq * ch_w).sum() / w_eff.sum().clamp(min=1.0)
+                    else:
+                        fm_loss = sq.sum() / fm_mask.sum().clamp(min=1.0)
                 else:
-                    fm_elem = (v_hat_f - u_t_f).square().mean(dim=-1)
-                    fm_loss = (fm_elem * fmask).sum() / fmask.sum().clamp(min=1.0)
+                    if ch_w is not None:
+                        w_eff = fmask.unsqueeze(-1) * ch_w
+                        fm_loss = ((v_hat_f - u_t_f).square() * w_eff).sum() / w_eff.sum().clamp(min=1.0)
+                    else:
+                        fm_elem = (v_hat_f - u_t_f).square().mean(dim=-1)
+                        fm_loss = (fm_elem * fmask).sum() / fmask.sum().clamp(min=1.0)
 
             if return_teacher:
                 losses.update(state_t=z_t_f.to(dtype), t=t_in, target_velocity=u_t_f.to(dtype))
@@ -2112,6 +2532,20 @@ class ChunkFlowMatchingHead(nn.Module):
                     sample_weight=t_sample_w,
                 )
                 total = total + fk_loss_weight * phys["total"]
+                if fh_scale > 1.0:
+                    head_neck_w = torch.zeros((NUM_BONES,), device=device, dtype=torch.float32)
+                    head_neck_w[NECK_IDX] = 1.0
+                    head_neck_w[HEAD_IDX] = 1.0
+                    head_geo = rotation_geodesic_loss(
+                        decoded.rot6d,
+                        target_rot,
+                        bone_mask=bone_mask,
+                        frame_mask=padding_mask,
+                        bone_weights=head_neck_w,
+                        sample_weight=t_sample_w,
+                    )
+                    total = total + fk_loss_weight * (fh_scale - 1.0) * head_geo
+                    losses["phys_head_neck_geodesic"] = head_geo
                 for k, v in phys.items():
                     losses[f"phys_{k}"] = v
 
@@ -2184,7 +2618,7 @@ class ChunkFlowMatchingHead(nn.Module):
             face_sq = torch.where(f_active, (v_f_hat - u_f).square(), torch.zeros_like(v_f_hat))
             face_fm_loss = _masked_mean(face_sq, fm_face)
 
-            fm_loss = so3_loss + root_fm_loss + face_fm_loss
+            fm_loss = so3_loss + root_fm_loss + fh_scale * face_fm_loss
             losses["fm_loss"] = fm_loss
             losses["so3_loss"] = so3_loss
             losses["root_fm_loss"] = root_fm_loss
@@ -2225,6 +2659,20 @@ class ChunkFlowMatchingHead(nn.Module):
                 sample_weight=sample_t_weight,
             )
             total = total + fk_loss_weight * phys["total"]
+            if fh_scale > 1.0:
+                head_neck_w = torch.zeros((NUM_BONES,), device=device, dtype=torch.float32)
+                head_neck_w[NECK_IDX] = 1.0
+                head_neck_w[HEAD_IDX] = 1.0
+                head_geo = rotation_geodesic_loss(
+                    R1_hat,
+                    R1_clean,
+                    bone_mask=bone_mask,
+                    frame_mask=padding_mask,
+                    bone_weights=head_neck_w,
+                    sample_weight=sample_t_weight,
+                )
+                total = total + fk_loss_weight * (fh_scale - 1.0) * head_geo
+                losses["phys_head_neck_geodesic"] = head_geo
             for k, v in phys.items():
                 losses[f"phys_{k}"] = v
 

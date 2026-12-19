@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OpenDeaf Wave 3: CFG-Distilled Anchored Shortcut Flow Matching Distiller.
 
-Implements Council 2 §6 Experiment #3 (Frans et al., ICLR 2025 Shortcut Models +
+Implements anchored Shortcut Flow Matching distillation (Frans et al., ICLR 2025 Shortcut Models +
 OpenSign V3 `compute_anchored_shortcut_loss` with `h=1.0` supervision):
   - Initializes Shortcut Student (`use_shortcut_step_embed=True`, `shortcut_distilled_cfg=True`,
     `shortcut_default_steps=4`) directly from our frozen Phase 3 Teacher checkpoint with
@@ -22,6 +22,7 @@ import json
 import math
 import os
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from torch.utils.data import DataLoader
 
 from opensign_v3._pipeline import (
     CFG_SCALES,
+    autocast,
     load_cfm,
     load_vae,
     on_device,
@@ -39,6 +41,7 @@ from opensign_v3._pipeline import (
     resolve_checkpoint_dir,
     save_checkpoint,
 )
+from opensign_v3.cache_embeddings import CaptionEncoder, resolve_device
 from opensign_v3.cfm import (
     CFMConfig,
     ChunkFlowMatchingHead,
@@ -46,26 +49,37 @@ from opensign_v3.cfm import (
     compute_c1_channel_mask,
 )
 from opensign_v3.dataset import OD3MShardDataset, collate_od3m_batch
-from opensign_v3.inference import OpenSignV3Engine
+from opensign_v3.inference import OpenSignV3Engine, canonical_controls
 from opensign_v3.rig import (
     HEAD_IDX,
     LEFT_HAND_IDX,
+    RIG_ID,
     RIGHT_HAND_IDX,
     compute_all_fingertips,
     forward_kinematics,
     rot6d_to_matrix,
     so3_log,
-    unpack_bone_mask,
-    unpack_face_mask,
 )
+from opensign_v3.train_cfm import ConditionalDataset, TrainingCFMConfig
 from opensign_v3.train_vae import encode_batch
 from opensign_v3.vae import build_explicit_chunk_ids
 
 
+def freeze_student_duration_predictor(student: ChunkFlowMatchingHead) -> list[torch.nn.Parameter]:
+    """Freeze ``student.duration_predictor`` during Shortcut distillation to prevent AdamW weight-decay drift."""
+    student.duration_predictor.requires_grad_(False)
+    return [p for p in student.parameters() if p.requires_grad]
+
+
 @torch.no_grad()
 def _update_ema(ema: ChunkFlowMatchingHead, model: ChunkFlowMatchingHead, decay: float) -> None:
-    for p_ema, p in zip(ema.parameters(), model.parameters()):
-        p_ema.data.mul_(decay).add_(p.data, alpha=1.0 - decay)
+    if not (0.0 <= decay <= 1.0):
+        raise ValueError(f"EMA decay must lie in [0, 1], got {decay}")
+    for p_ema, p in zip(ema.parameters(), model.parameters(), strict=True):
+        if not p.requires_grad:
+            p_ema.data.copy_(p.data)
+        else:
+            p_ema.data.mul_(decay).add_(p.data, alpha=1.0 - decay)
 
 
 def _sample_anchor_mask(
@@ -76,10 +90,11 @@ def _sample_anchor_mask(
 ) -> torch.Tensor:
     B, T = padding_mask.shape
     device = padding_mask.device
+    pad_bool = padding_mask.to(device=device, dtype=torch.bool)
     m = torch.zeros((B, T, 1), device=device, dtype=torch.float32)
     u = torch.rand((B,), device=device, generator=generator)
     for b in range(B):
-        valid_len = int(padding_mask[b].sum().item())
+        valid_len = int(pad_bool[b].sum().item())
         if valid_len < 8 or float(u[b].item()) >= anchor_prob:
             continue
         # Anchor 50-90% span (mimics open-book lexicon anchor spans)
@@ -88,7 +103,139 @@ def _sample_anchor_mask(
         max_start = max(0, valid_len - span_len)
         s0 = int(torch.randint(0, max_start + 1, (1,), device=device, generator=generator).item())
         m[b, s0 : s0 + span_len, 0] = 1.0
-    return m * padding_mask.float().unsqueeze(-1)
+    return m * pad_bool.float().unsqueeze(-1)
+
+
+def _sanitize_anchor_inputs(
+    z1: torch.Tensor,
+    anchor_mask: torch.Tensor | None,
+    valid_mask: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Intersect anchor_mask with valid_mask and zero unobserved anchor_latents to prevent leakage."""
+    if anchor_mask is None:
+        return None, None
+    a_mask = anchor_mask.to(device=z1.device, dtype=torch.float32)
+    while a_mask.ndim < z1.ndim:
+        a_mask = a_mask.unsqueeze(-1)
+    if valid_mask is not None:
+        vm = valid_mask.to(device=z1.device, dtype=torch.float32)
+        while vm.ndim < z1.ndim:
+            vm = vm.unsqueeze(-1)
+        a_mask = a_mask * vm
+    anchor_latents = torch.where(a_mask > 0.0, z1.float(), torch.zeros_like(z1, dtype=torch.float32))
+    return anchor_latents, a_mask
+
+
+def compute_distillation_step_losses(
+    *,
+    student: ChunkFlowMatchingHead,
+    ema_student: ChunkFlowMatchingHead,
+    teacher: ChunkFlowMatchingHead,
+    z0: torch.Tensor,
+    z1: torch.Tensor,
+    t_rand: torch.Tensor,
+    cond: torch.Tensor,
+    cmask: torch.Tensor,
+    pad: torch.Tensor,
+    dur: torch.Tensor,
+    chunk_ids: torch.Tensor,
+    cfg_scales_vec: torch.Tensor,
+    valid_mask: torch.Tensor | None,
+    anchor_mask: torch.Tensor | None,
+    discourse_state: torch.Tensor | None = None,
+    supported_controls: Sequence[str] | None = None,
+    anchor_step: float = 1.0 / 16.0,
+    bootstrap_steps: tuple[float, ...] = (1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0),
+    anchor_weight: float = 1.0,
+    bootstrap_weight: float = 0.5,
+    generator: torch.Generator | None = None,
+) -> dict[str, torch.Tensor]:
+    """Compute anchored shortcut distillation losses from endpoints ``(z0, z1)``."""
+    _ = supported_controls  # Controls are encoded onto cond tokens via ConditionalDataset.
+    device = z1.device
+    B = z1.shape[0]
+    zero_cmask = torch.zeros_like(cmask)
+    anchor_latents, a_mask = _sanitize_anchor_inputs(z1, anchor_mask, valid_mask)
+    cfg_scales_f = cfg_scales_vec.to(device=device, dtype=torch.float32)
+
+    def _teacher_cfg(xt_in: torch.Tensor, t_in: torch.Tensor) -> torch.Tensor:
+        with autocast(device, "bfloat16"):
+            v_c = teacher(
+                xt_in, t_in, cond, dur,
+                discourse_state=discourse_state,
+                anchor_latents=anchor_latents, anchor_mask=a_mask,
+                cond_mask=cmask, padding_mask=pad, chunk_ids=chunk_ids,
+            ).float()
+            v_u = teacher(
+                xt_in, t_in, cond, dur,
+                discourse_state=discourse_state,
+                anchor_latents=anchor_latents, anchor_mask=a_mask,
+                cond_mask=zero_cmask, padding_mask=pad, chunk_ids=chunk_ids,
+            ).float()
+        in_cfg = ((t_in >= 0.08 - 1e-6) & (t_in <= 0.95 + 1e-6)).float().view(B, 1, 1)
+        return v_c * (1.0 - in_cfg) + (v_u + cfg_scales_f * (v_c - v_u)) * in_cfg
+
+    def _student_fn(xt_in: torch.Tensor, t_in: torch.Tensor, h_in: torch.Tensor) -> torch.Tensor:
+        with autocast(device, "bfloat16"):
+            return student(
+                xt_in, t_in, cond, dur,
+                discourse_state=discourse_state,
+                anchor_latents=anchor_latents, anchor_mask=a_mask,
+                cond_mask=cmask, padding_mask=pad, chunk_ids=chunk_ids,
+                step_size=h_in,
+            ).float()
+
+    def _ema_student_fn(xt_in: torch.Tensor, t_in: torch.Tensor, h_in: torch.Tensor) -> torch.Tensor:
+        with autocast(device, "bfloat16"):
+            return ema_student(
+                xt_in, t_in, cond, dur,
+                discourse_state=discourse_state,
+                anchor_latents=anchor_latents, anchor_mask=a_mask,
+                cond_mask=cmask, padding_mask=pad, chunk_ids=chunk_ids,
+                step_size=h_in,
+            ).float()
+
+    return compute_anchored_shortcut_loss(
+        _student_fn,
+        _teacher_cfg,
+        t=t_rand,
+        z0=z0,
+        z1=z1,
+        target_student_fn=_ema_student_fn,
+        anchor_step=anchor_step,
+        bootstrap_steps=bootstrap_steps,
+        anchor_weight=anchor_weight,
+        bootstrap_weight=bootstrap_weight,
+        mask=valid_mask,
+        generator=generator,
+    )
+
+
+def apply_guarded_distill_step(
+    loss: torch.Tensor,
+    student: ChunkFlowMatchingHead,
+    ema_student: ChunkFlowMatchingHead,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    *,
+    ema_decay: float,
+    grad_clip_norm: float = 1.0,
+) -> tuple[float | None, str | None]:
+    """Run backward, clip, optimizer/scheduler step, and EMA update only when loss & grads are finite."""
+    if not torch.isfinite(loss):
+        optimizer.zero_grad(set_to_none=True)
+        return None, "nonfinite_loss"
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    trainable = [p for p in student.parameters() if p.requires_grad]
+    grad_norm = torch.nn.utils.clip_grad_norm_(trainable if trainable else student.parameters(), grad_clip_norm)
+    if not torch.isfinite(grad_norm):
+        optimizer.zero_grad(set_to_none=True)
+        return None, "nonfinite_gradient"
+    optimizer.step()
+    scheduler.step()
+    _update_ema(ema_student, student, ema_decay)
+    return float(grad_norm.item()), None
 
 
 def _discover_shards(roots: list[str]) -> list[str]:
@@ -110,6 +257,12 @@ def benchmark_teacher_vs_student(
     student_dir: str,
     bank_path: str,
     device: str = "cuda",
+    backbone_type: str = "auto",
+    lora_adapter_dir: str | Path | None = None,
+    supported_controls: Sequence[str] | None = None,
+    discourse_state: torch.Tensor | None = None,
+    merge_lora: bool = False,
+    strip_visual: bool = True,
 ) -> dict[str, Any]:
     """Head-to-head real-GPU A/B benchmark: 40-eval Teacher vs 4-eval / 2-eval / 1-eval Student."""
     prompts = [
@@ -122,65 +275,144 @@ def benchmark_teacher_vs_student(
     os.environ["OPENDEAF_V3_VELOCITY_BARRIER"] = "1"
     os.environ["OPENDEAF_V3_CALM_BODY_SMOOTH"] = "1"
 
-    teacher_eng = OpenSignV3Engine.from_checkpoints(
-        vae_dir, teacher_dir, device=device, dtype="bfloat16", lexicon_bank_path=bank_path
+    dev = resolve_device(device)
+    t_ckpt = resolve_checkpoint_dir(teacher_dir)
+    t_cfg_data = json.loads((t_ckpt / "cfm_config.json").read_text(encoding="utf-8"))
+    te_path = t_ckpt / "text_encoder.json"
+    te_meta = json.loads(te_path.read_text(encoding="utf-8")) if te_path.is_file() else {}
+    eff_backbone = backbone_type if backbone_type != "auto" else te_meta.get("backbone_type", "auto")
+    eff_lora = str(lora_adapter_dir) if lora_adapter_dir is not None else te_meta.get("lora_adapter_dir")
+    eff_controls = canonical_controls(
+        t_cfg_data.get("supported_controls", ()) if supported_controls is None else supported_controls
     )
-    # Reuse the already-loaded Qwen3-4B encoder + VAE + lexicon bank so benchmark uses 0 extra VRAM!
-    student_head, _ = load_cfm(student_dir, teacher_eng.device, vae=teacher_eng.vae, dtype="bfloat16")
+
+    raw_vae = load_vae(vae_dir, dev)
+    teacher_head, teacher_vae = load_cfm(teacher_dir, dev, vae=raw_vae, dtype="bfloat16")
+    encoder = CaptionEncoder(
+        te_meta.get("model_name", "Qwen/Qwen3-4B"),
+        te_meta.get("backend", "hf"),
+        device=dev,
+        dtype=te_meta.get("encoder_dtype", "bfloat16"),
+        cond_dim=teacher_head.config.cond_dim,
+        max_text_len=te_meta.get("max_text_len", 64),
+        backbone_type=eff_backbone,
+        lora_adapter_dir=eff_lora,
+        merge_lora=merge_lora,
+        strip_visual=strip_visual,
+    )
+    bank = None
+    if bank_path and Path(bank_path).is_file():
+        from opensign_v3.lexicon_bank import HKSLLexiconBank
+
+        bank = HKSLLexiconBank.load(bank_path)
+
+    vae_meta = json.loads((resolve_checkpoint_dir(vae_dir) / "vae_config.json").read_text(encoding="utf-8"))
+    cal_ver = t_cfg_data.get("calibration_version", vae_meta.get("calibration_version", RIG_ID))
+    teacher_eng = OpenSignV3Engine(
+        teacher_vae,
+        teacher_head,
+        encoder,
+        dev,
+        teacher_head.precision,
+        supported_controls=eff_controls,
+        calibration_version=cal_ver,
+        include_language_prefix=bool(te_meta.get("include_language_prefix", False)),
+        lexicon_bank=bank,
+    )
+    # Reuse the already-loaded encoder + VAE + lexicon bank so benchmark uses 0 extra VRAM!
+    student_head, _ = load_cfm(student_dir, teacher_eng.device, vae=raw_vae, dtype="bfloat16")
     student_eng = OpenSignV3Engine(
         teacher_eng.vae,
         student_head,
         teacher_eng.encoder,
         teacher_eng.device,
         student_head.precision,
-        supported_controls=teacher_eng.supported_controls,
+        supported_controls=eff_controls,
         calibration_version=teacher_eng.calibration_version,
         include_language_prefix=teacher_eng.include_language_prefix,
         lexicon_bank=teacher_eng.lexicon_bank,
     )
 
-    def _run_suite(eng: OpenSignV3Engine, num_steps: int, solver: str, cfg_scales: tuple[float, ...]) -> dict[str, Any]:
-        # Warmup once
-        _ = list(eng.stream_chunks("56", sign_language="hksl", num_steps=num_steps, solver=solver, cfg_scales=cfg_scales, seed=42))
-        torch.cuda.synchronize()
-        rows = {}
-        for pid, text in prompts:
-            t0 = time.monotonic()
-            first_ms = None
-            frames = []
-            for ch in eng.stream_chunks(text, sign_language="hksl", num_steps=num_steps, solver=solver, cfg_scales=cfg_scales, seed=42):
-                if first_ms is None:
-                    torch.cuda.synchronize()
-                    first_ms = (time.monotonic() - t0) * 1000.0
-                frames.extend(ch)
+    def _sync() -> None:
+        if dev.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize()
-            dt = time.monotonic() - t0
-            dur_s = len(frames) / 30.0
-            root = torch.tensor([f.root for f in frames], dtype=torch.float32)
-            rot6d = torch.tensor([f.rotations for f in frames], dtype=torch.float32)
-            pos, world = forward_kinematics(root, rot6d, True)
-            tips = compute_all_fingertips(pos, world)
-            hrw = pos[:, (LEFT_HAND_IDX, RIGHT_HAND_IDX)] - pos[:, HEAD_IDX, None]
-            hrf = torch.cat((tips[0], tips[1]), dim=1) - pos[:, HEAD_IDX, None]
-            mats = rot6d_to_matrix(rot6d)[:, 6:14]
-            arm_max = float(so3_log(mats[:-1].transpose(-1, -2) @ mats[1:]).norm(dim=-1).max().item()) if len(frames) > 1 else 0.0
-            rows[pid] = {
-                "frames": len(frames),
-                "duration_s": round(dur_s, 2),
-                "ttft_ms": round(first_ms or 0.0, 1),
-                "wall_s": round(dt, 3),
-                "rtf": round(dt / max(dur_s, 1e-6), 3),
-                "arm_step_max_rad": round(arm_max, 4),
-                "_hrw": hrw,
-                "_hrf": hrf,
-            }
-        return rows
+
+    def _with_default_discourse(head: ChunkFlowMatchingHead, fn):
+        if discourse_state is None:
+            return fn()
+        ds_dev = discourse_state.to(device=dev, dtype=torch.float32)
+        if ds_dev.ndim == 1:
+            ds_dev = ds_dev.unsqueeze(0)
+        orig_sample = head.sample_chunk_cached
+        orig_dur = head.predict_duration
+
+        def _wrapped_sample(*a, **kw):
+            if kw.get("discourse_state") is None:
+                kw["discourse_state"] = ds_dev
+            return orig_sample(*a, **kw)
+
+        def _wrapped_dur(*a, **kw):
+            if kw.get("discourse_state") is None:
+                kw["discourse_state"] = ds_dev
+            return orig_dur(*a, **kw)
+
+        head.sample_chunk_cached = _wrapped_sample  # type: ignore[method-assign]
+        head.predict_duration = _wrapped_dur  # type: ignore[method-assign]
+        try:
+            return fn()
+        finally:
+            head.sample_chunk_cached = orig_sample  # type: ignore[method-assign]
+            head.predict_duration = orig_dur  # type: ignore[method-assign]
+
+    def _run_suite(eng: OpenSignV3Engine, num_steps: int, solver: str, cfg_scales: tuple[float, ...]) -> dict[str, Any]:
+        def _exec():
+            # Warmup once
+            _ = list(eng.stream_chunks("56", sign_language="hksl", num_steps=num_steps, solver=solver, cfg_scales=cfg_scales, seed=42))
+            _sync()
+            rows = {}
+            for pid, text in prompts:
+                t0 = time.monotonic()
+                first_ms = None
+                frames = []
+                for ch in eng.stream_chunks(text, sign_language="hksl", num_steps=num_steps, solver=solver, cfg_scales=cfg_scales, seed=42):
+                    if first_ms is None:
+                        _sync()
+                        first_ms = (time.monotonic() - t0) * 1000.0
+                    frames.extend(ch)
+                _sync()
+                dt = time.monotonic() - t0
+                dur_s = len(frames) / 30.0
+                root = torch.tensor([f.root for f in frames], dtype=torch.float32)
+                rot6d = torch.tensor([f.rotations for f in frames], dtype=torch.float32)
+                pos, world = forward_kinematics(root, rot6d, True)
+                tips = compute_all_fingertips(pos, world)
+                hrw = pos[:, (LEFT_HAND_IDX, RIGHT_HAND_IDX)] - pos[:, HEAD_IDX, None]
+                hrf = torch.cat((tips[0], tips[1]), dim=1) - pos[:, HEAD_IDX, None]
+                mats = rot6d_to_matrix(rot6d)[:, 6:14]
+                arm_max = float(so3_log(mats[:-1].transpose(-1, -2) @ mats[1:]).norm(dim=-1).max().item()) if len(frames) > 1 else 0.0
+                rows[pid] = {
+                    "frames": len(frames),
+                    "duration_s": round(dur_s, 2),
+                    "ttft_ms": round(first_ms or 0.0, 1),
+                    "wall_s": round(dt, 3),
+                    "rtf": round(dt / max(dur_s, 1e-6), 3),
+                    "arm_step_max_rad": round(arm_max, 4),
+                    "_hrw": hrw,
+                    "_hrf": hrf,
+                }
+            return rows
+
+        return _with_default_discourse(eng.cfm, _exec)
 
     t_rows = _run_suite(teacher_eng, 10, "midpoint", CFG_SCALES)
     results: dict[str, Any] = {
+        "backbone_type": encoder.backbone_type,
+        "lora_adapter_dir": encoder.lora_adapter_dir,
+        "supported_controls": list(eff_controls),
+        "discourse_state_enabled": discourse_state is not None,
         "teacher_10step_midpoint_cfg": {
             pid: {k: v for k, v in r.items() if not k.startswith("_")} for pid, r in t_rows.items()
-        }
+        },
     }
     for n_steps in (4, 2, 1):
         s_rows = _run_suite(student_eng, n_steps, "euler", (1.0, 1.0, 1.0, 1.0))
@@ -230,6 +462,12 @@ def main() -> int:
     ap.add_argument("--max-frames", type=int, default=192)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--status-cache-path", type=Path, default=None)
+    ap.add_argument("--discourse-dropout-prob", type=float, default=0.20)
+    ap.add_argument("--backbone-type", choices=("auto", "qwen3", "qwen3_5_vl"), default="auto")
+    ap.add_argument("--lora-adapter-dir", type=Path, default=None)
+    ap.add_argument("--merge-lora", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--strip-visual", action=argparse.BooleanOptionalAction, default=True)
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -245,46 +483,81 @@ def main() -> int:
     teacher.requires_grad_(False)
 
     teacher_ckpt_dir = resolve_checkpoint_dir(args.teacher_dir)
-    encoder_meta = json.loads((teacher_ckpt_dir / "text_encoder.json").read_text())
+    teacher_cfg_data = json.loads((teacher_ckpt_dir / "cfm_config.json").read_text(encoding="utf-8"))
+    supported_controls = canonical_controls(teacher_cfg_data.get("supported_controls", ()))
+    encoder_meta = json.loads((teacher_ckpt_dir / "text_encoder.json").read_text(encoding="utf-8"))
+    eff_backbone_type = args.backbone_type if args.backbone_type != "auto" else encoder_meta.get("backbone_type", "auto")
+    eff_lora_adapter_dir = str(args.lora_adapter_dir) if args.lora_adapter_dir is not None else encoder_meta.get("lora_adapter_dir")
+    encoder_meta["backbone_type"] = eff_backbone_type
+    encoder_meta["lora_adapter_dir"] = eff_lora_adapter_dir
     stats_path = teacher_ckpt_dir / "latent_stats.safetensors"
     stats = load_file(str(stats_path)) if stats_path.is_file() else None
 
     # 2. Initialize Shortcut Student from Teacher (zero-init step_size_mlp[2] => exact 0-drift init!)
-    student_cfg = copy.deepcopy(teacher.config)
-    student_cfg.use_shortcut_step_embed = True
-    student_cfg.shortcut_distilled_cfg = True
-    student_cfg.shortcut_default_steps = 4
+    student_cfg_dict = {
+        **teacher_cfg_data,
+        "use_shortcut_step_embed": True,
+        "shortcut_distilled_cfg": True,
+        "shortcut_default_steps": 4,
+        "supported_controls": supported_controls,
+    }
+    student_cfg = TrainingCFMConfig.from_dict(student_cfg_dict)
     student = ChunkFlowMatchingHead(student_cfg).to(device=device, dtype=torch.float32)
     missing, unexpected = student.load_state_dict(teacher.state_dict(), strict=False)
     print(f"[Shortcut] Student initialized from teacher: missing={len(missing)} (step_size_mlp), unexpected={len(unexpected)}", flush=True)
+    # Strictly freeze student.duration_predictor so AdamW weight decay cannot drift duration predictions!
+    trainable_params = freeze_student_duration_predictor(student)
     ema_student = copy.deepcopy(student).eval()
     ema_student.requires_grad_(False)
 
-    # 3. Dataset & DataLoader (exact Phase 3 shards + Qwen3-4B dual cache)
+    # 3. Dataset & DataLoader (exact Phase 3 shards + dual cache + optional status cache & controls)
     shard_paths = _discover_shards(args.shard_roots)
     print(f"[Shortcut] Found {len(shard_paths)} shards across {len(args.shard_roots)} roots", flush=True)
-    ds = OD3MShardDataset(
+    ds = ConditionalDataset(
         shard_paths,
         split="train",
         max_frames=args.max_frames,
         embedding_cache_path=args.embedding_cache,
+        status_cache_path=args.status_cache_path,
         require_valid_caption=True,
         include_language_prefix=bool(encoder_meta.get("include_language_prefix", True)),
         caption_sampling="random_dual",
     )
-    print(f"[Shortcut] Dataset size={len(ds)} clips", flush=True)
+    if supported_controls:
+        tag_encoder = CaptionEncoder(
+            encoder_meta["model_name"],
+            encoder_meta.get("backend", "hf"),
+            device=device,
+            max_text_len=encoder_meta.get("max_text_len", 64),
+            cond_dim=encoder_meta.get("cond_dim", student_cfg.cond_dim),
+            dtype=encoder_meta.get("encoder_dtype", "bfloat16"),
+            backbone_type=eff_backbone_type,
+            lora_adapter_dir=eff_lora_adapter_dir,
+            merge_lora=args.merge_lora,
+            strip_visual=args.strip_visual,
+        )
+        ds.control_vectors = {
+            tag: pooled for tag, (_, pooled) in zip(supported_controls, tag_encoder.encode(supported_controls), strict=True)
+        }
+        if encoder_meta.get("backend", "hf") == "hf":
+            encoder_meta["backbone_type"] = tag_encoder.backbone_type
+            encoder_meta["num_hidden_layers"] = tag_encoder.num_hidden_layers
+            if tag_encoder.lora_sha256 is not None:
+                encoder_meta["lora_sha256"] = tag_encoder.lora_sha256
+        del tag_encoder
+    print(f"[Shortcut] Dataset size={len(ds)} clips (controls={len(supported_controls)}, status_cache={args.status_cache_path is not None})", flush=True)
     loader = DataLoader(
         ds,
         batch_size=args.batch_size,
         shuffle=True,
         drop_last=True,
         num_workers=2,
-        pin_memory=True,
+        pin_memory=device.type == "cuda",
         collate_fn=collate_od3m_batch,
     )
 
     optimizer, scheduler = optimizer_schedule(
-        student.parameters(), args.lr, 1e-2, args.steps, args.warmup_steps
+        trainable_params, args.lr, 1e-2, args.steps, args.warmup_steps
     )
     gen = torch.Generator(device=device)
     gen.manual_seed(args.seed)
@@ -317,6 +590,10 @@ def main() -> int:
         fmask = b["face_mask"]
         cond = b["cond_tokens"]
         cmask = b["cond_mask"]
+        disc = b.get("discourse_state")
+        if disc is not None and args.discourse_dropout_prob > 0.0:
+            keep_d = torch.rand((disc.shape[0], 1), device=device, generator=gen) >= float(args.discourse_dropout_prob)
+            disc = torch.where(keep_d, disc, torch.zeros_like(disc))
         dur = pad.sum(dim=1).float().clamp(min=1.0)
         B, T = pad.shape
 
@@ -327,17 +604,20 @@ def main() -> int:
                 device,
                 first_chunk_frames=student_cfg.first_chunk_frames or 3,
             )
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                z1 = vae.normalize(encode_batch(vae, b, chunk_ids=chunk_ids).mu).float()
+            with autocast(device, "bfloat16"):
+                enc_mu = encode_batch(vae, b, chunk_ids=chunk_ids).mu
+            z1 = (vae.normalize(enc_mu) if hasattr(vae, "normalize") else enc_mu).float()
 
             c_mask = compute_c1_channel_mask(
-                unpack_bone_mask(bmask),
-                unpack_face_mask(fmask),
+                bmask,
+                fmask,
                 (B, T),
                 device,
                 torch.float32,
                 vae=vae,
                 latent_dim=student_cfg.latent_dim,
+                latent_layout=student_cfg.latent_layout,
+                latent_6group_dims=student_cfg.latent_6group_dims,
             )
             valid_mask = pad.float().unsqueeze(-1)
             if c_mask is not None:
@@ -346,61 +626,44 @@ def main() -> int:
             a_mask = _sample_anchor_mask(pad, anchor_prob=args.anchor_prob, generator=gen)
             z0 = torch.randn(z1.shape, device=device, dtype=torch.float32, generator=gen)
             t_rand = torch.rand((B,), device=device, dtype=torch.float32, generator=gen).clamp(0.0, 0.999)
-            t_view = t_rand.view(B, 1, 1)
-            x_t = (1.0 - t_view) * z0 + t_view * z1
-            zero_cmask = torch.zeros_like(cmask)
-
-        def _teacher_cfg(xt_in: torch.Tensor, t_in: torch.Tensor) -> torch.Tensor:
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                v_c = teacher(
-                    xt_in.to(torch.bfloat16), t_in, cond.to(torch.bfloat16), dur,
-                    anchor_latents=z1.to(torch.bfloat16), anchor_mask=a_mask.to(torch.bfloat16),
-                    cond_mask=cmask, padding_mask=pad, chunk_ids=chunk_ids,
-                ).float()
-                v_u = teacher(
-                    xt_in.to(torch.bfloat16), t_in, cond.to(torch.bfloat16), dur,
-                    anchor_latents=z1.to(torch.bfloat16), anchor_mask=a_mask.to(torch.bfloat16),
-                    cond_mask=zero_cmask, padding_mask=pad, chunk_ids=chunk_ids,
-                ).float()
-            in_cfg = ((t_in >= 0.08) & (t_in <= 0.95)).float().view(B, 1, 1)
-            return v_c * (1.0 - in_cfg) + (v_u + cfg_scales_vec * (v_c - v_u)) * in_cfg
-
-        def _student_fn(xt_in: torch.Tensor, t_in: torch.Tensor, h_in: torch.Tensor) -> torch.Tensor:
-            # Use EMA student inside detached bootstrap targets (no_grad context), live student for grad!
-            net = student if torch.is_grad_enabled() else ema_student
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                return net(
-                    xt_in.to(torch.bfloat16), t_in, cond.to(torch.bfloat16), dur,
-                    anchor_latents=z1.to(torch.bfloat16), anchor_mask=a_mask.to(torch.bfloat16),
-                    cond_mask=cmask, padding_mask=pad, chunk_ids=chunk_ids,
-                    step_size=h_in,
-                )
 
         # Anchor loss (h=1/16 CFG teacher) + Self-consistency bootstrap across {1/8, 1/4, 1/2, 1.0}
-        losses = compute_anchored_shortcut_loss(
-            _student_fn,
-            _teacher_cfg,
-            x_t,
-            t_rand,
+        losses = compute_distillation_step_losses(
+            student=student,
+            ema_student=ema_student,
+            teacher=teacher,
+            z0=z0,
+            z1=z1,
+            t_rand=t_rand,
+            cond=cond,
+            cmask=cmask,
+            pad=pad,
+            dur=dur,
+            chunk_ids=chunk_ids,
+            cfg_scales_vec=cfg_scales_vec,
+            valid_mask=valid_mask,
+            anchor_mask=a_mask,
+            discourse_state=disc,
+            supported_controls=supported_controls,
             anchor_step=1.0 / 16.0,
             bootstrap_steps=(1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0),
             anchor_weight=1.0,
             bootstrap_weight=0.5,
-            mask=valid_mask,
             generator=gen,
         )
         loss = losses["total"]
-        if not torch.isfinite(loss):
+        _, skip_reason = apply_guarded_distill_step(
+            loss,
+            student,
+            ema_student,
+            optimizer,
+            scheduler,
+            ema_decay=args.ema_decay,
+            grad_clip_norm=1.0,
+        )
+        if skip_reason is not None:
             skipped_nonfinite += 1
-            optimizer.zero_grad(set_to_none=True)
             continue
-
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-        optimizer.step()
-        scheduler.step()
-        _update_ema(ema_student, student, args.ema_decay)
 
         loss_val = float(loss.item())
         anc_val = float(losses["anchor_loss"].item())
@@ -441,7 +704,8 @@ def main() -> int:
 
     # Free training memory before A/B benchmark
     del student, ema_student, teacher, teacher_wrapped, optimizer, scheduler, loader, ds
-    torch.cuda.empty_cache()
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     print("[Shortcut] Running head-to-head Teacher (40-eval) vs Shortcut Student (4/2/1-eval) benchmark...", flush=True)
     bench = benchmark_teacher_vs_student(
@@ -449,7 +713,12 @@ def main() -> int:
         teacher_dir=args.teacher_dir,
         student_dir=str(out_dir / "latest"),
         bank_path=args.bank_path,
-        device="cuda",
+        device=str(device),
+        backbone_type=eff_backbone_type,
+        lora_adapter_dir=eff_lora_adapter_dir,
+        supported_controls=supported_controls,
+        merge_lora=args.merge_lora,
+        strip_visual=args.strip_visual,
     )
     bench_path = out_dir / "shortcut_ab_benchmark.json"
     bench_path.write_text(json.dumps(bench, ensure_ascii=False, indent=2))

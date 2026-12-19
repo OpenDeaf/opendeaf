@@ -231,11 +231,15 @@ class MotionV3Runtime:
             return 0.0
 
     def _desired_config(self) -> tuple[str | None, ...]:
+        unified_dir = os.getenv("OPENDEAF_V3_UNIFIED_MODEL", "").strip()
+        device = os.getenv("OPENDEAF_V3_DEVICE", "auto")
+        dtype = os.getenv("OPENDEAF_V3_DTYPE", "bfloat16")
+        if unified_dir:
+            bank = os.getenv("OPENDEAF_V3_LEXICON_BANK", "").strip() or None
+            return ("__unified__", unified_dir, bank, device, dtype)
         vae_dir = os.getenv("OPENDEAF_V3_VAE_CKPT", "").strip()
         cfm_dir = os.getenv("OPENDEAF_V3_CFM_CKPT", "").strip()
         text_encoder_model = os.getenv("OPENDEAF_V3_TEXT_ENCODER")
-        device = os.getenv("OPENDEAF_V3_DEVICE", "auto")
-        dtype = os.getenv("OPENDEAF_V3_DTYPE", "bfloat16")
         base = (vae_dir, cfm_dir, text_encoder_model, device, dtype)
         planner = os.getenv("OPENDEAF_V3_PLANNER_ADAPTER", "").strip()
         return base + (planner, os.getenv("OPENDEAF_V3_PLANNER_BASE_MODEL") or None,
@@ -280,10 +284,18 @@ class MotionV3Runtime:
                     sys.path.insert(0, str(_ENGINE_DIR))
                 from opensign_v3.inference import OpenSignV3Engine
 
-                engine = OpenSignV3Engine.from_checkpoints(
-                    vae_dir, cfm_dir, text_encoder_model=text_encoder_model,
-                    device=device, dtype=dtype, **planner_options,
-                )
+                if vae_dir == "__unified__":
+                    engine = OpenSignV3Engine.from_unified(
+                        cfm_dir,
+                        device=device,
+                        dtype=dtype,
+                        lexicon_bank_path=text_encoder_model,
+                    )
+                else:
+                    engine = OpenSignV3Engine.from_checkpoints(
+                        vae_dir, cfm_dir, text_encoder_model=text_encoder_model,
+                        device=device, dtype=dtype, **planner_options,
+                    )
                 info = dict(engine.info())
             except Exception as exc:
                 backoff = self._effective_retry_backoff_s()

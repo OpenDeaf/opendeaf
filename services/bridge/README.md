@@ -1,37 +1,46 @@
-# Run the family chat
+# OpenDeaf Bridge Service (`services/bridge`)
 
-From the OpenDeaf repository root, run the bridge and the Vite app in two terminals.
+FastAPI service providing the local/on-premise API for **OpenDeaf**:
+
+- **Live Sign Motion Streaming** (`/api/v3/motion/...`, WebSocket & REST `opendeaf.motion.v3` 55-bone `opensign.vrm55.v1` binary chunks)
+- **Universal Clean-Room Document Translation** (`/api/v3/doc/translate`, `/api/v3/doc/upload`, `/api/v3/doc/health`) backed by `packages/doc_translator` (PDF / DOCX / HTML / Markdown / Plain Text -> `SourceLedger` -> `ClausePlanV2` -> V1–V6 Verifier & High-Stakes Abstention Gate)
+- **Optional 35B-A3B Pro vLLM Status Server** (`opendeaf_bridge/pro35_server.py`) for batched 6-way Hong Kong Cantonese event-status scoring
+
+## Quickstart
+
+From the repository root:
 
 ```sh
-.venv/bin/python -m uvicorn opendeaf_bridge.main:app --app-dir services/bridge --port 8731
+PYTHONPATH=packages/pose/python:packages/doc_translator:models/opensign-v3:services/bridge \
+  python -m uvicorn opendeaf_bridge.main:app --host 127.0.0.1 --port 8731
 ```
+
+Check health:
 
 ```sh
-npm run build
-npm run dev:chat
+curl -s http://127.0.0.1:8731/api/health
+curl -s http://127.0.0.1:8731/api/v3/doc/health
 ```
 
-Open `http://localhost:5173`. The Vite server proxies `/api` to the bridge. Set `OPENDEAF_BRIDGE_URL` when starting Vite to use another address. A production web host should serve the built app and reverse-proxy `/api` to the bridge. Camera and microphone access require localhost or HTTPS.
+## Optional Backends (Zero Keys Required by Default)
 
-The app starts in Family Home Signs with Cantonese input and traditional Cantonese captions. The seven illustrated demo motions have labels in all three scripts. Choose HKSL, CSL or ASL in Calibration studio to enroll the family’s recordings for that language. Playback uses a full-phrase recording or an ordered sequence of enrolled clauses that covers the whole message. Unfamiliar messages keep their written caption and can show sign-order or fingerspelling cues.
+The bridge runs cleanly without API keys or cloud accounts. Configure optional local LLM, ASR, or OpenSign V3 checkpoints via environment variables:
 
-All pose matching runs in the browser. Calibration stores pose clips on the device, and JSON export backs them up. Camera video stays in memory until the user shares it. Speech via the browser uses the browser’s speech service. Bridge ASR sends microphone audio to the configured ASR server. The planner sends typed text and matching phrase labels to the bridge. A configured LLM receives the text and language selections. Dad’s camera guesses require visual confirmation before an AI request.
-
-## Optional backends
-
-The bridge works without keys. `GET /api/health` reports configuration. When the LLM is offline, the chat endpoint returns a labeled offline acknowledgment.
-
-| Environment setting | Value |
-| --- | --- |
-| `OPENDEAF_LLM_BASE_URL` | Ollama server root such as `http://127.0.0.1:11434`, or an OpenAI-compatible API base ending in `/v1` |
-| `OPENDEAF_LLM_BACKEND` | `ollama` or `openai-compatible`. The default recognizes the standard Ollama port. |
-| `OPENDEAF_LLM_MODEL` | Installed model identifier. Defaults to `qwen3:8b`. |
-| `OPENDEAF_LLM_API_KEY` | Optional bearer token for the configured LLM |
+| Environment variable | Purpose |
+| :--- | :--- |
+| `OPENDEAF_LLM_BASE_URL` | Local Ollama server (e.g. `http://127.0.0.1:11434`) or OpenAI-compatible `/v1` endpoint |
+| `OPENDEAF_LLM_BACKEND` | `ollama` or `openai-compatible` |
+| `OPENDEAF_LLM_MODEL` | Installed model identifier (e.g. `OpenDeaf1-4B`) |
+| `OPENDEAF_LLM_API_KEY` | Optional bearer token for a remote OpenAI-compatible LLM server |
 | `OPENDEAF_ASR_BACKEND` | `sensevoice`, `whisper.cpp`, or `openai-compatible` |
-| `OPENDEAF_ASR_BASE_URL` | SenseVoiceSmall or whisper.cpp server root, or OpenAI-compatible Whisper API base ending in `/v1` |
-| `OPENDEAF_ASR_MODEL` | OpenAI-compatible transcription model. Defaults to `whisper-1`. |
+| `OPENDEAF_ASR_BASE_URL` | Local ASR server URL |
+| `OPENDEAF_ASR_MODEL` | OpenAI-compatible transcription model (default `whisper-1`) |
 | `OPENDEAF_ASR_API_KEY` | Optional bearer token for the configured ASR server |
+| `OPENDEAF_PRO35_MODEL_DIR` | Local path to `OpenDeaf/OpenDeaf1-35B-A3B-Pro` safetensors for `pro35_server.py` |
 
-The app uploads mono 16 kHz WAV when bridge ASR is selected. The adapters use the SenseVoice `/api/v1/asr`, whisper.cpp `/inference`, or Whisper `/audio/transcriptions` HTTP interface.
+## Tests
 
-The procedural signer, simulator and personal phrase bank work without a model download. The camera tracker uses the bundled MediaPipe WASM runtime and fetches Google’s Holistic Landmarker model on first use. For offline camera tracking, serve the model from a local URL and set `VITE_HOLISTIC_MODEL_URL` before starting Vite or building the app. If tracking is unavailable, the camera can still record and share the original video.
+```sh
+PYTHONPATH=packages/pose/python:packages/doc_translator:models/opensign-v3:services/bridge \
+  pytest services/bridge/tests/test_doc_api.py services/bridge/tests/test_civic_wave2.py
+```

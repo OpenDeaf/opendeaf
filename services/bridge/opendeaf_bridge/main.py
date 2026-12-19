@@ -44,6 +44,7 @@ from .planning import (
     build_clause_plans,
     evaluate_neural_slg_eligibility,
     is_high_stakes_text,
+    is_prohibitive_text,
     local_plan,
     merge_nmm_tags,
 )
@@ -58,6 +59,7 @@ from .motion_v3_runtime import (
     motion_stream_metadata,
     pack_incremental_chunks,
 )
+from .doc_api import router as doc_router
 
 
 @asynccontextmanager
@@ -83,6 +85,7 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
 )
+app.include_router(doc_router)
 
 VALID_LLM_BACKENDS = {"ollama", "openai-compatible"}
 VALID_ASR_BACKENDS = {"sensevoice", "whisper.cpp", "openai-compatible"}
@@ -822,14 +825,32 @@ def _resolve_v3_clause_plans(command: MotionV3SynthesisCommand) -> tuple[ClauseP
     return tuple(resolved)
 
 
+def _is_civic_mode(command: MotionV3SynthesisCommand, *, force_high_stakes: bool = False) -> bool:
+    """True when civic-grade fail-closed safety policy is active."""
+    return bool(
+        "civic_receipt_v1" in command.capabilities
+        or os.getenv("OPENDEAF_CIVIC_MODE", "").strip().lower() in {"1", "true", "yes"}
+        or force_high_stakes
+        or command.is_high_stakes
+    )
+
+
 def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dict:
     plan_items = command.plan or []
     force_high_stakes = bool(command.is_high_stakes) or any(item.is_high_stakes for item in plan_items)
-    allow_all_words = os.getenv("OPENDEAF_V3_ALLOW_ALL_WORDS", "").strip().lower() in {
+    civic_mode = _is_civic_mode(command, force_high_stakes=force_high_stakes)
+    no_limit = os.getenv("OPENDEAF_V3_NO_LIMIT", "").strip().lower() in {
         "1",
         "true",
         "yes",
     }
+    allow_all_words = no_limit or (
+        os.getenv("OPENDEAF_V3_ALLOW_ALL_WORDS", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+    )
     research_open_domain = allow_all_words or (
         os.getenv("OPENDEAF_V3_RESEARCH_OPEN_DOMAIN", "").strip().lower() in {
             "1",
@@ -837,8 +858,8 @@ def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dic
             "yes",
         }
     )
-    max_chars = 600 if allow_all_words else (320 if research_open_domain else 240)
-    max_tokens = 400 if allow_all_words else (200 if research_open_domain else MAX_NEURAL_TEXT_TOKENS)
+    max_chars = 4000 if no_limit else (600 if allow_all_words else (320 if research_open_domain else 240))
+    max_tokens = 2000 if no_limit else (400 if allow_all_words else (200 if research_open_domain else MAX_NEURAL_TEXT_TOKENS))
     root_elig = evaluate_neural_slg_eligibility(
         command.text,
         sign_language=command.sign_language,
@@ -848,18 +869,33 @@ def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dic
         max_tokens=max_tokens,
         force_high_stakes=force_high_stakes,
     )
-    if allow_all_words and not root_elig["eligible"] and root_elig["status"] in {"blocked_high_stakes", "caption_only"}:
+    if allow_all_words and not root_elig["eligible"]:
         if root_elig["status"] == "blocked_high_stakes":
-            logging.warning(
-                "OPENDEAF_V3_ALLOW_ALL_WORDS overriding high-stakes safety gate; civic safety banner required"
-            )
-        root_elig = {
-            **root_elig,
-            "eligible": True,
-            "status": "eligible",
-            "safety_banner_required": bool(root_elig.get("is_high_stakes", False)),
-            "reason": "All-words family mode enabled.",
-        }
+            if civic_mode and not no_limit:
+                # Civic fail-closed invariant (Bend Law 14 THM-GATE-1):
+                # OPENDEAF_V3_ALLOW_ALL_WORDS MUST NEVER silently bypass high-stakes blocking in civic mode.
+                logging.warning(
+                    "Refusing OPENDEAF_V3_ALLOW_ALL_WORDS bypass of blocked_high_stakes in civic mode"
+                )
+            else:
+                logging.warning(
+                    "OPENDEAF_V3_NO_LIMIT / ALLOW_ALL_WORDS overriding high-stakes safety gate; non-blocking banner active"
+                )
+                root_elig = {
+                    **root_elig,
+                    "eligible": True,
+                    "status": "eligible",
+                    "safety_banner_required": True,
+                    "reason": "Unrestricted mode enabled.",
+                }
+        elif root_elig["status"] == "caption_only":
+            root_elig = {
+                **root_elig,
+                "eligible": True,
+                "status": "eligible",
+                "safety_banner_required": bool(root_elig.get("is_high_stakes", False)),
+                "reason": "All-words family mode enabled.",
+            }
     elif research_open_domain and not root_elig["eligible"] and not root_elig["is_high_stakes"]:
         if root_elig["status"] == "caption_only":
             root_elig = {
@@ -880,13 +916,27 @@ def _evaluate_v3_synthesis_eligibility(command: MotionV3SynthesisCommand) -> dic
             max_tokens=max_tokens,
             force_high_stakes=force_high_stakes or item.is_high_stakes,
         )
-        if allow_all_words and not clause_elig["eligible"] and clause_elig["status"] in {"blocked_high_stakes", "caption_only"}:
-            clause_elig = {
-                **clause_elig,
-                "eligible": True,
-                "status": "eligible",
-                "reason": "All-words family mode enabled.",
-            }
+        if allow_all_words and not clause_elig["eligible"]:
+            if clause_elig["status"] == "blocked_high_stakes":
+                if (civic_mode or item.is_high_stakes) and not no_limit:
+                    logging.warning(
+                        "Refusing OPENDEAF_V3_ALLOW_ALL_WORDS clause bypass of blocked_high_stakes in civic mode"
+                    )
+                else:
+                    clause_elig = {
+                        **clause_elig,
+                        "eligible": True,
+                        "status": "eligible",
+                        "safety_banner_required": True,
+                        "reason": "Unrestricted mode enabled.",
+                    }
+            elif clause_elig["status"] == "caption_only":
+                clause_elig = {
+                    **clause_elig,
+                    "eligible": True,
+                    "status": "eligible",
+                    "reason": "All-words family mode enabled.",
+                }
         elif research_open_domain and not clause_elig["eligible"] and not clause_elig["is_high_stakes"]:
             if clause_elig["status"] == "caption_only":
                 clause_elig = {
@@ -1008,6 +1058,14 @@ async def _send_motion_v3(
 
     wants_incremental = "incremental_commits_v1" in command.capabilities
     wants_civic_receipt = "civic_receipt_v1" in command.capabilities
+    civic_mode_env = os.getenv("OPENDEAF_CIVIC_MODE", "").strip().lower() in {"1", "true", "yes"}
+    enforce_civic_gate = wants_civic_receipt or civic_mode_env
+    effective_high_stakes = bool(
+        command.is_high_stakes
+        or any(clause.is_high_stakes for clause in clause_plans)
+        or is_high_stakes_text(command.text)
+        or is_prohibitive_text(command.text)
+    )
     # iOS sends the historical chunk_size=6 default even when negotiating incremental commits.
     default_first_size = 3 if wants_incremental and command.chunk_size == DEFAULT_V3_CHUNK_FRAMES else command.chunk_size
     first_size = command.first_chunk_frames or default_first_size
@@ -1037,13 +1095,46 @@ async def _send_motion_v3(
                 motion_v3_runtime.build_civic_receipt(
                     command.text,
                     sign_language=command.sign_language.lower(),
-                    is_high_stakes=bool(command.is_high_stakes),
+                    is_high_stakes=effective_high_stakes,
                     stream_id=payload[0].get("stream_id"),
                     anchor_schedule=stream.anchor_schedule,
                 )
-                if wants_civic_receipt
+                if enforce_civic_gate
                 else None
             )
+            # Fail-closed civic verification gate (Bend Law 14 THM-GATE-1):
+            # Abstain BEFORE streaming ANY binary OD3M chunks when verification fails,
+            # tokens were dropped, or high-stakes OOV terms exist!
+            if civic_receipt is not None:
+                civic_failed = not bool(civic_receipt.get("verification_passed", False))
+                hs_with_oov = bool(civic_receipt.get("is_high_stakes", False)) and bool(
+                    civic_receipt.get("oov_spans")
+                )
+                dropped_toks = int(civic_receipt.get("dropped_token_count", 0)) > 0
+                if civic_failed or hs_with_oov or dropped_toks:
+                    abstain_violations = list(civic_receipt.get("violations") or [])
+                    if hs_with_oov:
+                        abstain_violations.append(
+                            f"high_stakes_oov:{','.join(str(s) for s in civic_receipt['oov_spans'])}"
+                        )
+                    if dropped_toks:
+                        abstain_violations.append(f"dropped_tokens:{civic_receipt['dropped_token_count']}")
+                    with anyio.fail_after(send_timeout_s):
+                        if wants_civic_receipt:
+                            await websocket.send_json(civic_receipt)
+                        await websocket.send_json(
+                            {
+                                "type": "abstain",
+                                "code": "civic_verification_failed",
+                                "message": "Fail-closed abstention: civic verification failed; defer to human interpreter.",
+                                "is_high_stakes": bool(civic_receipt.get("is_high_stakes", False)),
+                                "violations": abstain_violations,
+                                "manifest_hash": civic_receipt.get("manifest_hash"),
+                            }
+                        )
+                    return
+                if not wants_civic_receipt:
+                    civic_receipt = None
             if remaining_chunks is not None:
                 started = True
                 await _send_motion_v3_payload(
@@ -1085,7 +1176,8 @@ async def _send_motion_v3(
         logging.warning("Evicting slow V3 motion WebSocket client after %.2fs send timeout", send_timeout_s)
         raise WebSocketDisconnect(code=1008)
     except ModelUnavailableError:
-        if started or not command.fallback_sample:
+        # Never silently play an unrelated diagnostic sample fallback in high-stakes or civic mode!
+        if started or not command.fallback_sample or effective_high_stakes or enforce_civic_gate:
             raise
         civic_receipt = None
         name = command.name if command.fallback_sample is True else command.fallback_sample

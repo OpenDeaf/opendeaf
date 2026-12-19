@@ -1,5 +1,4 @@
-# Stage 2 — Duration-Conditioned Chunk Flow Matching Pilot on DGX Spark GB10
-# Matches docs/OPENDEAF-100X-SOTA-BLUEPRINT.md Sections 4.2, 6.2 & 8.2.
+# Stage 2 — Duration-Conditioned Chunk Flow Matching Pilot
 # ~30M-class DiT / AdaLN-Zero flow head conditioned on cached Qwen3-4B hidden states,
 # persistent discourse state h ([LOC_L]/[LOC_R]), explicit duration p(D | x, h),
 # and SignRR soft-core stroke/hold tapered-mask anchors.

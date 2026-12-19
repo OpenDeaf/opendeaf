@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 import torch
 from safetensors.torch import load_file
@@ -15,14 +17,17 @@ from ._pipeline import (CFG_SCALES, PrecisionFlowHead, UnscalingVAEDecoderWrappe
                         export_sample, json_metrics, load_safetensors_checkpoint, load_vae,
                         log_step, make_loader, motion_frames, on_device, optimizer_schedule,
                         resolve_checkpoint_dir, save_checkpoint, trainer_parser)
-from .cache_embeddings import CaptionEncoder, resolve_device
-from .cfm import (CFMConfig, CFMSampleOutput, HistoryKVCache, compute_c1_channel_mask,
-                  sample_flow_forcing_schedule)
+from .cache_embeddings import BackboneType, CaptionEncoder, resolve_device
+from .cfm import (CFMConfig, CFMSampleOutput, HistoryKVCache, PILLAR_A_CONTROLS,
+                  attach_dit_lora, compute_c1_channel_mask, has_dit_lora, init_discourse_zero,
+                  merge_dit_lora, sample_flow_forcing_schedule)
 from .dataset import OD3MShardDataset, collate_od3m_batch, make_derangement_pair_indices
 from .inference import canonical_controls, condition_with_controls
 from .rig import pack_flat_frame, unpack_bone_mask, unpack_face_mask
 from .train_vae import compute_latent_stats, encode_batch, guarded_step
 from .vae import build_explicit_chunk_ids
+
+StageFreezeMode = Literal["none", "cond_warmup", "dit_lora"]
 
 
 CURRICULUM_BUCKETS: tuple[str, ...] = (
@@ -32,8 +37,8 @@ CURRICULUM_BUCKETS: tuple[str, ...] = (
     "multilingual_aux",
 )
 
-# Piecewise-linear keyframes (progress in [0, 1] -> bucket weight map) matching
-# docs/PHASE2-JOINT-MIX-CURRICULUM-PLAN.md with a hard >= 25% isolated-lexicon replay floor.
+# Piecewise-linear keyframes (progress in [0, 1] -> bucket weight map)
+# with a hard >= 25% isolated-lexicon replay floor.
 CURRICULUM_PRESETS: dict[str, tuple[tuple[float, dict[str, float]], ...]] = {
     "hksl_phase2": (
         (0.00, {"hksl_lexicon": 0.35, "hksl_daily": 0.25, "hksl_broadcast": 0.15, "multilingual_aux": 0.25}),
@@ -388,6 +393,187 @@ def _load_warm_start_cfm(init_cfm_dir: str | Path, config: TrainingCFMConfig, va
     return state, stats
 
 
+@torch.no_grad()
+def apply_ridge_cond_proj_warm_start(
+    model: torch.nn.Module,
+    map_path: str | Path,
+    *,
+    reset_pair_projection: bool = True,
+) -> dict[str, object]:
+    """Algebraically warm-start ``cond_proj.{weight,bias}`` from Stage A0 ``map.safetensors``.
+
+    Given Stage A0 ridge state ``(xmean, iscale, ymean, linear)`` fitted against
+    ``y = h_old @ W_old.T``:
+        ``y_hat = ymean + ((x - xmean) * iscale) @ linear``
+    and preserving existing ``b_old = cond_proj.bias``, sets:
+        ``W_new = (iscale[:, None] * linear).T``
+        ``b_new = b_old + ymean - (xmean * iscale) @ linear``
+    so ``cond_proj_new(x) == cond_proj_old(lift(predict_linear(x)))`` identically, while
+    re-initializing ``pair_projection`` into the new backbone's pooled embedding space.
+    """
+    raw = getattr(model, "_orig_mod", model)
+    path = Path(map_path)
+    if path.is_dir():
+        for cand in ("r30m17_map.safetensors", "map.safetensors"):
+            if (path / cand).is_file():
+                path = path / cand
+                break
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing ridge warm-start map: {path}")
+
+    state = load_file(str(path), device="cpu")
+    required = ("xmean", "iscale", "ymean", "linear")
+    missing = [k for k in required if k not in state]
+    if missing:
+        raise ValueError(f"Ridge map {path} missing required tensors: {missing}")
+
+    xmean = state["xmean"].double()
+    iscale = state["iscale"].double()
+    ymean = state["ymean"].double()
+    linear = state["linear"].double()
+    w_new = (iscale.unsqueeze(1) * linear).T  # [D_out, D_in]
+
+    if w_new.shape != raw.cond_proj.weight.shape:
+        raise ValueError(
+            f"Ridge map weight shape {tuple(w_new.shape)} != cond_proj.weight {tuple(raw.cond_proj.weight.shape)}"
+        )
+    if raw.cond_proj.bias is not None:
+        b_old = raw.cond_proj.bias.detach().cpu().double()
+        if b_old.shape != ymean.shape:
+            raise ValueError(f"Ridge ymean shape {tuple(ymean.shape)} != cond_proj.bias {tuple(b_old.shape)}")
+    else:
+        b_old = torch.zeros_like(ymean)
+    b_new = b_old + ymean - (xmean * iscale) @ linear
+
+    if not (torch.isfinite(w_new).all().item() and torch.isfinite(b_new).all().item()):
+        raise ValueError(f"Non-finite ridge warm-start parameters computed from {path}")
+
+    raw.cond_proj.weight.copy_(w_new.to(device=raw.cond_proj.weight.device, dtype=raw.cond_proj.weight.dtype))
+    if raw.cond_proj.bias is not None:
+        raw.cond_proj.bias.copy_(b_new.to(device=raw.cond_proj.bias.device, dtype=raw.cond_proj.bias.dtype))
+
+    pair_reset = False
+    if reset_pair_projection and getattr(raw, "pair_projection", None) is not None:
+        raw.pair_projection.reset_parameters()
+        pair_reset = True
+
+    return {
+        "map_path": str(path),
+        "cond_proj_shape": list(w_new.shape),
+        "pair_projection_reset": pair_reset,
+    }
+
+
+def _is_cond_pathway_param(name: str, *, include_discourse: bool = False) -> bool:
+    prefixes = ("cond_proj.", "null_cond_token", "duration_predictor.", "pair_projection.")
+    if include_discourse:
+        prefixes = (*prefixes, "discourse_proj.", "null_discourse")
+    if name.startswith(prefixes):
+        return True
+    return any(tok in name for tok in (".cond_norm.", ".cross_q.", ".cross_kv.", ".cross_proj."))
+
+
+def configure_stage_freeze_mode(
+    model: torch.nn.Module,
+    stage_freeze_mode: StageFreezeMode,
+    *,
+    dit_lora_rank: int = 16,
+    lr: float = 2e-4,
+    lr_cond: float | None = None,
+    lr_backbone: float | None = None,
+) -> list[dict[str, object]]:
+    """Apply Pillar A stage freeze policy & build AdamW parameter groups."""
+    if stage_freeze_mode not in ("none", "cond_warmup", "dit_lora"):
+        raise ValueError(f"Unknown stage_freeze_mode {stage_freeze_mode!r}")
+    raw = getattr(model, "_orig_mod", model)
+
+    if stage_freeze_mode == "cond_warmup":
+        raw.requires_grad_(False)
+        for name, param in raw.named_parameters():
+            if _is_cond_pathway_param(name, include_discourse=False):
+                param.requires_grad_(True)
+        cond_params = [p for p in raw.parameters() if p.requires_grad]
+        eff_lr = lr if lr_cond is None else float(lr_cond)
+        return [{"params": cond_params, "lr": eff_lr, "name": "cond"}]
+
+    if stage_freeze_mode == "dit_lora":
+        raw.requires_grad_(False)
+        attach_dit_lora(raw, rank=int(dit_lora_rank), alpha=float(2 * int(dit_lora_rank)))
+        init_discourse_zero(raw)
+        cond_params: list[torch.nn.Parameter] = []
+        lora_params: list[torch.nn.Parameter] = []
+        for name, param in raw.named_parameters():
+            if name.endswith((".lora_A", ".lora_B")):
+                param.requires_grad_(True)
+                lora_params.append(param)
+            elif _is_cond_pathway_param(name, include_discourse=True):
+                param.requires_grad_(True)
+                cond_params.append(param)
+        groups: list[dict[str, object]] = []
+        if cond_params:
+            groups.append({"params": cond_params, "lr": lr if lr_cond is None else float(lr_cond), "name": "cond"})
+        if lora_params:
+            groups.append(
+                {"params": lora_params, "lr": lr if lr_backbone is None else float(lr_backbone), "name": "backbone_lora"}
+            )
+        return groups
+
+    # stage_freeze_mode == "none"
+    if lr_cond is None and lr_backbone is None:
+        return [{"params": [p for p in raw.parameters() if p.requires_grad], "lr": lr, "name": "all"}]
+    cond_params = []
+    backbone_params = []
+    for name, param in raw.named_parameters():
+        if not param.requires_grad:
+            continue
+        if _is_cond_pathway_param(name, include_discourse=True):
+            cond_params.append(param)
+        else:
+            backbone_params.append(param)
+    groups = []
+    if cond_params:
+        groups.append({"params": cond_params, "lr": lr if lr_cond is None else float(lr_cond), "name": "cond"})
+    if backbone_params:
+        groups.append({"params": backbone_params, "lr": lr if lr_backbone is None else float(lr_backbone), "name": "backbone"})
+    return groups
+
+
+def _build_optimizer_schedule(
+    param_groups: list[dict[str, object]],
+    lr: float,
+    weight_decay: float,
+    steps: int,
+    warmup_steps: int,
+):
+    if steps < 1 or warmup_steps < 0:
+        raise ValueError("steps must be positive and warmup_steps nonnegative")
+    if len(param_groups) == 1 and param_groups[0].get("name") == "all":
+        return optimizer_schedule(param_groups[0]["params"], lr, weight_decay, steps, warmup_steps)
+    all_params = [p for g in param_groups for p in g["params"]]
+    if not all_params:
+        raise ValueError("No trainable parameters selected by stage_freeze_mode")
+    use_fused = all(p.is_cuda for p in all_params)
+    opt_groups = [{"params": g["params"], "lr": g["lr"]} for g in param_groups if g["params"]]
+    try:
+        optimizer = torch.optim.AdamW(opt_groups, lr=lr, weight_decay=weight_decay, fused=use_fused)
+    except (TypeError, RuntimeError):
+        optimizer = torch.optim.AdamW(opt_groups, lr=lr, weight_decay=weight_decay)
+
+    def factor(step):
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        progress = (step - warmup_steps) / max(steps - warmup_steps, 1)
+        return 0.5 * (1 + math.cos(math.pi * min(1.0, progress)))
+
+    return optimizer, torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
+def _save_cfm_checkpoint(directory, model, metrics, *, stats=None, encoder=None):
+    """Save checkpoint, merging any attached DiT LoRA into a clone so safetensors stays 177/181-tensor."""
+    to_save = merge_dit_lora(model, inplace=False) if has_dit_lora(model) else model
+    save_checkpoint(directory, to_save, "cfm", metrics, stats=stats, encoder=encoder)
+
+
 @dataclass
 class TrainingCFMConfig(CFMConfig):
     supported_controls: tuple[str, ...] = ()
@@ -413,7 +599,7 @@ class ConditionalDataset(OD3MShardDataset):
 
 
 @torch.no_grad()
-def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
+def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout, *, discourse_state=None):
     """Build t=1 prefix states, replacing rollout rows with batched detached model samples.
 
     Batches all rollout rows together and, when ``window_frames`` is finite, seeds pre-window
@@ -447,10 +633,12 @@ def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
             cache = HistoryKVCache(window_frames=model.config.window_frames)
             prefix_ids = chunk_ids[history[row]]
             cids = prefix_ids.unique_consecutive().tolist()
+            row_disc = None if discourse_state is None else discourse_state[row:row+1]
             for k, cid in enumerate(cids):
                 idx = (chunk_ids == cid) & history[row]
                 sample, cache = model.sample_chunk_cached(
                     b["cond_tokens"][row:row+1], int(idx.sum()), b["duration_frames"][row:row+1],
+                    discourse_state=row_disc,
                     cond_mask=b["cond_mask"][row:row+1] & b["caption_valid"][row],
                     frame_offset=int(idx.nonzero()[0].item()), kv_cache=cache, num_steps=2,
                     commit_to_cache=(k < len(cids) - 1))
@@ -470,6 +658,7 @@ def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
     cond_tokens = b["cond_tokens"][rows_idx]
     cond_mask = b["cond_mask"][rows_idx] & b["caption_valid"][rows_idx][:, None]
     dur = b["duration_frames"][rows_idx]
+    sub_disc = None if discourse_state is None else discourse_state[rows_idx]
     cache = HistoryKVCache(window_frames=W)
     all_from_zero = bool((roll_start == 0).all().item())
     rel_offset = 0
@@ -492,12 +681,12 @@ def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
             model.encode_history_chunk(
                 z_seed, cond_tokens, dur, kv_cache=cache, frame_offset=0,
                 phase_frame_offset=seed_phase_off, chunk_ids=seed_cids,
-                window_frames=W, cond_mask=cond_mask, padding_mask=seed_valid,
+                window_frames=W, discourse_state=sub_disc, cond_mask=cond_mask, padding_mask=seed_valid,
             )
             model.encode_history_chunk(
                 z_seed, cond_tokens, dur, kv_cache=cache.uncond, frame_offset=0,
                 phase_frame_offset=seed_phase_off, chunk_ids=seed_cids,
-                window_frames=W, cond_mask=torch.zeros_like(cond_mask), padding_mask=seed_valid,
+                window_frames=W, discourse_state=sub_disc, cond_mask=torch.zeros_like(cond_mask), padding_mask=seed_valid,
             )
             rel_offset = max_seed
 
@@ -520,6 +709,7 @@ def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
         phase_off = (rel_offset + cur_rel) if all_from_zero else (roll_start + cur_rel)
         sample, cache = model.sample_chunk_cached(
             cond_tokens, clen, dur,
+            discourse_state=sub_disc,
             cond_mask=cond_mask,
             frame_offset=rel_offset + cur_rel,
             phase_frame_offset=phase_off,
@@ -537,7 +727,7 @@ def _committed_inputs(model, vae, b, z, chunk_ids, history, rollout):
     return state, supported & history[..., None]
 
 
-def _prepare_flow_forcing(model, vae, b, z, ids, enabled):
+def _prepare_flow_forcing(model, vae, b, z, ids, enabled, *, discourse_state=None):
     """Build explicit flow-forcing tensors without dynamic forward hooks (torch.compile-safe)."""
     valid = b["padding_mask"]
     if not enabled:
@@ -555,7 +745,9 @@ def _prepare_flow_forcing(model, vae, b, z, ids, enabled):
     if not history.any():
         return times, supervised, None, None, None
     rollout = torch.cat([s.use_rollout_history for s in schedules])
-    committed, replace_mask = _committed_inputs(model, vae, b, z, ids, history, rollout)
+    committed, replace_mask = _committed_inputs(
+        model, vae, b, z, ids, history, rollout, discourse_state=discourse_state
+    )
     # compute_loss applies padding_mask to its reductions. Only attention needs
     # the larger mask and committed states, shared between true and foil passes.
     return times, supervised, committed, replace_mask, valid
@@ -632,11 +824,18 @@ def _sample_self_supervised_anchors(
 
 
 def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., teacher=False,
-          flow_forcing=False, anchor_prob=0., anchor_noise_std=0.04):
+          flow_forcing=False, anchor_prob=0., anchor_noise_std=0.04,
+          discourse_dropout_prob=0., status_contrastive_pairs=False, face_head_loss_scale=1.0):
     valid = b["padding_mask"]
     ids = build_explicit_chunk_ids(valid.shape[1], model.config.chunk_size, valid.device,
                                    first_chunk_frames=model.config.first_chunk_frames)
     z = vae.normalize(encode_batch(vae, b, chunk_ids=ids).mu) if model.config.mode == "euclidean_fk" else None
+    discourse_state = b.get("discourse_state")
+    if discourse_state is not None and model.training and discourse_dropout_prob > 0.0:
+        keep_disc = (
+            torch.rand((discourse_state.shape[0], 1), device=discourse_state.device) >= float(discourse_dropout_prob)
+        )
+        discourse_state = torch.where(keep_disc, discourse_state, torch.zeros_like(discourse_state))
     anchor_latents = anchor_mask = None
     use_anchor_step = False
     if anchor_prob > 0.0 and z is not None and float(torch.rand((), device="cpu").item()) < anchor_prob:
@@ -646,11 +845,15 @@ def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., te
         use_anchor_step = True
     indices = None
     if pair_weight and not use_anchor_step and len(b["text"]) > 1:
-        indices = make_derangement_pair_indices(len(b["text"]), texts=b["text"])
-    times, supervised, committed, replace_mask, attn_pad = _prepare_flow_forcing(model, vae, b, z, ids, flow_forcing)
+        status_labels = b.get("status_label") if status_contrastive_pairs else None
+        indices = make_derangement_pair_indices(len(b["text"]), texts=b["text"], status_labels=status_labels)
+    times, supervised, committed, replace_mask, attn_pad = _prepare_flow_forcing(
+        model, vae, b, z, ids, flow_forcing, discourse_state=discourse_state
+    )
     return model.compute_loss(
         b["cond_tokens"], cond_mask=b["cond_mask"], padding_mask=supervised, t=times, chunk_ids=ids,
         duration_censor_type=b["duration_censor_code"], caption_valid=b["caption_valid"],
+        discourse_state=discourse_state,
         target_latents=z, target_root_xyz=b["root_xyz"], target_rot=b["rot6d"],
         target_face_weights=b["face_weights"], target_duration_frames=b["duration_frames"],
         anchor_latents=anchor_latents, anchor_mask=anchor_mask,
@@ -658,7 +861,7 @@ def _loss(model, vae, b, *, fk_weight=0., duration_weight=0., pair_weight=0., te
         vae=vae, fk_loss_weight=fk_weight, duration_loss_weight=duration_weight, pair_weight=pair_weight,
         pair_indices=indices, pair_projection=model.pair_projection, pair_target_embeddings=b["pooled_embeddings"],
         return_teacher=teacher, committed_state=committed, committed_replace_mask=replace_mask,
-        attention_padding_mask=attn_pad)
+        attention_padding_mask=attn_pad, face_head_loss_scale=face_head_loss_scale)
 
 
 def _intervention_rows(val, max_pairs=16):
@@ -686,7 +889,12 @@ def _intervention_rows(val, max_pairs=16):
     for i in ordered_indices:
         rec = val.records[i]
         row = val.cache.get(rec.meta["clip_id"])
-        tokens = val.condition(row, rec.meta.get("nmm_tags", []))["cond_tokens"]
+        tags = list(rec.meta.get("nmm_tags", []))
+        if getattr(val, "status_cache", None) is not None:
+            st = val.status_cache.get(rec.meta["clip_id"])
+            if st is not None and st["control_tags"]:
+                tags = list(dict.fromkeys([*tags, *st["control_tags"]]))
+        tokens = val.condition(row, tags)["cond_tokens"]
         if first is None:
             first = (i, rec.text, tokens)
         elif fallback is None and first[1] != rec.text and not torch.equal(first[2], tokens):
@@ -709,8 +917,9 @@ def validate_cfm(model, vae, loader, intervention, device, samples_dir, sample_s
     duration_error, rows = 0., 0
     for i, batch in enumerate(loader):
         b = on_device(batch, device)
+        disc = b.get("discourse_state")
         losses = _loss(model, vae, b)
-        duration = model.predict_duration(b["cond_tokens"], cond_mask=b["cond_mask"]).mean_frames
+        duration = model.predict_duration(b["cond_tokens"], discourse_state=disc, cond_mask=b["cond_mask"]).mean_frames
         complete = b["caption_valid"] & (b["duration_censor_code"] == 0)
         duration_error += (duration - b["duration_frames"]).abs()[complete].sum().item()
         rows += complete.sum().item()
@@ -726,6 +935,7 @@ def validate_cfm(model, vae, loader, intervention, device, samples_dir, sample_s
             supports[key] = supports.get(key, 0) + count
         if i == 0:
             result = model.sample(b["cond_tokens"][:1], cond_mask=b["cond_mask"][:1],
+                                  discourse_state=None if disc is None else disc[:1],
                                   duration_frames=int(b["duration_frames"][0]), vae=vae, num_steps=sample_steps,
                                   cfg_scales=CFG_SCALES, generator=torch.Generator(device=device).manual_seed(seed))
             export_sample(samples_dir / "val_gen_000.od3m",
@@ -750,7 +960,8 @@ def validate_cfm(model, vae, loader, intervention, device, samples_dir, sample_s
         metrics.update(eval_collapse.evaluate_caption_intervention(
             model, state_t=obj["state_t"], t=obj["t"], target_velocity=obj["target_velocity"],
             target_motion=target, cond_tokens=b["cond_tokens"], cond_mask=b["cond_mask"],
-            padding_mask=b["padding_mask"], foil_indices=foil, observed_channels=obs_ch,
+            padding_mask=b["padding_mask"], discourse_state=b.get("discourse_state"),
+            foil_indices=foil, observed_channels=obs_ch,
             require_equal_length=matched, vae=vae, num_steps=sample_steps, seed=seed))
     return json_metrics(metrics)
 
@@ -762,18 +973,29 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
               duration_use_length_feature=False, first_chunk_frames=None, window_frames=None,
               latent_layout=None, flow_forcing=None, supported_controls=None,
               curriculum_preset=None, curriculum_json=None, init_cfm_dir=None, log_every=1,
-              length_bucket_pool=1, compile_model=False, anchor_prob=0.0, anchor_noise_std=0.04):
+              length_bucket_pool=1, compile_model=False, anchor_prob=0.0, anchor_noise_std=0.04,
+              stage_freeze_mode: StageFreezeMode = "none", lr_cond: float | None = None,
+              lr_backbone: float | None = None, dit_lora_rank: int = 16,
+              init_cond_proj_ridge: str | Path | None = None, status_cache_path: str | Path | None = None,
+              discourse_dropout_prob: float = 0.20, status_contrastive_pairs: bool = False,
+              face_head_loss_scale: float = 1.0, lora_adapter_dir: str | Path | None = None,
+              backbone_type: BackboneType = "auto"):
     if eval_every < 1 or sample_steps < 1:
         raise ValueError("eval_every and sample_steps must be positive")
     if length_bucket_pool < 1:
         raise ValueError("length_bucket_pool must be positive")
+    if not (0.0 <= float(discourse_dropout_prob) <= 1.0):
+        raise ValueError(f"discourse_dropout_prob must lie in [0, 1], got {discourse_dropout_prob}")
+    if float(face_head_loss_scale) <= 0.0:
+        raise ValueError(f"face_head_loss_scale must be positive, got {face_head_loss_scale}")
     torch.manual_seed(seed)
     device, out_dir = resolve_device(device), Path(out_dir)
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     out_dir.mkdir(parents=True, exist_ok=True)
     opts = dict(release_track=release_track, sign_language=sign_language, max_frames=max_frames,
-                embedding_cache_path=embedding_cache_path, require_valid_caption=True)
+                embedding_cache_path=embedding_cache_path, status_cache_path=status_cache_path,
+                require_valid_caption=True)
     train = ConditionalDataset(shard_paths, split="train", **opts)
     val = ConditionalDataset(shard_paths, split="val", **opts)
     if pair_weight and min(batch_size, len(train)) < 2:
@@ -806,7 +1028,13 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
         loader = make_loader(train, batch_size, shuffle=True, workers=workers, pin_memory=pin)
     val_loader = make_loader(val, batch_size, workers=workers, pin_memory=pin)
     vae = load_vae(vae_dir, device)
-    encoder = train.cache.metadata
+    encoder = dict(train.cache.metadata)
+    eff_backbone_type = backbone_type if backbone_type != "auto" else encoder.get("backbone_type", "auto")
+    eff_lora_adapter_dir = str(lora_adapter_dir) if lora_adapter_dir is not None else encoder.get("lora_adapter_dir")
+    encoder["backbone_type"] = eff_backbone_type
+    encoder["lora_adapter_dir"] = eff_lora_adapter_dir
+    encoder.setdefault("lora_sha256", None)
+    encoder.setdefault("num_hidden_layers", 0)
     if config is not None:
         config = TrainingCFMConfig.from_dict(config.to_dict())
     elif init_cfm_dir is not None:
@@ -818,13 +1046,28 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
     if layout != vae.config.latent_layout:
         raise ValueError("CFM latent_layout must match its VAE")
     dims = tuple(part.stop - part.start for part in vae.config.latent_slices.values())
-    controls = canonical_controls(config.supported_controls if supported_controls is None else supported_controls)
+    raw_controls = config.supported_controls if supported_controls is None else supported_controls
+    if isinstance(raw_controls, Sequence) and not isinstance(raw_controls, str) and list(raw_controls) == ["pillar_a"]:
+        raw_controls = PILLAR_A_CONTROLS
+    controls = canonical_controls(raw_controls)
     if controls:
-        tag_encoder = CaptionEncoder(encoder["model_name"], encoder["backend"], device=device,
-                                     max_text_len=encoder["max_text_len"], cond_dim=encoder["cond_dim"],
-                                     dtype=encoder["encoder_dtype"])
+        tag_encoder = CaptionEncoder(
+            encoder["model_name"],
+            encoder["backend"],
+            device=device,
+            max_text_len=encoder["max_text_len"],
+            cond_dim=encoder["cond_dim"],
+            dtype=encoder["encoder_dtype"],
+            backbone_type=eff_backbone_type,
+            lora_adapter_dir=eff_lora_adapter_dir,
+        )
         train.control_vectors = val.control_vectors = {tag: pooled for tag, (_, pooled) in
                                                        zip(controls, tag_encoder.encode(controls), strict=True)}
+        if encoder["backend"] == "hf":
+            encoder["backbone_type"] = tag_encoder.backbone_type
+            encoder["num_hidden_layers"] = tag_encoder.num_hidden_layers
+            if tag_encoder.lora_sha256 is not None:
+                encoder["lora_sha256"] = tag_encoder.lora_sha256
         del tag_encoder
     if first_chunk_frames is None:
         first_chunk_frames = config.first_chunk_frames or vae.config.first_chunk_frames
@@ -847,12 +1090,33 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
     vae = UnscalingVAEDecoderWrapper(vae, **stats).to(device).eval()
     model = PrecisionFlowHead(config).to(device)
     if warm_state is not None:
-        model.load_state_dict(warm_state, strict=True)
+        if stage_freeze_mode != "none" or init_cond_proj_ridge is not None:
+            missing, unexpected = model.load_state_dict(warm_state, strict=False)
+            allowed_missing = {"pair_projection.weight"}
+            allowed_unexpected = {"pair_projection.weight"}
+            bad_missing = [k for k in missing if k not in allowed_missing]
+            bad_unexpected = [k for k in unexpected if k not in allowed_unexpected]
+            if bad_missing or bad_unexpected:
+                raise RuntimeError(
+                    f"Incompatible warm-start state_dict: missing={bad_missing}, unexpected={bad_unexpected}"
+                )
+        else:
+            model.load_state_dict(warm_state, strict=True)
+    if init_cond_proj_ridge is not None:
+        apply_ridge_cond_proj_warm_start(model, init_cond_proj_ridge, reset_pair_projection=True)
+    param_groups = configure_stage_freeze_mode(
+        model,
+        stage_freeze_mode,
+        dit_lora_rank=dit_lora_rank,
+        lr=lr,
+        lr_cond=lr_cond,
+        lr_backbone=lr_backbone,
+    )
     if compile_model and hasattr(torch, "compile"):
         for blk in model.blocks:
             blk.compile(dynamic=True)
         model.compile(dynamic=True)
-    optimizer, schedule = optimizer_schedule(model.parameters(), lr, weight_decay, steps, warmup_steps)
+    optimizer, schedule = _build_optimizer_schedule(param_groups, lr, weight_decay, steps, warmup_steps)
     intervention = _intervention_rows(val)
     it, best = (iter(loader) if curriculum_sampler is not None else batches(loader)), float("inf")
     skipped = 0
@@ -873,7 +1137,10 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
         optimizer.zero_grad(set_to_none=True)
         losses = _loss(model, vae, b, fk_weight=fk_loss_weight, duration_weight=duration_loss_weight,
                        pair_weight=pair_weight, flow_forcing=config.flow_forcing,
-                       anchor_prob=anchor_prob, anchor_noise_std=anchor_noise_std)
+                       anchor_prob=anchor_prob, anchor_noise_std=anchor_noise_std,
+                       discourse_dropout_prob=discourse_dropout_prob,
+                       status_contrastive_pairs=status_contrastive_pairs,
+                       face_head_loss_scale=face_head_loss_scale)
         lr_now = optimizer.param_groups[0]["lr"]
         norm, reason = guarded_step(losses["total"], model, optimizer, schedule, grad_clip_norm)
         skipped += int(reason is not None)
@@ -895,10 +1162,10 @@ def train_cfm(shard_paths, out_dir, *, vae_dir, embedding_cache_path, config=Non
                         torch.cuda.manual_seed(seed)
                 metrics.update(validate_cfm(model, vae, val_loader, intervention, device, out_dir / "samples",
                                             sample_steps, seed))
-            save_checkpoint(out_dir / "latest", model, "cfm", metrics, stats=stats, encoder=encoder)
+            _save_cfm_checkpoint(out_dir / "latest", model, metrics, stats=stats, encoder=encoder)
             if metrics["val_fm_loss"] < best:
                 best = metrics["val_fm_loss"]
-                save_checkpoint(out_dir / "best", model, "cfm", metrics, stats=stats, encoder=encoder)
+                _save_cfm_checkpoint(out_dir / "best", model, metrics, stats=stats, encoder=encoder)
         if should_log:
             log_step(out_dir, metrics)
     return metrics
@@ -928,6 +1195,17 @@ def main():
     parser.add_argument("--compile", dest="compile_model", action="store_true")
     parser.add_argument("--anchor-prob", type=float, default=0.0)
     parser.add_argument("--anchor-noise-std", type=float, default=0.04)
+    parser.add_argument("--stage-freeze-mode", choices=("none", "cond_warmup", "dit_lora"), default="none")
+    parser.add_argument("--lr-cond", type=float, default=None)
+    parser.add_argument("--lr-backbone", type=float, default=None)
+    parser.add_argument("--dit-lora-rank", type=int, default=16)
+    parser.add_argument("--init-cond-proj-ridge", type=Path, default=None)
+    parser.add_argument("--status-cache-path", type=Path, default=None)
+    parser.add_argument("--discourse-dropout-prob", type=float, default=0.20)
+    parser.add_argument("--status-contrastive-pairs", action="store_true", default=False)
+    parser.add_argument("--face-head-loss-scale", type=float, default=1.0)
+    parser.add_argument("--lora-adapter-dir", type=Path, default=None)
+    parser.add_argument("--backbone-type", choices=("auto", "qwen3", "qwen3_5_vl"), default="auto")
     args = vars(parser.parse_args())
     path = args.pop("model_config")
     config = TrainingCFMConfig.from_dict(json.loads(path.read_text())) if path else None

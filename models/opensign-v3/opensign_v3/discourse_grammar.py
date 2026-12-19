@@ -35,6 +35,12 @@ import torch
 import torch.nn.functional as F
 
 from .clause_compiler import modal_classes, source_negations
+from .hksl_numerals import (
+    MAX_HKSL_CARDINAL,
+    digits_str_to_hksl_glosses,
+    int_to_hksl_glosses,
+    parse_chinese_numeral_text,
+)
 
 LocusSlot = Literal["NONE", "SIGNER", "ADDRESSEE", "LOC_L", "LOC_R", "LOC_FAR_L", "LOC_FAR_R"]
 DiscourseRelation = Literal["NONE", "CONTRAST", "CONDITION", "CAUSE", "RESULT", "BEFORE", "SEQUENCE", "PURPOSE"]
@@ -74,9 +80,24 @@ _ATTRIBUTION_VERBS: tuple[str, ...] = (
 
 # HKSL agreeing / directional verbs encoding spatial movement from actor_locus -> recipient_locus
 _DIRECTIONAL_VERBS: tuple[str, ...] = (
-    "話俾", "交俾", "送俾", "寄俾", "借俾", "俾", "交給", "送給", "給",
-    "幫助", "幫", "問", "告訴", "通知", "教", "提醒", "支持", "反對", "等", "睇",
+    "話俾", "交俾", "送俾", "寄俾", "借俾", "俾", "畀", "交給", "送給", "給",
+    "幫助", "幫", "問", "告訴", "通知", "教", "提醒", "轉介", "支持", "反對", "等", "睇",
 )
+
+# Cantonese / Chinese passive construction markers and disambiguation guards
+_PASSIVE_MARKERS: tuple[str, ...] = ("被", "畀", "俾")
+_DATIVE_COMPOUND_PREFIXES: frozenset[str] = frozenset("話交送寄借留寫遞還找")
+_PASSIVE_PRE_GAP_BLOCK_RE = re.compile(r"[，,。！？!?；;留交送借寫拿攞買煮倒斟]")
+_PASSIVE_BARE_DATIVE_OBJ_RE = re.compile(
+    r"^(?:[一二兩两三四五六七八九十幾几啲]?[本張個隻杯碗粒份包盒樽枝條架])?"
+    r"(?:錢|書|水|湯|飯|茶|藥|嘢|票|卡|信|筆|紙|衫|鞋|糖|餅|果|禮物|資料|文件|"
+    r"電話|號碼|時間|機會|貼士|醫療券|津貼|身分證|身份證)$"
+)
+_TRAILING_PARTICLE_RE = re.compile(r"[咗過緊埋晒啦呀啊囉嘅呢嗎嘛。！？!?，,；;\s]+$")
+_NOT_YET_ADV_RE = re.compile(r"仲未|重未|仍未|還未|还未|還沒|还没|尚未|暫未|暂未|都未")
+_NOT_YET_EXCLUDED_PRE: frozenset[str] = frozenset("從从並并絕绝")
+_NOT_YET_EXCLUDED_POST: frozenset[str] = frozenset("來来必知")
+_ZH_NUM_SPAN_RE = re.compile(r"[零〇一二兩两三四五六七八九十百千萬万億亿]+")
 
 # Cantonese / HKSL Figure-Ground locative pattern:
 # e.g. "本書擺喺張枱上面" -> Ground("枱") + Figure("書") + Locative("上面")
@@ -104,6 +125,7 @@ _RELATION_PREFIXES: tuple[tuple[str, DiscourseRelation], ...] = (
     ("只要", "CONDITION"),
     ("假如", "CONDITION"),
     ("萬一", "CONDITION"),
+    ("除非", "CONDITION"),
     ("因為", "CAUSE"),
     ("由於", "CAUSE"),
     ("所以", "RESULT"),
@@ -130,9 +152,24 @@ class DiscourseState:
     locus_to_referent: dict[LocusSlot, str] = field(default_factory=dict)
     last_third_person_locus: LocusSlot = "NONE"
     active_speaker_locus: LocusSlot = "SIGNER"
+    _lru_order: list[LocusSlot] = field(default_factory=list)
+    overflow_transitions: list[dict[str, str]] = field(default_factory=list)
+
+    def _touch_lru(self, slot: LocusSlot) -> None:
+        if slot not in _THIRD_PERSON_LOCI:
+            return
+        if slot in self._lru_order:
+            self._lru_order.remove(slot)
+        self._lru_order.append(slot)
 
     def bind_referent(self, name: str) -> LocusSlot:
-        """Assign an injective spatial locus to a referent (or return its existing locus)."""
+        """Assign an injective spatial locus to a referent (or return its existing locus).
+
+        When all 4 third-person loci are occupied (5th+ distinct 3P referent), performs an
+        atomic LRU eviction updating BOTH ``referent_to_locus`` and ``locus_to_referent``
+        so no two referents ever silently collide on one slot, and records an explicit
+        ``overflow_reanchor`` transition.
+        """
         clean = name.strip()
         if not clean:
             return "NONE"
@@ -142,6 +179,7 @@ class DiscourseState:
             return "ADDRESSEE"
         if clean in _THIRD_PRONOUNS:
             if self.last_third_person_locus != "NONE":
+                self._touch_lru(self.last_third_person_locus)
                 return self.last_third_person_locus
             # Allocate a default third-person locus if pronoun appears before named referent
             return self.bind_referent("__3P__")
@@ -149,18 +187,34 @@ class DiscourseState:
             slot = self.referent_to_locus[clean]
             if slot in _THIRD_PERSON_LOCI:
                 self.last_third_person_locus = slot
+                self._touch_lru(slot)
             return slot
         for slot in _THIRD_PERSON_LOCI:
             if slot not in self.locus_to_referent:
                 self.referent_to_locus[clean] = slot
                 self.locus_to_referent[slot] = clean
                 self.last_third_person_locus = slot
+                self._touch_lru(slot)
                 return slot
-        # Epoch full (>4 distinct 3P referents): reuse least-recent non-last slot deterministically
-        fallback = "LOC_R" if self.last_third_person_locus == "LOC_L" else "LOC_L"
-        self.referent_to_locus[clean] = fallback
-        self.last_third_person_locus = fallback
-        return fallback
+        # Epoch full (>4 distinct 3P referents): atomic LRU eviction + explicit overflow re-anchor
+        candidates = [s for s in self._lru_order if s in _THIRD_PERSON_LOCI and s != self.last_third_person_locus]
+        if not candidates:
+            candidates = [s for s in _THIRD_PERSON_LOCI if s != self.last_third_person_locus]
+        evict_slot: LocusSlot = candidates[0] if candidates else "LOC_L"
+        evicted_referent = self.locus_to_referent.get(evict_slot)
+        if evicted_referent is not None and self.referent_to_locus.get(evicted_referent) == evict_slot:
+            del self.referent_to_locus[evicted_referent]
+        self.referent_to_locus[clean] = evict_slot
+        self.locus_to_referent[evict_slot] = clean
+        self.last_third_person_locus = evict_slot
+        self._touch_lru(evict_slot)
+        self.overflow_transitions.append({
+            "event": "overflow_reanchor",
+            "slot": evict_slot,
+            "evicted_referent": evicted_referent or "",
+            "new_referent": clean,
+        })
+        return evict_slot
 
     def export_loci_anchors(self) -> dict[str, str | None]:
         """Return Bridge wire-compatible `loci_anchors` map (`LOC_L`, `LOC_R`, ...)."""
@@ -191,10 +245,12 @@ class ClauseSpatialDirective:
     gloss_override: tuple[str, ...] = ()
     extra_nmm_cues: tuple[str, ...] = ()
     compiler_source: Literal["deterministic_discosign", "xgrammar_qwen3_verified"] = "deterministic_discosign"
+    is_passive: bool = False
+    overflow_reanchors: tuple[tuple[str, str, str], ...] = ()
 
 
 def detect_modal_polarity(clause_text: str, base_polarity: str) -> ModalPolarity:
-    """Refine coarse polarity into HKSL's 5-way modal/aspect distinction."""
+    """Refine coarse polarity into HKSL's 6-way modal/aspect distinction."""
     t = clause_text.strip()
     if base_polarity == "unresolved":
         return "unresolved"
@@ -202,10 +258,17 @@ def detect_modal_polarity(clause_text: str, base_polarity: str) -> ModalPolarity
         return "affirmative"
     if base_polarity == "neg_modal":
         return "neg_modal"
-    if "prohibitive" in modal_classes([m.group() for m in source_negations(t)]):
+    neg_matches = source_negations(t)
+    if "prohibitive" in modal_classes([m.group() for m in neg_matches]):
         return "prohibitive"
-    if any(m in t for m in ("仲未", "還未", "還沒", "未食", "未去", "未到", "未做", "未見", "未完")):
+    if _NOT_YET_ADV_RE.search(t):
         return "not_yet"
+    for m in neg_matches:
+        if m.group() == "未":
+            prev_ch = t[m.start() - 1] if m.start() > 0 else ""
+            next_ch = t[m.end()] if m.end() < len(t) else ""
+            if prev_ch not in _NOT_YET_EXCLUDED_PRE and next_ch not in _NOT_YET_EXCLUDED_POST:
+                return "not_yet"
     return "negative"
 
 
@@ -216,7 +279,7 @@ def detect_discourse_relation(clause_text: str) -> DiscourseRelation:
             return rel
     if any(k in t for k in ("但係", "但是", "點知")):
         return "CONTRAST"
-    if any(k in t for k in ("如果", "只要", "假如")):
+    if any(k in t for k in ("如果", "只要", "假如", "除非")):
         return "CONDITION"
     return "NONE"
 
@@ -276,10 +339,15 @@ def analyze_clause_discourse(
     found_mentions.sort(key=lambda x: x[0])
 
     # Bind loci in chronological appearance order
+    overflow_before = len(state.overflow_transitions)
     bound_mentions: list[tuple[int, str, LocusSlot]] = []
     for pos, name, _ in found_mentions:
         slot = state.bind_referent(name)
         bound_mentions.append((pos, name, slot))
+    clause_reanchors = tuple(
+        (tr["slot"], tr["evicted_referent"], tr["new_referent"])
+        for tr in state.overflow_transitions[overflow_before:]
+    )
 
     # 4. Attributed Speaker / Role Shift detection (e.g. "特首話...", "市民覺得...", "佢話...")
     role_shift: LocusSlot = "NONE"
@@ -291,26 +359,76 @@ def analyze_clause_discourse(
                 state.active_speaker_locus = slot
                 break
 
-    # 5. Directional / Agreeing Verb extraction (actor_locus -> recipient_locus)
+    # 5. Cantonese / Chinese Passive Construction Detection BEFORE active directional verbs!
+    # Pattern: [Patient NP] + (被 | 畀 | 俾) + [Agent NP] + [Predicate Verb]
+    # e.g. "病人畀醫生轉介" / "病人被醫生轉介" -> actor=醫生 (LOC_R), recipient=病人 (LOC_L), verb=轉介
     actor_locus: LocusSlot = "NONE"
     recipient_locus: LocusSlot = "NONE"
     dir_verb = ""
-    for v in _DIRECTIONAL_VERBS:
-        vpos = t.find(v)
-        if vpos < 0:
-            continue
-        # Find nearest participant before verb (actor) and after verb (recipient)
-        before = [m for m in bound_mentions if m[0] + len(m[1]) <= vpos]
-        after_m = [m for m in bound_mentions if m[0] >= vpos + len(v)]
-        if before and after_m:
-            a_slot = before[-1][2]
-            r_slot = after_m[0][2]
-            # Formal Law 11 (Locus Injectivity): distinct roles must occupy distinct loci!
+    is_passive = False
+    for marker in _PASSIVE_MARKERS:
+        search_from = 0
+        while True:
+            mpos = t.find(marker, search_from)
+            if mpos < 0:
+                break
+            search_from = mpos + 1
+            if marker in ("畀", "俾") and mpos > 0 and t[mpos - 1] in _DATIVE_COMPOUND_PREFIXES:
+                continue
+            before = [m for m in bound_mentions if m[0] + len(m[1]) <= mpos]
+            after_m = [m for m in bound_mentions if m[0] >= mpos + len(marker)]
+            if not before or not after_m:
+                continue
+            patient = before[-1]
+            agent = after_m[0]
+            pre_gap = t[patient[0] + len(patient[1]):mpos].strip()
+            post_gap = t[mpos + len(marker):agent[0]].strip()
+            if len(pre_gap) > 3 or _PASSIVE_PRE_GAP_BLOCK_RE.search(pre_gap):
+                continue
+            if len(post_gap) > 2:
+                continue
+            raw_tail = t[agent[0] + len(agent[1]):].strip()
+            clean_tail = _TRAILING_PARTICLE_RE.sub("", raw_tail).strip()
+            if not clean_tail:
+                continue
+            if marker in ("畀", "俾") and _PASSIVE_BARE_DATIVE_OBJ_RE.match(clean_tail):
+                # Active dative ("我俾你錢" / "爸爸俾我書"): keep active order
+                continue
+            a_slot = agent[2]
+            r_slot = patient[2]
             if a_slot != "NONE" and r_slot != "NONE" and a_slot != r_slot:
                 actor_locus = a_slot
                 recipient_locus = r_slot
-                dir_verb = v
+                is_passive = True
+                # Identify predicate verb from tail after agent
+                matched_v = next((dv for dv in _DIRECTIONAL_VERBS if dv in clean_tail), "")
+                if matched_v:
+                    dir_verb = matched_v
+                else:
+                    cjk_m = re.match(r"[\u4e00-\u9fff]{1,2}", clean_tail)
+                    dir_verb = cjk_m.group(0) if cjk_m else clean_tail[:2]
                 break
+        if is_passive:
+            break
+
+    # 6. Active Directional / Agreeing Verb extraction (actor_locus -> recipient_locus)
+    if not is_passive:
+        for v in _DIRECTIONAL_VERBS:
+            vpos = t.find(v)
+            if vpos < 0:
+                continue
+            # Find nearest participant before verb (actor) and after verb (recipient)
+            before = [m for m in bound_mentions if m[0] + len(m[1]) <= vpos]
+            after_m = [m for m in bound_mentions if m[0] >= vpos + len(v)]
+            if before and after_m:
+                a_slot = before[-1][2]
+                r_slot = after_m[0][2]
+                # Formal Law 10 & Law 15 (Locus Injectivity): distinct non-NONE loci!
+                if a_slot != "NONE" and r_slot != "NONE" and a_slot != r_slot:
+                    actor_locus = a_slot
+                    recipient_locus = r_slot
+                    dir_verb = v
+                    break
 
     return ClauseSpatialDirective(
         clause_index=clause_index,
@@ -325,6 +443,8 @@ def analyze_clause_discourse(
         gloss_override=fg or (),
         extra_nmm_cues=tuple(dict.fromkeys(extra_nmms)),
         compiler_source="deterministic_discosign",
+        is_passive=is_passive,
+        overflow_reanchors=clause_reanchors,
     )
 
 
@@ -342,16 +462,56 @@ def should_invoke_llm_grammar(text: str, num_clauses: int) -> bool:
     return len(clean) >= 14
 
 
+def _glosses_conserve_quantity(d: str, glosses: Sequence[str], joined: str) -> bool:
+    """Check whether LLM gloss sequence conserves source Arabic digit string ``d``.
+
+    Accepts exact Arabic digits, exact digit-by-digit HKSL glosses (e.g. ``'007'`` -> ``'零零七'``,
+    ``'999'`` -> ``'九九九'``), AND valid Chinese/HKSL place-value numeral glosses (e.g.
+    ``'56'`` -> ``['五', '十', '六']`` or ``['五十六']``, ``'25000'`` -> ``['兩萬五']``).
+    """
+    d_clean = d.replace(",", "").strip()
+    if not d_clean:
+        return True
+    # 1. Exact Arabic match with digit boundary protection
+    if re.search(rf"(?<!\d){re.escape(d_clean)}(?!\d)", joined) or (
+        d != d_clean and d in joined
+    ):
+        return True
+    if not d_clean.isdigit():
+        return False
+    # 2. Exact digit-by-digit HKSL representation (works for leading-zero IDs like 007 and 999)
+    digits_zh = "".join(digits_str_to_hksl_glosses(d_clean))
+    if digits_zh in joined:
+        return True
+    # Leading-zero identifiers (e.g. 007) MUST match literally or digit-by-digit, never as cardinal 7
+    if len(d_clean) > 1 and d_clean.startswith("0"):
+        return False
+    val = int(d_clean)
+    # 3. Canonical place-value HKSL gloss string
+    if 0 <= val <= MAX_HKSL_CARDINAL:
+        pv_zh = "".join(int_to_hksl_glosses(val, style="place_value"))
+        if pv_zh in joined:
+            return True
+    # 4. Parse Chinese/Cantonese numeral spans across joined & individual glosses
+    parsed_vals: set[int] = set()
+    for candidate_text in (joined, *glosses):
+        for span in _ZH_NUM_SPAN_RE.findall(candidate_text):
+            pv = parse_chinese_numeral_text(span)
+            if pv is not None:
+                parsed_vals.add(pv)
+    return val in parsed_vals
+
+
 def _verify_llm_clause_safety(
     src_polarity: str,
     src_digits: set[str],
     llm_clause: dict[str, Any],
 ) -> tuple[bool, str]:
-    """Formal Bidirectional Safety Verifier (Council 1 & Bend v2 Law 12).
+    """Formal Bidirectional Safety Verifier (polarity, numeral, and spatial-locus invariants).
 
     Rejects ANY LLM grammar proposal that:
       - flips polarity (affirmative <-> negative/prohibitive/neg_modal/not_yet),
-      - drops a required source digit/numeral,
+      - drops a required source digit/numeral (accepting valid HKSL Chinese numeral glosses),
       - collapses distinct actor/recipient loci onto the same spatial slot, or
       - emits empty glosses.
     """
@@ -367,16 +527,16 @@ def _verify_llm_clause_safety(
     if gloss_modals != expected_modals:
         return False, "modal_gloss_mismatch"
 
-    # Check actor/recipient locus injectivity (Bend Law 11)
+    # Check actor/recipient locus injectivity (Bend Laws 10 & 15)
     a_loc = str(llm_clause.get("actor_locus") or "NONE")
     r_loc = str(llm_clause.get("recipient_locus") or "NONE")
     if a_loc != "NONE" and r_loc != "NONE" and a_loc == r_loc:
         return False, f"locus_collision({a_loc})"
 
-    # Ensure no source digit was hallucinated away
+    # Ensure no source digit/quantity was hallucinated away (supports HKSL Chinese numeral glosses!)
     joined = "".join(glosses)
     for d in src_digits:
-        if d not in joined:
+        if not _glosses_conserve_quantity(d, glosses, joined):
             return False, f"missing_quantity({d})"
 
     return True, ""
@@ -578,6 +738,7 @@ def build_utterance_discourse_directives(
         "llm_latency_ms": 0.0,
         "llm_reject_reason": "",
         "loci_anchors": state.export_loci_anchors(),
+        "overflow_transitions": list(state.overflow_transitions),
     }
 
     if (
@@ -597,8 +758,8 @@ def build_utterance_discourse_directives(
             verified_directives: list[ClauseSpatialDirective] = []
             all_ok = True
             for lg, det, lc in zip(ledgers, det_directives, llm_clauses):
-                # Extract required literal Arabic digits / Chinese numeral tokens from source clause
-                src_digits = set(re.findall(r"[0-9]+", lg.text))
+                # Extract required Arabic digits (keeping comma-grouped numbers intact)
+                src_digits = {m.replace(",", "") for m in re.findall(r"\d{1,3}(?:,\d{3})+|\d+", lg.text)}
                 ok, reason = _verify_llm_clause_safety(det.modal_polarity, src_digits, lc)
                 if not ok:
                     all_ok = False

@@ -1,6 +1,5 @@
-# Stage 1 — Continuous 30 Hz 4-Branch Part-Factorized Motion VAE on DGX Spark GB10
-# Matches docs/OPENDEAF-100X-SOTA-BLUEPRINT.md Sections 4.2, 5, 6.2 & 8.2.
-# Zero vector quantization; ~6.49M params; 100% Spark-native ($0 cloud, 3-8 GiB peak RAM).
+# Stage 1 — Continuous 30 Hz 4-Branch Part-Factorized Motion VAE
+# Zero vector quantization; ~6.49M params; 3-8 GiB peak RAM.
 
 stage: "stage1_continuous_vae"
 description: "OpenSign-v3 Stage 1 Continuous 30 Hz 4-Branch Motion VAE (DGX Spark GB10)"

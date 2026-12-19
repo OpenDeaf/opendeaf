@@ -246,6 +246,8 @@ def estimate_neural_text_tokens(text: str, nmm_tags: Sequence[str] = ()) -> int:
 def _clean_for_negation_scan(text: str) -> str:
     cleaned = (
         CLAUSE_FINAL_MEI.sub("", A_NOT_A.sub("", text))
+        .replace("唔該晒", "")
+        .replace("唔该晒", "")
         .replace("唔該", "")
         .replace("唔该", "")
         .replace("唔好意思", "")
@@ -549,7 +551,9 @@ def build_clause_plans(
     return tuple(plans)
 
 
-CLAUSE_FINAL_MEI = re.compile(r"未[呀啊呢啦]?(?=$|[?？!！。，,、\s])")
+CLAUSE_FINAL_MEI = re.compile(
+    r"(?<=[\u3400-\u9fff])(?<![仲還还仍尚暫暂從从並并絕绝都重我你佢他她])未[呀啊呢啦]?(?=$|[?？!！，,、\s])"
+)
 NEG = re.compile(
     r"唔|冇|咪|不是|不|別|别|没|沒|無|无|未|\b(?:no|not|never|cannot|without)\b|n't\b",
     re.I,
@@ -567,7 +571,8 @@ A_NOT_A = re.compile(
     r"係咪|系咪|有冇|有沒有|有没有|([\u3400-\u9fff]{1,2})(?:唔|不)\1"
 )
 YN = re.compile(
-    r"[?？]|[嗎吗嘛]|未[呀啊呢啦]?(?=$|[?？!！。，,、\s])|"
+    r"[?？]|[嗎吗嘛]|"
+    r"(?<=[\u3400-\u9fff])(?<![仲還还仍尚暫暂從从並并絕绝都重我你佢他她])未[呀啊呢啦]?(?=$|[?？!！，,、\s])|"
     r"係咪|系咪|是不是|有冇|要不要|好唔好|得唔得|"
     r"^(?:do|did|does|are|is|can|could|would|will|have|has)\s+(?:you|I|we|they|he|she|it|the|this|that)\b",
     re.I,
@@ -688,11 +693,8 @@ def local_plan(req: PlanRequest) -> SignPlan:
         if len(parts) > 1 and all(len(rows) == 1 for rows in parts):
             matches = [rows[0] for rows in parts]
     tags: list[Tag] = []
-    polarity_text = (
-        _norm_apostrophes(CLAUSE_FINAL_MEI.sub("", A_NOT_A.sub("", text)))
-        .replace("唔該", "")
-        .replace("唔该", "")
-        .replace("唔好意思", "")
+    polarity_text = _clean_for_negation_scan(
+        _norm_apostrophes(unicodedata.normalize("NFKC", text))
     )
     if NEG.search(polarity_text):
         tags.append("[HEADSHAKE_NEG]")

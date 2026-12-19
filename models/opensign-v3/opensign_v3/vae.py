@@ -1,6 +1,6 @@
 """Stage 1 Continuous 30 Hz Part-Factorized Motion VAE (4-group legacy & 6-group v5.0).
 
-Architecture (``OPENDEAF-100X-SOTA-BLUEPRINT.md`` & ``V5-ARCHITECTURE-AND-BIOMECHANICS-DEEP-ITERATION.md``):
+Architecture:
   - **Zero vector quantization** — pure continuous Gaussian VAE with reparameterization.
   - **Legacy 4-group layout** (``latent_layout="4group"``, default for v2.1 checkpoint parity):
       * ``body``       : 135D -> 32D latent  (root_xyz 3D + 22 body bones * 6D)

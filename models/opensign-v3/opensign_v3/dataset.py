@@ -4,7 +4,13 @@ from __future__ import annotations
 import glob
 import hashlib
 import json
+import os
+import shutil
+import sqlite3
+import subprocess
 import tarfile
+import threading
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Literal, Sequence
@@ -13,11 +19,79 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
+TRACK_ORDER: dict[str, int] = {"commercial_apache": 0, "commercial_sam": 1, "research": 2}
+
+
+def compute_file_sha256(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compress_zstd(data: bytes, level: int = 3) -> bytes:
+    """Compress bytes to RFC 8878 Zstandard via `zstandard` or the `zstd` CLI."""
+    try:
+        import zstandard as zstd  # type: ignore[import-not-found]
+
+        return zstd.ZstdCompressor(level=level).compress(data)
+    except ImportError:
+        pass
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise RuntimeError("Neither `zstandard` Python package nor `zstd` CLI is installed.")
+    proc = subprocess.run(
+        [zstd_bin, f"-{int(level)}", "-q", "-c"],
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def decompress_zstd(data: bytes) -> bytes:
+    """Decompress RFC 8878 Zstandard bytes via `zstandard` or the `zstd` CLI."""
+    try:
+        import zstandard as zstd  # type: ignore[import-not-found]
+
+        return zstd.ZstdDecompressor().decompress(data)
+    except ImportError:
+        pass
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise RuntimeError("Neither `zstandard` Python package nor `zstd` CLI is installed.")
+    proc = subprocess.run(
+        [zstd_bin, "-d", "-q", "-c"],
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
 ShardPaths = str | Path | Iterable[str | Path]
 CaptionSampling = Literal["priority", "random_dual"]
 CaptionMode = Literal["legacy", "language_prefix"]
 MOTION_KEYS = ("root_xyz", "rot6d", "face_weights", "contact_word", "bone_mask", "face_mask", "padding_mask")
 DURATION_CENSOR_CODES = {"complete": 0, "right_censored_gt": 1, "lower_bound_ge": 2, "interior_uninformative": 3}
+_STATUS_BLOB_DTYPES = {"float16": torch.float16, "float32": torch.float32}
+_CONTRASTIVE_STATUS_PAIRS: tuple[tuple[int, int], ...] = (
+    (1, 2),  # NEGATED <-> NOT_YET (highest priority)
+    (3, 5),  # PROHIBITED <-> NOT_REQUIRED
+    (1, 3),  # NEGATED <-> PROHIBITED
+    (2, 5),  # NOT_YET <-> NOT_REQUIRED
+    (0, 1),  # ASSERTED <-> NEGATED
+    (0, 2),  # ASSERTED <-> NOT_YET
+    (0, 3),  # ASSERTED <-> PROHIBITED
+    (0, 4),  # ASSERTED <-> UNSPECIFIED
+    (0, 5),  # ASSERTED <-> NOT_REQUIRED
+    (1, 5),  # NEGATED <-> NOT_REQUIRED
+    (2, 3),  # NOT_YET <-> PROHIBITED
+    (1, 4),  # NEGATED <-> UNSPECIFIED
+    (2, 4),  # NOT_YET <-> UNSPECIFIED
+    (3, 4),  # PROHIBITED <-> UNSPECIFIED
+    (4, 5),  # UNSPECIFIED <-> NOT_REQUIRED
+)
 
 
 @dataclass
@@ -75,8 +149,6 @@ def _shards(paths: ShardPaths) -> list[Path]:
 
 
 def _release_track(track):
-    from opendeaf_lift3d.shard import TRACK_ORDER
-
     track = {"research_only": "research", "commercial": "commercial_apache"}.get(track, track)
     if track not in TRACK_ORDER:
         raise ValueError(f"Invalid release_track {track!r}")
@@ -212,8 +284,6 @@ def _caption_options(caption_mode, include_language_prefix, caption_sampling):
 
 def index_clips(shard_paths: ShardPaths, split=None, release_track=None, sign_language=None,
                 *, require_valid_caption: bool = False, manifest=None):
-    from opendeaf_lift3d.shard import TRACK_ORDER, compute_file_sha256
-
     if split not in (None, "train", "val", "test"):
         raise ValueError(f"Invalid split {split!r}")
     target = _release_track(release_track) if release_track is not None else None
@@ -323,12 +393,113 @@ def _nmm_tags(meta):
                               for tag in tags if tag.strip()))
 
 
+class StatusCache:
+    """Worker-safe read-only SQLite reader mapping clip_id -> 128D discourse_state + status_label + control_tags."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path).resolve()
+        if not self.path.is_file():
+            raise FileNotFoundError(f"Status cache not found: {self.path}")
+        self._local = threading.local()
+        self.metadata: dict = {}
+        try:
+            db = self._connect()
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "metadata" in tables:
+                row = db.execute("SELECT payload FROM metadata LIMIT 1").fetchone()
+                if row is not None:
+                    self.metadata = json.loads(row[0])
+            if "clip_status" in tables:
+                self._table = "clip_status"
+            elif "status" in tables:
+                self._table = "status"
+            else:
+                raise ValueError(f"Status cache {self.path} missing 'clip_status' table")
+            cols = {row[1] for row in db.execute(f"PRAGMA table_info({self._table})")}
+            self._id_col = "clip_id" if "clip_id" in cols else "id"
+            if self._id_col not in cols or not {"discourse_state", "status_label", "control_tags"} <= cols:
+                raise ValueError(f"Status cache {self.path} table {self._table!r} has incompatible columns {sorted(cols)}")
+            self._has_dtype_col = "dtype" in cols
+            self.discourse_dim = int(self.metadata.get("discourse_dim", 128))
+            if self.discourse_dim < 1:
+                raise ValueError(f"Invalid status cache discourse_dim {self.discourse_dim}")
+            self._default_dtype = self.metadata.get("dtype")
+            if self._default_dtype is not None and self._default_dtype not in _STATUS_BLOB_DTYPES:
+                raise ValueError(f"Unsupported status cache dtype {self._default_dtype!r}")
+        finally:
+            self.close()
+
+    def __getstate__(self):
+        return {k: v for k, v in vars(self).items() if k != "_local"}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._local = threading.local()
+
+    def _connect(self):
+        if getattr(self._local, "pid", None) != os.getpid():
+            self.close()
+            self._local.db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)
+            self._local.pid = os.getpid()
+        return self._local.db
+
+    def close(self) -> None:
+        if hasattr(self._local, "db"):
+            self._local.db.close()
+            del self._local.db, self._local.pid
+
+    def get(self, clip_id: str) -> dict | None:
+        cols = "discourse_state,status_label,control_tags" + (",dtype" if self._has_dtype_col else "")
+        row = self._connect().execute(
+            f"SELECT {cols} FROM {self._table} WHERE {self._id_col}=?",
+            (clip_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        blob, raw_label, raw_tags = row[:3]
+        dtype_name = row[3] if self._has_dtype_col else self._default_dtype
+        if dtype_name is None:
+            if len(blob) == self.discourse_dim * 2:
+                dtype_name = "float16"
+            elif len(blob) == self.discourse_dim * 4:
+                dtype_name = "float32"
+            else:
+                raise ValueError(f"Cannot infer discourse_state dtype for {clip_id} (bytes={len(blob)})")
+        if dtype_name not in _STATUS_BLOB_DTYPES:
+            raise ValueError(f"Unsupported discourse_state dtype {dtype_name!r} for {clip_id}")
+        src_dtype = _STATUS_BLOB_DTYPES[dtype_name]
+        if len(blob) != self.discourse_dim * src_dtype.itemsize:
+            raise ValueError(
+                f"Invalid discourse_state blob size for {clip_id}: expected "
+                f"{self.discourse_dim * src_dtype.itemsize}, got {len(blob)}"
+            )
+        vec = torch.frombuffer(bytearray(blob), dtype=src_dtype).float().clone()
+        if not torch.isfinite(vec).all():
+            raise ValueError(f"Non-finite discourse_state for {clip_id}")
+        status_label = int(raw_label)
+        if not (-1 <= status_label <= 5):
+            raise ValueError(f"Invalid status_label {status_label} for {clip_id}")
+        parsed_tags = json.loads(raw_tags) if raw_tags else []
+        if not isinstance(parsed_tags, list) or not all(isinstance(t, str) for t in parsed_tags):
+            raise ValueError(f"Invalid control_tags JSON for {clip_id}")
+        control_tags = list(dict.fromkeys(
+            "[HEADSHAKE_NEG]" if tag.strip() == "[NEG_HEADSHAKE]" else tag.strip()
+            for tag in parsed_tags if tag.strip()
+        ))
+        return {
+            "discourse_state": vec,
+            "status_label": status_label,
+            "control_tags": control_tags,
+        }
+
+
 class OD3MShardDataset(Dataset):
     """One clip per row. True padding_mask entries are valid observations."""
     def __init__(self, shard_paths: ShardPaths, *, split=None, release_track=None,
                  sign_language=None, window_frames=None, max_frames=None, embedding_cache_path=None,
-                 require_valid_caption: bool = False, manifest=None, caption_mode: CaptionMode | None = None,
-                 include_language_prefix: bool = False, caption_sampling: CaptionSampling | None = None):
+                 status_cache_path=None, require_valid_caption: bool = False, manifest=None,
+                 caption_mode: CaptionMode | None = None, include_language_prefix: bool = False,
+                 caption_sampling: CaptionSampling | None = None):
         if any(v is not None and v < 1 for v in (window_frames, max_frames)):
             raise ValueError("Frame limits must be positive")
         self.records = index_clips(shard_paths, split, release_track, sign_language,
@@ -339,6 +510,7 @@ class OD3MShardDataset(Dataset):
         if embedding_cache_path is not None:
             from .cache_embeddings import EmbeddingCache
             self.cache = EmbeddingCache(embedding_cache_path)
+        self.status_cache = StatusCache(status_cache_path) if status_cache_path is not None else None
         # A Phase 2 cache explicitly opts its training reader into its caption policy.
         # Uncached/Phase 1C reads and implicit validation always use the priority track.
         policy = self.cache.metadata if self.cache is not None else {}
@@ -358,7 +530,6 @@ class OD3MShardDataset(Dataset):
         return len(self.records)
 
     def __getitem__(self, index):
-        from opendeaf_lift3d.shard import decompress_zstd
         from opendeaf_pose import motion_v3 as wire
         from ._pipeline import frames_to_tensors, unpack_training_frames
 
@@ -404,6 +575,16 @@ class OD3MShardDataset(Dataset):
                 sample[k] = _pad_motion(sample[k], k, self.window_frames)
         if self.cache is not None:
             sample.update(self.cache.get(meta["clip_id"], prompt=prompt))
+        if self.status_cache is not None:
+            st = self.status_cache.get(meta["clip_id"])
+            if st is not None:
+                sample["discourse_state"] = st["discourse_state"]
+                sample["status_label"] = st["status_label"]
+                if st["control_tags"]:
+                    sample["nmm_tags"] = list(dict.fromkeys([*sample["nmm_tags"], *st["control_tags"]]))
+            else:
+                sample["discourse_state"] = torch.zeros(self.status_cache.discourse_dim, dtype=torch.float32)
+                sample["status_label"] = -1
         return sample
 
 
@@ -436,20 +617,99 @@ def collate_od3m_batch(samples):
         for k in ("cond_tokens", "cond_mask"):
             batch[k] = pad_sequence([s[k] for s in samples], batch_first=True)
         batch["pooled_embeddings"] = torch.stack([s["pooled_embedding"] for s in samples])
+    if any("discourse_state" in s for s in samples):
+        dim = next(s["discourse_state"].shape[-1] for s in samples if "discourse_state" in s)
+        batch["discourse_state"] = torch.stack([
+            s["discourse_state"].float() if "discourse_state" in s else torch.zeros(dim, dtype=torch.float32)
+            for s in samples
+        ])
+    if any("status_label" in s for s in samples):
+        batch["status_label"] = torch.tensor([int(s.get("status_label", -1)) for s in samples], dtype=torch.long)
     return batch
 
 
+def _caption_group_derangement(rows: list[int], texts: Sequence[str] | None, generator: torch.Generator | None) -> dict[int, int]:
+    """Rotate shuffled caption groups over ``rows`` to maximize different-caption pairs."""
+    perm = torch.randperm(len(rows), generator=generator).tolist()
+    groups: dict[object, list[int]] = {}
+    for p in perm:
+        idx = rows[p]
+        groups.setdefault(texts[idx] if texts is not None else idx, []).append(idx)
+    ordered = [idx for bucket in groups.values() for idx in bucket]
+    shift = min(max(map(len, groups.values())), len(ordered) - 1)
+    rotated = ordered[shift:] + ordered[:shift]
+    return dict(zip(ordered, rotated, strict=True))
+
+
 def make_derangement_pair_indices(batch_size: int, texts: Sequence[str] | None = None,
-                                  generator: torch.Generator | None = None):
-    """Rotate shuffled caption groups to maximize the number of different-caption pairs."""
+                                  generator: torch.Generator | None = None,
+                                  *, status_labels: Sequence[int] | torch.Tensor | None = None):
+    """Rotate shuffled caption groups (or prioritize opposite-status pairs) into a fixed-point-free derangement."""
     if batch_size < 2 or (texts is not None and len(texts) != batch_size):
         raise ValueError("Derangement needs at least two rows and one caption per row")
-    order = torch.randperm(batch_size, generator=generator)
-    groups = {}
-    for i in order.tolist():
-        groups.setdefault(texts[i] if texts is not None else i, []).append(i)
-    order = torch.tensor([i for rows in groups.values() for i in rows])
-    shift = min(max(map(len, groups.values())), batch_size - 1)
-    indices = torch.empty_like(order)
-    indices[order] = order.roll(shift)
+    if status_labels is None:
+        order = torch.randperm(batch_size, generator=generator)
+        groups = {}
+        for i in order.tolist():
+            groups.setdefault(texts[i] if texts is not None else i, []).append(i)
+        order = torch.tensor([i for rows in groups.values() for i in rows])
+        shift = min(max(map(len, groups.values())), batch_size - 1)
+        indices = torch.empty_like(order)
+        indices[order] = order.roll(shift)
+        return indices
+
+    labels = status_labels.detach().cpu().tolist() if isinstance(status_labels, torch.Tensor) else list(status_labels)
+    if len(labels) != batch_size:
+        raise ValueError("status_labels length must equal batch_size")
+
+    shuffled = torch.randperm(batch_size, generator=generator).tolist()
+    buckets: dict[int, list[int]] = {}
+    for idx in shuffled:
+        lbl = int(labels[idx])
+        if lbl >= 0:
+            buckets.setdefault(lbl, []).append(idx)
+
+    pairs: list[tuple[int, int]] = []
+    matched: set[int] = set()
+    for a, b in _CONTRASTIVE_STATUS_PAIRS:
+        pool_a = buckets.get(a, [])
+        pool_b = buckets.get(b, [])
+        while pool_a and pool_b:
+            i = pool_a.pop()
+            pick = len(pool_b) - 1
+            if texts is not None:
+                for pos in range(len(pool_b) - 1, -1, -1):
+                    if texts[pool_b[pos]] != texts[i]:
+                        pick = pos
+                        break
+            j = pool_b.pop(pick)
+            pairs.append((i, j))
+            matched.add(i)
+            matched.add(j)
+
+    leftover = [idx for idx in shuffled if idx not in matched]
+    if not pairs:
+        mapping = _caption_group_derangement(list(range(batch_size)), texts, generator)
+        return torch.tensor([mapping[i] for i in range(batch_size)], dtype=torch.long)
+
+    indices = torch.empty(batch_size, dtype=torch.long)
+    if len(leftover) == 1:
+        k = leftover[0]
+        u, v = pairs.pop()
+        for a, b in pairs:
+            indices[a] = b
+            indices[b] = a
+        # 3-cycle u -> v -> k -> u preserves opposite-status edge u -> v with zero fixed points.
+        indices[u] = v
+        indices[v] = k
+        indices[k] = u
+        return indices
+
+    for a, b in pairs:
+        indices[a] = b
+        indices[b] = a
+    if leftover:
+        rem_map = _caption_group_derangement(leftover, texts, generator)
+        for src, dst in rem_map.items():
+            indices[src] = dst
     return indices

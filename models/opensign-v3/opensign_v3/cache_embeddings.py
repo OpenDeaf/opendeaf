@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -11,11 +12,16 @@ import threading
 from contextlib import closing
 from itertools import islice
 from pathlib import Path
+from typing import Any, Literal
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from .dataset import CaptionMode, CaptionSampling, _caption_options, conditioning_prompt, index_clips
+
+BackboneType = Literal["auto", "qwen3", "qwen3_5_vl"]
+_QWEN_MLP_PROJECTIONS: tuple[str, ...] = ("gate_proj", "up_proj", "down_proj")
 
 
 def resolve_device(device):
@@ -27,40 +33,287 @@ CACHE_SCHEMA_VERSION = 2
 PAIRED_CACHE_VERSION = 3
 
 
+class MLPAdaptLoRA(nn.Module):
+    """FP32 low-rank MLP adapter matching od7_lora.Adapt (frozen base + FP32 A/B delta)."""
+
+    def __init__(self, base: nn.Linear, A: torch.Tensor, B: torch.Tensor, *, scale: float = 2.0) -> None:
+        super().__init__()
+        if not isinstance(base, nn.Linear):
+            raise TypeError(f"Expected nn.Linear base, got {type(base).__name__}")
+        self.base = base
+        self.scale = float(scale)
+        dev = base.weight.device
+        self.A = nn.Parameter(A.detach().to(device=dev, dtype=torch.float32).contiguous(), requires_grad=False)
+        self.B = nn.Parameter(B.detach().to(device=dev, dtype=torch.float32).contiguous(), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        delta = F.linear(F.linear(x.float(), self.A), self.B)
+        return self.base(x) + (self.scale * delta).to(x.dtype)
+
+
+def strip_qwen_visual_tower(full_model: nn.Module) -> bool:
+    """Delete Qwen3.5 VL vision tower (model.visual / model.model.visual) to save ~1.2 GiB VRAM."""
+    stripped = False
+    inner = getattr(full_model, "model", None)
+    if inner is not None and hasattr(inner, "visual"):
+        delattr(inner, "visual")
+        stripped = True
+    if hasattr(full_model, "visual"):
+        delattr(full_model, "visual")
+        stripped = True
+    return stripped
+
+
+def apply_qwen_mlp_lora(
+    language_model: nn.Module,
+    lora_adapter_dir: str | Path,
+    *,
+    merge_lora: bool = False,
+) -> dict[str, Any]:
+    """Restore od7_lora.py FP32 Adapt MLP LoRA onto layers[*].mlp.{gate_proj,up_proj,down_proj}.
+
+    Reads ``adapter.safetensors`` (and optional ``fit.json`` for rank/scale/checkpoint SHA-256).
+    When ``merge_lora=True``, folds ``W += scale * (B @ A)`` in FP32 back into each base weight
+    tensor; otherwise wraps each projection with :class:`MLPAdaptLoRA`.
+    """
+    from safetensors.torch import load_file
+
+    src = Path(lora_adapter_dir).expanduser()
+    if src.is_file() and src.suffix == ".safetensors":
+        adapter_file = src
+        adapter_dir = src.parent
+    else:
+        adapter_dir = src
+        adapter_file = adapter_dir / "adapter.safetensors"
+    if not adapter_file.is_file():
+        raise FileNotFoundError(f"Missing LoRA adapter weights: {adapter_file}")
+
+    lora_sha256 = hashlib.sha256(adapter_file.read_bytes()).hexdigest()
+    fit_path = adapter_dir / "fit.json"
+    fit_meta: dict[str, Any] = {}
+    if fit_path.is_file():
+        fit_meta = json.loads(fit_path.read_text(encoding="utf-8"))
+        expected_sha = fit_meta.get("checkpoint")
+        if expected_sha is not None and expected_sha != lora_sha256:
+            raise ValueError(
+                f"LoRA adapter SHA-256 mismatch for {adapter_file}: "
+                f"fit.json={expected_sha} vs actual={lora_sha256}"
+            )
+
+    tensors = load_file(str(adapter_file), device="cpu")
+    layers = getattr(language_model, "layers", None)
+    if layers is None:
+        raise ValueError("Expected Qwen language_model with .layers")
+
+    first_a_key = "layers.0.mlp.gate_proj.A"
+    if first_a_key not in tensors:
+        raise ValueError(f"Unexpected LoRA adapter keys (missing {first_a_key!r})")
+    inferred_rank = int(tensors[first_a_key].shape[0])
+    rank = int(fit_meta.get("rank", inferred_rank))
+    scale = float(fit_meta.get("scale", 2.0))
+    if rank != inferred_rank or rank < 1:
+        raise ValueError(f"LoRA rank mismatch: fit.json={rank} vs tensor={inferred_rank}")
+
+    used_keys: set[str] = set()
+    with torch.no_grad():
+        for idx, layer in enumerate(layers):
+            mlp = getattr(layer, "mlp", None)
+            if mlp is None:
+                raise ValueError(f"Layer {idx} missing .mlp")
+            for proj in _QWEN_MLP_PROJECTIONS:
+                k_a = f"layers.{idx}.mlp.{proj}.A"
+                k_b = f"layers.{idx}.mlp.{proj}.B"
+                if k_a not in tensors or k_b not in tensors:
+                    raise ValueError(f"Missing LoRA tensors {k_a!r} / {k_b!r} in {adapter_file}")
+                A = tensors[k_a]
+                B = tensors[k_b]
+                linear = getattr(mlp, proj)
+                if not isinstance(linear, nn.Linear):
+                    raise TypeError(f"Expected nn.Linear at layers.{idx}.mlp.{proj}, got {type(linear).__name__}")
+                if A.shape != (rank, linear.in_features) or B.shape != (linear.out_features, rank):
+                    raise ValueError(
+                        f"LoRA shape mismatch at layers.{idx}.mlp.{proj}: "
+                        f"A={tuple(A.shape)}, B={tuple(B.shape)} vs Linear({linear.in_features}, {linear.out_features})"
+                    )
+                if not (torch.isfinite(A).all().item() and torch.isfinite(B).all().item()):
+                    raise ValueError(f"Non-finite LoRA weights at layers.{idx}.mlp.{proj}")
+                if merge_lora:
+                    w = linear.weight.data
+                    delta = scale * (
+                        B.to(device=w.device, dtype=torch.float32) @ A.to(device=w.device, dtype=torch.float32)
+                    )
+                    w.copy_((w.float() + delta).to(w.dtype))
+                else:
+                    setattr(mlp, proj, MLPAdaptLoRA(linear, A, B, scale=scale))
+                used_keys.add(k_a)
+                used_keys.add(k_b)
+
+    extra = set(tensors.keys()) - used_keys
+    if extra:
+        raise ValueError(f"Unexpected extra LoRA keys in {adapter_file}: {sorted(extra)[:6]}")
+
+    return {
+        "lora_adapter_dir": str(adapter_dir),
+        "lora_sha256": lora_sha256,
+        "lora_rank": rank,
+        "lora_scale": scale,
+        "lora_merged": bool(merge_lora),
+    }
+
+
+def _load_local_first(cls, model_name, *, local_files_only=False, **kwargs):
+    try:
+        return cls.from_pretrained(model_name, local_files_only=True, **kwargs)
+    except OSError:
+        if local_files_only:
+            raise
+        return cls.from_pretrained(model_name, **kwargs)
+
+
+def resolve_backbone_type(
+    model_name: str | Path,
+    backbone_type: BackboneType = "auto",
+    *,
+    local_files_only: bool = False,
+) -> Literal["qwen3", "qwen3_5_vl"]:
+    if backbone_type not in ("auto", "qwen3", "qwen3_5_vl"):
+        raise ValueError(f"Unknown backbone_type {backbone_type!r}")
+    if backbone_type != "auto":
+        return backbone_type
+    from transformers import AutoConfig
+
+    cfg = _load_local_first(AutoConfig, model_name, local_files_only=local_files_only)
+    mtype = str(getattr(cfg, "model_type", "")).lower()
+    if mtype in ("qwen3_5", "qwen3_5_vl") or ("qwen3_5" in mtype and hasattr(cfg, "text_config")):
+        return "qwen3_5_vl"
+    return "qwen3"
+
+
 class CaptionEncoder:
     """The cache builder and serving engine share tokenization, truncation and pooling."""
     def __init__(self, model_name, backend, *, max_text_len, device, dtype, cond_dim=128,
-                 local_files_only=False):
+                 local_files_only=False, backbone_type: BackboneType = "auto",
+                 lora_adapter_dir: str | Path | None = None, merge_lora: bool = False,
+                 strip_visual: bool = True):
+        if backbone_type not in ("auto", "qwen3", "qwen3_5_vl"):
+            raise ValueError(f"Unknown backbone_type {backbone_type!r}")
         self.backend, self.model_name = backend, model_name
         self.device, self.max_text_len = resolve_device(device), max_text_len
         if max_text_len < 1 or cond_dim < 1 or dtype not in DTYPES:
             raise ValueError("Invalid caption encoder dimensions or dtype")
         self.storage_dtype = DTYPES[dtype]
         self.cond_dim = cond_dim
+        self.backbone_type: str = backbone_type
+        self.lora_adapter_dir: str | None = str(lora_adapter_dir) if lora_adapter_dir is not None else None
+        self.lora_sha256: str | None = None
+        self.lora_merged: bool = False
+        self.strip_visual: bool = bool(strip_visual)
+        self.num_hidden_layers: int = 0
         if backend == "hashed_test":
             return
         if backend != "hf":
             raise ValueError(f"Unknown text encoder backend {backend!r}")
         from transformers import AutoModel, AutoTokenizer
 
-        def load_local_first(cls, **kwargs):
-            try:
-                return cls.from_pretrained(model_name, local_files_only=True, **kwargs)
-            except OSError:
-                if local_files_only:
-                    raise
-                return cls.from_pretrained(model_name, **kwargs)
-
-        self.tokenizer = load_local_first(AutoTokenizer)
+        self.backbone_type = resolve_backbone_type(
+            model_name, backbone_type, local_files_only=local_files_only
+        )
+        self.tokenizer = _load_local_first(AutoTokenizer, model_name, local_files_only=local_files_only)
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.tokenizer.padding_side = "right"
         compute_dtype = DTYPES[dtype] if self.device.type != "cpu" else torch.float32
-        self.model = load_local_first(AutoModel, torch_dtype=compute_dtype).to(self.device).eval()
+
+        if self.backbone_type == "qwen3_5_vl":
+            from transformers import Qwen3_5ForConditionalGeneration
+
+            full_model = _load_local_first(
+                Qwen3_5ForConditionalGeneration,
+                model_name,
+                local_files_only=local_files_only,
+                torch_dtype=compute_dtype,
+            )
+            if strip_visual:
+                strip_qwen_visual_tower(full_model)
+            inner = getattr(full_model, "model", None)
+            if inner is not None and hasattr(inner, "language_model"):
+                lm = inner.language_model
+            elif hasattr(full_model, "language_model"):
+                lm = full_model.language_model
+            else:
+                lm = full_model
+            if strip_visual:
+                del full_model
+                gc.collect()
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            self.model = lm.to(self.device).eval()
+        else:
+            self.model = _load_local_first(
+                AutoModel, model_name, local_files_only=local_files_only, torch_dtype=compute_dtype
+            ).to(self.device).eval()
+
         self.model.requires_grad_(False)
         if hasattr(self.model.config, "use_cache"):
             self.model.config.use_cache = False
-        self.cond_dim = self.model.config.hidden_size
+
+        if lora_adapter_dir is not None:
+            lora_info = apply_qwen_mlp_lora(self.model, lora_adapter_dir, merge_lora=merge_lora)
+            self.lora_adapter_dir = lora_info["lora_adapter_dir"]
+            self.lora_sha256 = lora_info["lora_sha256"]
+            self.lora_merged = lora_info["lora_merged"]
+
+        self.cond_dim = int(self.model.config.hidden_size)
+        self.num_hidden_layers = int(getattr(self.model.config, "num_hidden_layers", 0))
+
+    @classmethod
+    def from_pretrained_components(
+        cls,
+        *,
+        model: torch.nn.Module | None,
+        tokenizer: Any | None,
+        model_name: str,
+        backend: str = "hf",
+        max_text_len: int = 96,
+        device: str | torch.device = "auto",
+        dtype: str = "bfloat16",
+        cond_dim: int | None = None,
+        backbone_type: str = "qwen3_5_vl",
+        lora_sha256: str | None = None,
+        lora_merged: bool = True,
+        strip_visual: bool = True,
+    ) -> "CaptionEncoder":
+        """Wrap an already-loaded language backbone (e.g. from unified OpenDeaf1 safetensors)."""
+        obj = cls.__new__(cls)
+        obj.backend = backend
+        obj.model_name = model_name
+        obj.device = resolve_device(device)
+        obj.max_text_len = int(max_text_len)
+        obj.storage_dtype = DTYPES[dtype]
+        obj.backbone_type = backbone_type
+        obj.lora_adapter_dir = None
+        obj.lora_sha256 = lora_sha256
+        obj.lora_merged = bool(lora_merged)
+        obj.strip_visual = bool(strip_visual)
+        if backend == "hashed_test":
+            obj.model = None
+            obj.tokenizer = None
+            obj.cond_dim = int(cond_dim or 128)
+            obj.num_hidden_layers = 0
+            return obj
+        if model is None or tokenizer is None:
+            raise ValueError("HF CaptionEncoder.from_pretrained_components requires model and tokenizer")
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "right"
+        obj.tokenizer = tokenizer
+        obj.model = model.to(obj.device).eval()
+        obj.model.requires_grad_(False)
+        if hasattr(obj.model.config, "use_cache"):
+            obj.model.config.use_cache = False
+        obj.cond_dim = int(cond_dim or obj.model.config.hidden_size)
+        obj.num_hidden_layers = int(getattr(obj.model.config, "num_hidden_layers", 0))
+        return obj
 
     def _hashed_tokens(self, prompt):
         # One vector per character. Hash its trailing 1/2/3-grams and add a position signal.
@@ -97,7 +350,10 @@ def build_embedding_cache(shard_paths, output_path, *, model_name_or_path="Qwen/
                           backend="hf", max_text_len=64, batch_size=16, device="auto",
                           dtype="bfloat16", local_files_only=False, cond_dim=128, manifest=None,
                           release_track=None, caption_mode: CaptionMode | None = None,
-                          include_language_prefix: bool = False, caption_sampling: CaptionSampling = "priority"):
+                          include_language_prefix: bool = False, caption_sampling: CaptionSampling = "priority",
+                          backbone_type: BackboneType = "auto", lora_adapter_dir: str | Path | None = None,
+                          merge_lora: bool = False, strip_visual: bool = True,
+                          text_encoder_json_path: str | Path | None = None):
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
     prefix = _caption_options(caption_mode, include_language_prefix, caption_sampling)
@@ -105,10 +361,24 @@ def build_embedding_cache(shard_paths, output_path, *, model_name_or_path="Qwen/
     records = index_clips(shard_paths, release_track=release_track, require_valid_caption=True, manifest=manifest)
     if not records:
         raise ValueError("No caption records in the supplied shards")
-    encoder = CaptionEncoder(model_name_or_path, backend, max_text_len=max_text_len, device=device,
-                             dtype=dtype, local_files_only=local_files_only, cond_dim=cond_dim)
+    encoder = CaptionEncoder(
+        model_name_or_path,
+        backend,
+        max_text_len=max_text_len,
+        device=device,
+        dtype=dtype,
+        local_files_only=local_files_only,
+        cond_dim=cond_dim,
+        backbone_type=backbone_type,
+        lora_adapter_dir=lora_adapter_dir,
+        merge_lora=merge_lora,
+        strip_visual=strip_visual,
+    )
     meta = dict(model_name=str(model_name_or_path) if backend == "hf" else "hashed_test",
-                backend=backend, max_text_len=max_text_len, cond_dim=encoder.cond_dim,
+                backend=backend, backbone_type=encoder.backbone_type,
+                lora_adapter_dir=encoder.lora_adapter_dir, lora_sha256=encoder.lora_sha256,
+                num_hidden_layers=encoder.num_hidden_layers,
+                max_text_len=max_text_len, cond_dim=encoder.cond_dim,
                 dtype=dtype, pooled_dtype="float32", encoder_dtype=dtype, count=len(records),
                 version=version, schema_version=version)
     if version == PAIRED_CACHE_VERSION:
@@ -154,6 +424,10 @@ def build_embedding_cache(shard_paths, output_path, *, model_name_or_path="Qwen/
                 src.backup(dst)
     finally:
         tmp_path.unlink(missing_ok=True)
+    if text_encoder_json_path is not None:
+        te_path = Path(text_encoder_json_path)
+        te_path.parent.mkdir(parents=True, exist_ok=True)
+        te_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return meta
 
 
@@ -254,6 +528,11 @@ def main():
     parser.add_argument("--device", default="auto")
     parser.add_argument("--dtype", choices=DTYPES, default="bfloat16")
     parser.add_argument("--local-files-only", action="store_true")
+    parser.add_argument("--backbone-type", choices=("auto", "qwen3", "qwen3_5_vl"), default="auto")
+    parser.add_argument("--lora-adapter-dir", type=Path, default=None)
+    parser.add_argument("--merge-lora", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--strip-visual", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--text-encoder-json", dest="text_encoder_json_path", type=Path, default=None)
     args = vars(parser.parse_args())
     print(json.dumps(build_embedding_cache(args.pop("shards"), args.pop("output"), **args)))
 

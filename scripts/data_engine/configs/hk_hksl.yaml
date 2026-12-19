@@ -1,0 +1,345 @@
+# OpenDeaf National-Scale Clean-Room Data Engine Configuration
+# Region: Hong Kong SAR — Hong Kong Cantonese (yue-Hant-HK) <-> Hong Kong Sign Language (HKSL / hks)
+# OpenDeaf Clean-Room Data Engine & 3D Pose QC Configuration
+
+schema_version: "opendeaf.data_engine.country.v1"
+profile_id: "hk_hksl"
+country_code: "HK"
+region_name: "Hong Kong SAR"
+spoken_language:
+  bcp47: "yue-Hant-HK"
+  iso639_3: "yue"
+  script: "Hant"
+  secondary_bcp47:
+    - "en-HK"
+    - "zh-Hant-HK"
+sign_language:
+  iso639_3: "hks"
+  name: "Hong Kong Sign Language (HKSL)"
+  signing_space_handedness: "right-handed"
+
+# ---------------------------------------------------------------------------
+# Clean-Room Licensing Split (Tier A / B / C / D Firewall)
+# ---------------------------------------------------------------------------
+licensing:
+  default_build_mode: "open_weights_commercial"
+  build_profiles:
+    open_weights_commercial:
+      allowed_tiers: ["A"]
+      require_attribution: true
+      forbid_noncommercial_rigs: true
+      description: "Clean-room commercial-safe open-weights training manifest (Tier A only)."
+    open_weights_sharealike:
+      allowed_tiers: ["A", "B"]
+      require_attribution: true
+      require_sharealike_notice: true
+      forbid_noncommercial_rigs: true
+      description: "Share-alike open-weights build (Tier A + Tier B; strictly blocks C/D)."
+    research_eval_only:
+      allowed_tiers: ["A", "B", "C"]
+      require_attribution: true
+      forbid_noncommercial_rigs: false
+      description: "Offline research & evaluation only (Tier C allowed; Tier D unconditionally blocked)."
+
+  tiers:
+    A:
+      name: "Commercial-Safe Open"
+      commercial_training_allowed: true
+      spdx_licenses:
+        - "CC0-1.0"
+        - "CC-BY-4.0"
+        - "CC-BY-3.0"
+        - "MIT"
+        - "Apache-2.0"
+        - "BSD-2-Clause"
+        - "BSD-3-Clause"
+        - "ODC-By-1.0"
+        - "HKSAR-OPEN-DATA-TERMS"
+        - "OGL-HK"
+        - "Public-Domain"
+    B:
+      name: "Share-Alike / Copyleft"
+      commercial_training_allowed: false
+      spdx_licenses:
+        - "CC-BY-SA-4.0"
+        - "CC-BY-SA-3.0"
+        - "ODbL-1.0"
+        - "GPL-3.0"
+        - "AGPL-3.0"
+    C:
+      name: "Research / Eval Only / MOU-Required"
+      commercial_training_allowed: false
+      spdx_licenses:
+        - "CC-BY-NC-4.0"
+        - "CC-BY-NC-SA-4.0"
+        - "CC-BY-NC-ND-4.0"
+        - "ACADEMIC-RESEARCH-ONLY"
+        - "MOU-REQUIRED"
+        - "SMPL-X-NC"
+        - "MANO-NC"
+        - "WiLoR-NC"
+    D:
+      name: "Red-Line Blocked"
+      commercial_training_allowed: false
+      spdx_licenses:
+        - "SCRAPED-UNLICENSED"
+        - "ALL-RIGHTS-RESERVED"
+        - "PROPRIETARY-CONFIDENTIAL"
+        - "PII-UNREDACTED"
+        - "UNKNOWN"
+
+  forbidden_rigs_in_commercial:
+    - "SMPL-X"
+    - "SMPL"
+    - "MANO"
+    - "WiLoR"
+
+# ---------------------------------------------------------------------------
+# Official & Community Data Endpoints (Explicit Tier Assignment)
+# ---------------------------------------------------------------------------
+sources:
+  # --- Tier A: Commercial-Safe Civic, Speech, Text, & Sign Sources ---
+  - dataset_id: "hk_data_gov_portal"
+    name: "DATA.GOV.HK Open Data Portal (CKAN API)"
+    kind: "civic_catalog_api"
+    endpoint: "https://data.gov.hk/en-data/api/3/action/package_search"
+    license_spdx: "HKSAR-OPEN-DATA-TERMS"
+    declared_tier: "A"
+    attribution: "HKSAR Government DATA.GOV.HK (Terms and Conditions of Use)"
+    rate_limit_rps: 1.0
+    languages: ["yue-Hant-HK", "zh-Hant-HK", "en-HK"]
+
+  - dataset_id: "hk_info_gov_rss_en"
+    name: "HKSAR info.gov.hk Press Releases RSS (English)"
+    kind: "gov_rss"
+    endpoint: "https://www.info.gov.hk/gia/rss/general_en.xml"
+    license_spdx: "HKSAR-OPEN-DATA-TERMS"
+    declared_tier: "A"
+    attribution: "Information Services Department, HKSAR Government"
+    rate_limit_rps: 0.5
+    languages: ["en-HK"]
+    boilerplate_strip: true
+
+  - dataset_id: "hk_info_gov_rss_zh"
+    name: "HKSAR info.gov.hk Press Releases RSS (Traditional Chinese)"
+    kind: "gov_rss"
+    endpoint: "https://www.info.gov.hk/gia/rss/general_zh.xml"
+    license_spdx: "HKSAR-OPEN-DATA-TERMS"
+    declared_tier: "A"
+    attribution: "Information Services Department, HKSAR Government"
+    rate_limit_rps: 0.5
+    languages: ["zh-Hant-HK", "yue-Hant-HK"]
+    boilerplate_strip: true
+
+  - dataset_id: "hk_legco_hansard_api"
+    name: "LegCo Open Data Hansard API (OData JSON)"
+    kind: "parliament_hansard_api"
+    endpoint: "https://app.legco.gov.hk/vrdb/odata/vHansard"
+    fallback_endpoint: "https://app.legco.gov.hk/OpenData/Hansard"
+    license_spdx: "HKSAR-OPEN-DATA-TERMS"
+    declared_tier: "A"
+    attribution: "Legislative Council of the Hong Kong Special Administrative Region"
+    rate_limit_rps: 1.0
+    languages: ["yue-Hant-HK", "zh-Hant-HK", "en-HK"]
+
+  - dataset_id: "hk_common_voice_yue"
+    name: "Mozilla Common Voice Cantonese (yue)"
+    kind: "speech_corpus"
+    endpoint: "https://commonvoice.mozilla.org/datasets"
+    hf_repo: "mozilla-foundation/common_voice_17_0"
+    subset: "yue"
+    license_spdx: "CC0-1.0"
+    declared_tier: "A"
+    attribution: "Mozilla Common Voice Contributors (CC0-1.0 Public Domain)"
+    languages: ["yue-Hant-HK"]
+
+  - dataset_id: "hk_hkcancor"
+    name: "Hong Kong Cantonese Corpus (HKCanCor)"
+    kind: "spoken_transcript_corpus"
+    endpoint: "https://github.com/fcbond/hkcancor"
+    license_spdx: "CC-BY-4.0"
+    declared_tier: "A"
+    attribution: "Luke & Wong, The Hong Kong Cantonese Corpus (CC BY 4.0)"
+    languages: ["yue-Hant-HK"]
+
+  - dataset_id: "fineweb2_yue_rescue"
+    name: "FineWeb-2 Cantonese Rescue Re-LID Slice"
+    kind: "web_corpus_relid"
+    endpoint: "https://huggingface.co/datasets/HuggingFaceFW/fineweb-2"
+    license_spdx: "ODC-By-1.0"
+    declared_tier: "A"
+    attribution: "HuggingFaceFW FineWeb-2 (ODC-By-1.0) + OpenDeaf Two-Stage Cantonese Rescue Re-LID"
+    languages: ["yue-Hant-HK"]
+    relid_rescue_enabled: true
+
+  - dataset_id: "popsign_asl_transfer"
+    name: "PopSign ASL Isolated Sign Transfer Corpus"
+    kind: "sign_video_pose"
+    endpoint: "https://www.popsign.org/"
+    license_spdx: "CC-BY-4.0"
+    declared_tier: "A"
+    attribution: "Georgia Tech PopSign ASL (CC BY 4.0)"
+    contains_pose_mesh: true
+    rig_backend: "opensign.vrm55.v1"
+
+  - dataset_id: "global_signbank"
+    name: "Global Signbank Lexical Metadata"
+    kind: "sign_lexicon"
+    endpoint: "https://signbank.cls.ru.nl/"
+    license_spdx: "CC-BY-4.0"
+    declared_tier: "A"
+    attribution: "Global Signbank Consortium (CC BY 4.0 / BSD)"
+
+  # --- Tier B: Share-Alike (Excluded from Strict Tier-A Commercial Builds) ---
+  - dataset_id: "wikipedia_zh_yue"
+    name: "Cantonese Wikipedia Dump (zh-yue)"
+    kind: "encyclopedia_text"
+    endpoint: "https://dumps.wikimedia.org/zh_yuewiki/"
+    license_spdx: "CC-BY-SA-4.0"
+    declared_tier: "B"
+    attribution: "Wikipedia Contributors (CC BY-SA 4.0)"
+    languages: ["yue-Hant-HK"]
+
+  # --- Tier C: Research / Eval / MOU-Only (Strictly Blocked in Commercial Training) ---
+  - dataset_id: "tvb_hksl_news"
+    name: "TVB-HKSL-News Broadcast Corpus"
+    kind: "sign_video_pose"
+    endpoint: "mou://hk-broadcast-tvb-hksl"
+    license_spdx: "ACADEMIC-RESEARCH-ONLY"
+    declared_tier: "C"
+    attribution: "TVB-HKSL-News Research Corpus (Restricted — Requires De-Identified 3D Pose CC-BY MOU)"
+    contains_pose_mesh: true
+    rig_backend: "opensign.vrm55.v1"
+
+  - dataset_id: "cuhk_cslds_hksl"
+    name: "CUHK CSLDS HKSL Linguistic Bank"
+    kind: "sign_lexicon"
+    endpoint: "mou://cuhk-cslds-hksl"
+    license_spdx: "MOU-REQUIRED"
+    declared_tier: "C"
+    attribution: "Centre for Sign Linguistics and Deaf Studies, CUHK (MOU Required)"
+
+  - dataset_id: "slco_hksl_eval"
+    name: "SLCO HKSL Community Sign Bank"
+    kind: "sign_video_pose"
+    endpoint: "mou://slco-hksl"
+    license_spdx: "CC-BY-NC-4.0"
+    declared_tier: "C"
+    attribution: "SLCO Hong Kong (Non-Commercial / Eval-Only)"
+
+  - dataset_id: "ha_smartpatient_pdf"
+    name: "Hospital Authority Smart Patient Medical Leaflets"
+    kind: "medical_civic_pdf"
+    endpoint: "https://www21.ha.org.hk/smartpatient/"
+    license_spdx: "MOU-REQUIRED"
+    declared_tier: "C"
+    attribution: "Hospital Authority Hong Kong (Requires Formal Licensing / MOU for Redistribution)"
+
+  # --- Tier D: Red-Line Blocked (Unconditionally Forbidden Everywhere) ---
+  - dataset_id: "unlicensed_youtube_scrape"
+    name: "Unlicensed Web / YouTube Raw Video Scrape"
+    kind: "blocked_scrape"
+    endpoint: "blocked://unlicensed-scrape"
+    license_spdx: "SCRAPED-UNLICENSED"
+    declared_tier: "D"
+    attribution: "BLOCKED"
+
+# ---------------------------------------------------------------------------
+# Two-Stage Cantonese Rescue Re-LID & CJK Deduplication Configuration
+# ---------------------------------------------------------------------------
+relid:
+  target_lang: "yue_Hant"
+  rescue_source_langs:
+    - "zho_Hant"
+    - "cmn_Hant"
+    - "zh"
+    - "zh-Hant"
+    - "zh-HK"
+    - "und"
+  min_cjk_chars: 12
+  min_cjk_ratio: 0.50
+  min_cantonese_density: 0.045
+  min_distinct_markers: 2
+  max_mandarin_dominance_ratio: 0.65
+  dedup:
+    method: "char_ngram_minhash_lsh"
+    ngram_size: 5
+    num_perm: 128
+    lsh_bands: 16
+    lsh_rows_per_band: 8
+    jaccard_threshold: 0.75
+    seed: 20261218
+
+# ---------------------------------------------------------------------------
+# Canonical Rig-Agnostic 3D Pose Format (Commercial-Safe MHR / Anny / VRM)
+# ---------------------------------------------------------------------------
+pose_format:
+  schema_id: "opendeaf.motion.v3"
+  rig_id: "opensign.vrm55.v1"
+  rig_agnostic_representation:
+    rotation_encoding: "rot6d"
+    num_bones: 55
+    root_translation_dims: 3
+    nmm_blendshapes_standard: "ARKit-52"
+    nmm_blendshapes_dims: 52
+    canonical_fps: 30
+    coordinate_frame: "right_handed_meters_y_up_z_forward"
+  commercial_safe_avatar_targets:
+    - name: "Meta MHR (Momentum Human Rig)"
+      license_spdx: "Apache-2.0"
+    - name: "NAVER Anny"
+      license_spdx: "Apache-2.0"
+    - name: "VRM 1.0 Humanoid"
+      license_spdx: "MIT"
+  commercial_safe_pose_extractors:
+    - name: "RTMW / DWPose"
+      license_spdx: "Apache-2.0"
+      role: "2D whole-body keypoints (body + hands + face)"
+    - name: "HaMeR"
+      license_spdx: "MIT"
+      role: "3D hand pose lifting (retarged to rig-agnostic rot6d; MANO weights excluded from open weights)"
+    - name: "4D-Humans"
+      license_spdx: "MIT"
+      role: "3D body trajectory prior (retarged to rig-agnostic rot6d)"
+  disallowed_commercial_mesh_licenses:
+    - "SMPL-X"
+    - "MANO"
+    - "WiLoR"
+
+# ---------------------------------------------------------------------------
+# Section 3.4 Deterministic Video & 3D Pose Quality Control Gate Thresholds
+# ---------------------------------------------------------------------------
+pose_qc:
+  version: "section3.4.v1"
+  min_resolution_px: 192
+  min_fps_keep: 24.0
+  min_fps_reject: 20.0
+  laplacian_blur:
+    variance_threshold: 50.0
+    max_blur_ratio_keep: 0.15
+    max_blur_ratio_quarantine: 0.30
+  rtmw_confidence:
+    min_torso_conf_keep: 0.65
+    min_torso_conf_reject: 0.50
+    min_hand_conf_keep: 0.50
+    min_hand_conf_reject: 0.35
+  reprojection_3d:
+    max_error_keep: 0.04
+    max_error_quarantine: 0.06
+  bone_length_cv:
+    max_cv_keep: 0.05
+    max_cv_quarantine: 0.08
+  wrist_kinematics:
+    left_wrist_bone_index: 9
+    right_wrist_bone_index: 13
+    max_teleport_m_per_frame_keep: 0.15
+    max_teleport_m_per_frame_quarantine: 0.25
+    max_teleport_frame_ratio_quarantine: 0.02
+    max_gimbal_flip_deg_per_frame_keep: 60.0
+    max_gimbal_flip_deg_per_frame_quarantine: 90.0
+    max_gimbal_flip_frame_ratio_quarantine: 0.02
+  signclip_alignment:
+    min_lag_sec_keep: 0.5
+    max_lag_sec_keep: 5.0
+    min_lag_sec_quarantine: 0.0
+    max_lag_sec_quarantine: 7.0

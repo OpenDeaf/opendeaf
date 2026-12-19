@@ -1,7 +1,6 @@
 """Canonical 55-bone ``opensign.vrm55.v1`` rig, SO(3) Lie operators, and differentiable FK.
 
-Matches ``packages/pose/spec/motion-v3/rig-vrm55.json`` and
-``docs/OPENDEAF-100X-SOTA-BLUEPRINT.md`` Section 5 bit-for-bit:
+Matches ``packages/pose/spec/motion-v3/rig-vrm55.json`` bit-for-bit:
   - Right-handed signer space in meters (+X signer-left, +Y up, +Z signer-forward).
   - Exact 55-bone topological ordering (parent[i] < i for all i > 0).
   - Local delta rotations represented as the first two columns of a 3x3 rotation matrix

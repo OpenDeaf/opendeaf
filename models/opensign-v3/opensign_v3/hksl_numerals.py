@@ -6,8 +6,8 @@ Runs BEFORE punctuation stripping and lexicon segmentation so Arabic digits (``5
 transduced into verified HKSL gloss sequences with exact rational quantities and literal
 identifier preservation.
 
-Formal property (``THM-NUM-1``):
-  For every integer ``n`` in ``[0, 99999]``,
+Formal property (``THM-NUM-1`` & ``THM-NUM-2``):
+  For every integer ``n`` in ``[0, 999999999999]``,
   ``parse_hksl_cardinal_glosses(int_to_hksl_glosses(n)) == n``.
 """
 
@@ -18,24 +18,34 @@ from fractions import Fraction
 import re
 from typing import Literal, Sequence
 
+MAX_HKSL_CARDINAL = 999_999_999_999
+
 _DIGIT_TO_ZH: tuple[str, ...] = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
 _ZH_TO_DIGIT: dict[str, int] = {
     "零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "两": 2,
     "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
 }
-_ZH_UNIT_VAL: dict[str, int] = {"十": 10, "百": 100, "千": 1000, "萬": 10000, "万": 10000}
+_ZH_SMALL_UNIT_VAL: dict[str, int] = {"十": 10, "百": 100, "千": 1000}
+_ZH_BIG_UNIT_VAL: dict[str, int] = {
+    "萬": 10_000, "万": 10_000, "億": 100_000_000, "亿": 100_000_000,
+}
+_ZH_UNIT_VAL: dict[str, int] = {**_ZH_SMALL_UNIT_VAL, **_ZH_BIG_UNIT_VAL}
 
 # Exact pattern order matters: match specific structured forms (clock, currency, route/ID,
 # year/date, decimal/cardinal) before bare numbers.
 _CLOCK_COLON_RE = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)")
-_HKD_PREFIX_RE = re.compile(r"(?:HK\$|US\$|\$)\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_HKD_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z])(HK\$|US\$|USD(?:\s*\$)?|HKD(?:\s*\$)?|CNY(?:\s*¥)?|RMB(?:\s*¥)?|EUR(?:\s*€)?|GBP(?:\s*£)?|¥|€|£|\$)\s*"
+    r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 _ARABIC_WITH_SUFFIX_RE = re.compile(
-    r"(?<!\d)(\d+(?:\.\d+)?)\s*"
+    r"(?<!\d)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*"
     r"(年|月|日|號|号|蚊|元|毫克|毫|克|粒|次|碗|分鐘|分钟|小時|小时|點半|点半|點|点|歲|岁|個|个|級|级|層|层|%)?"
 )
 _ZH_NUM_RUN_RE = re.compile(
-    r"(?<![一二兩两三四五六七八九十百千萬万零〇])"
-    r"([零〇一二兩两三四五六七八九十百千萬万]{1,9})"
+    r"(?<![一二兩两三四五六七八九十百千萬万億亿零〇])"
+    r"([零〇一二兩两三四五六七八九十百千萬万億亿]{1,16})"
     r"(點半|点半|點|点|分鐘|分钟|蚊|元|毫克|克|粒|次|碗|號|号|月|日|年|歲|岁|個|个|級|级|層|层)?"
 )
 
@@ -69,50 +79,20 @@ class QuantityObligation:
     glosses: tuple[str, ...]
 
 
-def int_to_hksl_glosses(n: int, *, style: Literal["place_value", "digits"] = "place_value") -> tuple[str, ...]:
-    """Convert integer ``0 <= n <= 99999`` to canonical HKSL gloss sequence.
-
-    ``place_value`` produces authentic Cantonese/HKSL structured numerals:
-      - ``0..9`` -> ``('零',) .. ('九',)``
-      - ``10`` -> ``('十',)``
-      - ``11`` -> ``('十一',)`` (or ``('十', '一')`` if expanded; we emit ``('十', '一')``
-        for uniform bijective composition and map ``10..19`` cleanly!)
-      - ``12`` -> ``('十', '二')``
-      - ``56`` -> ``('五', '十', '六')``
-      - ``78`` -> ``('七', '十', '八')``
-      - ``100`` -> ``('一', '百')``
-      - ``123`` -> ``('一', '百', '二', '十', '三')``
-      - ``205`` -> ``('二', '百', '零', '五')``
-      - ``245`` -> ``('二', '百', '四', '十', '五')``
-      - ``500`` -> ``('五', '百')``
-      - ``2026`` (in place_value) -> ``('二', '千', '零', '二', '十', '六')``
-    ``digits`` emits digit-by-digit (used for years ``2026``, hotlines ``999``, bus IDs ``78號``).
-    """
-    if type(n) is not int or n < 0 or n > 99999:
-        raise ValueError(f"HKSL numeral out of supported range [0, 99999]: {n!r}")
-
-    if style == "digits":
-        return tuple(_DIGIT_TO_ZH[int(ch)] for ch in str(n))
-
-    if n < 10:
-        return (_DIGIT_TO_ZH[n],)
-
+def _under_10000_to_glosses(n: int, *, has_higher: bool) -> list[str]:
+    """Convert ``1 <= n <= 9999`` to HKSL place-value glosses with optional higher-section zero."""
     out: list[str] = []
-    ten_thousands = n // 10000
-    rem = n % 10000
-    thousands = rem // 1000
-    rem %= 1000
+    thousands = n // 1000
+    rem = n % 1000
     hundreds = rem // 100
     rem %= 100
     tens = rem // 10
     ones = rem % 10
 
     need_zero = False
-    if ten_thousands:
-        out.extend((_DIGIT_TO_ZH[ten_thousands], "萬"))
     if thousands:
         out.extend((_DIGIT_TO_ZH[thousands], "千"))
-    elif out and (hundreds or tens or ones):
+    elif has_higher and (hundreds or tens or ones):
         need_zero = True
 
     if hundreds:
@@ -120,7 +100,7 @@ def int_to_hksl_glosses(n: int, *, style: Literal["place_value", "digits"] = "pl
             out.append("零")
             need_zero = False
         out.extend((_DIGIT_TO_ZH[hundreds], "百"))
-    elif out and (tens or ones):
+    elif (out or has_higher) and (tens or ones):
         need_zero = True
 
     if tens:
@@ -128,30 +108,77 @@ def int_to_hksl_glosses(n: int, *, style: Literal["place_value", "digits"] = "pl
             out.append("零")
             need_zero = False
         # Cantonese/HKSL omits leading 一 in 10..19 ONLY when there is no higher place value
-        if tens == 1 and not out:
+        if tens == 1 and not out and not has_higher:
             out.append("十")
         else:
             out.extend((_DIGIT_TO_ZH[tens], "十"))
-    elif out and ones:
+    elif (out or has_higher) and ones:
         need_zero = True
 
     if ones:
         if need_zero:
             out.append("零")
         out.append(_DIGIT_TO_ZH[ones])
+    return out
+
+
+def int_to_hksl_glosses(n: int, *, style: Literal["place_value", "digits"] = "place_value") -> tuple[str, ...]:
+    """Convert integer ``0 <= n <= 999_999_999_999`` to canonical HKSL gloss sequence.
+
+    ``place_value`` produces authentic Cantonese/HKSL structured numerals with 4-digit myriad
+    grouping (``萬`` = 10^4, ``億`` = 10^8):
+      - ``0..9`` -> ``('零',) .. ('九',)``
+      - ``10`` -> ``('十',)``
+      - ``12`` -> ``('十', '二')``
+      - ``56`` -> ``('五', '十', '六')``
+      - ``100`` -> ``('一', '百')``
+      - ``123`` -> ``('一', '百', '二', '十', '三')``
+      - ``205`` -> ``('二', '百', '零', '五')``
+      - ``100000`` -> ``('十', '萬')``
+      - ``250000`` -> ``('二', '十', '五', '萬')``
+      - ``100000000`` -> ``('一', '億')``
+    ``digits`` emits digit-by-digit (used for years ``2026``, hotlines ``999``, bus IDs ``78號``).
+    """
+    if type(n) is not int or n < 0 or n > MAX_HKSL_CARDINAL:
+        raise ValueError(f"HKSL numeral out of supported range [0, {MAX_HKSL_CARDINAL}]: {n!r}")
+
+    if style == "digits":
+        return tuple(_DIGIT_TO_ZH[int(ch)] for ch in str(n))
+
+    if n < 10:
+        return (_DIGIT_TO_ZH[n],)
+
+    yi = n // 100_000_000
+    rem = n % 100_000_000
+    wan = rem // 10_000
+    low = rem % 10_000
+
+    out: list[str] = []
+    if yi:
+        out.extend(_under_10000_to_glosses(yi, has_higher=False))
+        out.append("億")
+    if wan:
+        out.extend(_under_10000_to_glosses(wan, has_higher=bool(out)))
+        out.append("萬")
+    if low:
+        out.extend(_under_10000_to_glosses(low, has_higher=bool(out)))
 
     return tuple(out)
 
 
 def parse_hksl_cardinal_glosses(glosses: Sequence[str]) -> int:
-    """Exact inverse of ``int_to_hksl_glosses(..., style='place_value')`` for ``0..99999``."""
+    """Exact inverse of ``int_to_hksl_glosses(..., style='place_value')`` for ``0..999_999_999_999``."""
     if not glosses:
         raise ValueError("Empty numeral gloss sequence")
     if len(glosses) == 1 and glosses[0] in _ZH_TO_DIGIT:
         return _ZH_TO_DIGIT[glosses[0]]
 
     total = 0
+    section = 0
     current_digit: int | None = None
+    last_big_unit = 10**12
+    last_small_unit = 10_000
+
     for tok in glosses:
         if tok == "零" or tok == "〇":
             current_digit = None
@@ -161,17 +188,33 @@ def parse_hksl_cardinal_glosses(glosses: Sequence[str]) -> int:
                 raise ValueError(f"Adjacent bare digits in place_value numeral: {glosses!r}")
             current_digit = _ZH_TO_DIGIT[tok]
             continue
-        if tok in _ZH_UNIT_VAL:
-            unit = _ZH_UNIT_VAL[tok]
+        if tok in _ZH_SMALL_UNIT_VAL:
+            unit = _ZH_SMALL_UNIT_VAL[tok]
+            if unit >= last_small_unit:
+                raise ValueError(f"Out-of-order small unit {tok!r} in {glosses!r}")
             mult = 1 if (current_digit is None and tok == "十") else current_digit
             if mult is None:
                 raise ValueError(f"Missing multiplier before unit {tok!r} in {glosses!r}")
-            total += mult * unit
+            section += mult * unit
             current_digit = None
+            last_small_unit = unit
+            continue
+        if tok in _ZH_BIG_UNIT_VAL:
+            unit = _ZH_BIG_UNIT_VAL[tok]
+            if unit >= last_big_unit:
+                raise ValueError(f"Out-of-order big unit {tok!r} in {glosses!r}")
+            sec_val = section + (current_digit or 0)
+            if sec_val == 0:
+                raise ValueError(f"Missing multiplier before unit {tok!r} in {glosses!r}")
+            total += sec_val * unit
+            section = 0
+            current_digit = None
+            last_big_unit = unit
+            last_small_unit = 10_000
             continue
         raise ValueError(f"Unexpected token {tok!r} in numeral gloss sequence {glosses!r}")
-    if current_digit is not None:
-        total += current_digit
+
+    total += section + (current_digit or 0)
     return total
 
 
@@ -183,7 +226,16 @@ def digits_str_to_hksl_glosses(digits: str) -> tuple[str, ...]:
 
 
 def parse_chinese_numeral_text(text: str) -> int | None:
-    """Parse a well-formed Chinese cardinal numeral (e.g. ``五十六``, ``二百四十五``, ``兩``)."""
+    """Parse a well-formed Chinese/Cantonese cardinal numeral including colloquial shorthand.
+
+    Examples:
+      - ``五十六`` -> ``56``
+      - ``二百四十五`` -> ``245``
+      - ``兩萬五`` -> ``25000`` (colloquial shorthand; ``兩萬零五`` -> ``20005``)
+      - ``二百五`` -> ``250`` (colloquial shorthand; ``二百零五`` -> ``205``)
+      - ``十萬`` -> ``100000``
+      - ``二十五萬`` -> ``250000``
+    """
     s = text.strip()
     if not s:
         return None
@@ -196,31 +248,62 @@ def parse_chinese_numeral_text(text: str) -> int | None:
         return None
 
     total = 0
+    section = 0
     current_digit: int | None = None
-    last_unit = 100000
+    last_big_unit = 10**12
+    last_small_unit = 10_000
+    last_unit: int | None = None
+    saw_zero = False
+
     for ch in s:
         if ch in ("零", "〇"):
             current_digit = None
+            saw_zero = True
             continue
         if ch in _ZH_TO_DIGIT:
             if current_digit is not None:
                 return None
             current_digit = _ZH_TO_DIGIT[ch]
-        elif ch in _ZH_UNIT_VAL:
-            unit = _ZH_UNIT_VAL[ch]
-            if unit >= last_unit:
+            continue
+        if ch in _ZH_SMALL_UNIT_VAL:
+            unit = _ZH_SMALL_UNIT_VAL[ch]
+            if unit >= last_small_unit:
                 return None
             mult = 1 if (current_digit is None and ch == "十") else current_digit
             if mult is None:
                 return None
-            total += mult * unit
+            section += mult * unit
             current_digit = None
+            last_small_unit = unit
             last_unit = unit
+            saw_zero = False
+            continue
+        if ch in _ZH_BIG_UNIT_VAL:
+            unit = _ZH_BIG_UNIT_VAL[ch]
+            if unit >= last_big_unit:
+                return None
+            sec_val = section + (current_digit or 0)
+            if sec_val == 0:
+                return None
+            total += sec_val * unit
+            section = 0
+            current_digit = None
+            last_big_unit = unit
+            last_small_unit = 10_000
+            last_unit = unit
+            saw_zero = False
+            continue
+
     if current_digit is not None:
-        # Handle colloquial Cantonese shorthand like 二百五 -> 250? Keep exact standard:
-        # only add ones digit when last_unit == 10 or no unit seen or preceded by 零.
-        total += current_digit
-    return total if 0 <= total <= 99999 else None
+        if last_unit is None or last_unit == 10 or saw_zero:
+            section += current_digit
+        else:
+            # Authentic Cantonese/Chinese trailing shorthand:
+            # 兩萬五 -> 25000 (5 * 1000), 二百五 -> 250 (5 * 10), 三千二 -> 3200 (2 * 100)
+            # Explicit medial 零 (二百零五 -> 205, 兩萬零五 -> 20005) took the saw_zero branch above.
+            section += current_digit * (last_unit // 10)
+    total += section
+    return total if 0 <= total <= MAX_HKSL_CARDINAL else None
 
 
 def _is_non_numeric_context(text: str, start: int, end: int) -> bool:
@@ -278,6 +361,26 @@ def _unit_to_glosses(unit: str | None) -> tuple[str, ...]:
     return mapping.get(u, ())
 
 
+def _currency_prefix_info(prefix: str) -> tuple[str, tuple[str, ...]]:
+    """Map currency prefix token to canonical ISO currency code and HKSL unit gloss."""
+    p = re.sub(r"\s+", "", prefix).upper()
+    if p.startswith("US"):
+        return "USD", ("美元",)
+    if p.startswith("CNY") or p.startswith("RMB") or p == "¥":
+        return "CNY", ("人民幣",)
+    if p.startswith("EUR") or p == "€":
+        return "EUR", ("歐元",)
+    if p.startswith("GBP") or p == "£":
+        return "GBP", ("英鎊",)
+    return "HKD", ("元",)
+
+
+def _int_to_glosses_safe(val_int: int, digits_fallback: str, *, style: Literal["place_value", "digits"] = "place_value") -> list[str]:
+    if 0 <= val_int <= MAX_HKSL_CARDINAL:
+        return list(int_to_hksl_glosses(val_int, style=style))
+    return list(digits_str_to_hksl_glosses(digits_fallback))
+
+
 def extract_numeral_obligations(
     text: str,
     *,
@@ -318,17 +421,19 @@ def extract_numeral_obligations(
                 glosses=tuple(glosses),
             ))
 
-    # 2. Currency prefix ($50, HK$245)
+    # 2. Currency prefix ($50, HK$12,500, HK$250,000, US$50, EUR 100)
     for m in _HKD_PREFIX_RE.finditer(text):
         a, b = m.span()
         if overlaps(a, b):
             continue
-        num_s = m.group(1)
+        curr_code, curr_glosses = _currency_prefix_info(m.group(1))
+        raw_num = m.group(2)
+        num_s = raw_num.replace(",", "")
         if "." in num_s:
             whole_s, frac_s = num_s.split(".", 1)
-            glosses = list(int_to_hksl_glosses(int(whole_s))) + ["點"] + list(digits_str_to_hksl_glosses(frac_s)) + ["元"]
+            glosses = _int_to_glosses_safe(int(whole_s), whole_s) + ["點"] + list(digits_str_to_hksl_glosses(frac_s)) + list(curr_glosses)
         else:
-            glosses = list(int_to_hksl_glosses(int(num_s))) + ["元"]
+            glosses = _int_to_glosses_safe(int(num_s), num_s) + list(curr_glosses)
         add(QuantityObligation(
             surface=m.group(0),
             char_start=a,
@@ -336,24 +441,23 @@ def extract_numeral_obligations(
             kind="currency",
             value=Fraction(num_s),
             literal_digits=num_s,
-            unit="HKD",
+            unit=curr_code,
             glosses=tuple(glosses),
         ))
 
-    # 3. Arabic numerals with optional Cantonese unit/suffix
+    # 3. Arabic numerals with optional Cantonese unit/suffix (supports comma-grouped amounts)
     for m in _ARABIC_WITH_SUFFIX_RE.finditer(text):
         a, b = m.span()
         if overlaps(a, b):
             continue
-        num_s = m.group(1)
+        raw_num = m.group(1)
+        has_comma = "," in raw_num
+        num_s = raw_num.replace(",", "")
         suffix = m.group(2)
         if "." in num_s:
             whole_s, frac_s = num_s.split(".", 1)
             val_int = int(whole_s)
-            if val_int > 99999:
-                glosses = list(digits_str_to_hksl_glosses(whole_s)) + ["點"] + list(digits_str_to_hksl_glosses(frac_s))
-            else:
-                glosses = list(int_to_hksl_glosses(val_int)) + ["點"] + list(digits_str_to_hksl_glosses(frac_s))
+            glosses = _int_to_glosses_safe(val_int, whole_s) + ["點"] + list(digits_str_to_hksl_glosses(frac_s))
             glosses.extend(_unit_to_glosses(suffix))
             add(QuantityObligation(
                 surface=m.group(0),
@@ -369,10 +473,10 @@ def extract_numeral_obligations(
 
         # Leading-zero codes (007), emergency hotlines (999), 4-digit years (2026), or bus/route IDs (78號)
         is_leading_zero = len(num_s) > 1 and num_s.startswith("0")
-        is_year = suffix == "年" and len(num_s) == 4
-        is_hotline = num_s in _HOTLINE_LITERAL_CODES and not suffix
-        is_route_id = suffix in ("號", "号") and (len(num_s) >= 2 and int(num_s) > 31 or "巴士" in text[max(0, a - 6):a])
-        is_long_id = len(num_s) >= 5 and not suffix
+        is_year = suffix == "年" and len(num_s) == 4 and not has_comma
+        is_hotline = num_s in _HOTLINE_LITERAL_CODES and not suffix and not has_comma
+        is_route_id = suffix in ("號", "号") and not has_comma and (len(num_s) >= 2 and int(num_s) > 31 or "巴士" in text[max(0, a - 6):a])
+        is_long_id = len(num_s) >= 5 and not suffix and not has_comma
 
         if is_leading_zero or is_year or is_hotline or is_route_id or is_long_id:
             glosses = list(digits_str_to_hksl_glosses(num_s)) + list(_unit_to_glosses(suffix))
@@ -395,7 +499,7 @@ def extract_numeral_obligations(
         style: Literal["place_value", "digits"] = (
             two_digit_style if 10 <= val_int <= 99 and suffix not in ("點", "点", "點半", "点半", "月", "日") else "place_value"
         )
-        glosses = list(int_to_hksl_glosses(val_int, style=style)) + list(_unit_to_glosses(suffix))
+        glosses = _int_to_glosses_safe(val_int, num_s, style=style) + list(_unit_to_glosses(suffix))
         if suffix in ("蚊", "元", "毫"):
             kind = "currency"
         elif suffix in ("點", "点", "點半", "点半", "分鐘", "分钟", "小時", "小时"):

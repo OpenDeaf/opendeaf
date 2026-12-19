@@ -1,7 +1,6 @@
-"""Comprehensive Phase 1C Track B1 core-math regression gate suite.
+"""Comprehensive Phase 1C core-math regression gate suite.
 
-Verifies every frozen v5.0 mathematical invariant and bug resolution proof from
-``docs/V5-ARCHITECTURE-AND-BIOMECHANICS-DEEP-ITERATION.md``:
+Verifies frozen v5.0 kinematic, SO(3), and CFG mathematical invariants:
   - P0-01: Nearest-feasible-orientation chordal ROM loss (head/neck SO(3) + finger S^2)
   - P0-02: Hardened FP32 ``rot6d_to_matrix`` with collinear/zero deterministic fallback
   - P0-03: Unclamped training ``f1_hat``, bounded margin-only hinge ``pair_loss``, C2 endpoint displacement
@@ -531,6 +530,226 @@ def test_clash1_flow_forcing_50_35_15_and_anchored_shortcut() -> None:
     assert res_zero["total"].item() == pytest.approx(0.0, abs=1e-7)
     assert (res_zero["t_anchor"] + 1.0 / 16.0 <= 1.0 + 1e-6).all()
     assert (res_zero["t_bootstrap"] + res_zero["h_bootstrap"] <= 1.0 + 1e-6).all()
+
+
+def test_clash1_anchored_shortcut_matched_endpoints_and_zero_leakage() -> None:
+    # 1. Previously failing regression case: z0=0, z1=4, t=0.8, h=1.0 (and anchor-clamped t=0.99).
+    # Non-constant state/time-dependent field exact on x(tau) = (1 - tau) * z0 + tau * z1 = 4 * tau.
+    z0 = torch.zeros(1, 3, 2)
+    z1 = torch.full((1, 3, 2), 4.0)
+    t_08 = torch.tensor([0.8])
+
+    def on_path_field(x: torch.Tensor, t_in: torch.Tensor) -> torch.Tensor:
+        return 4.0 + (x - 4.0 * t_in.view(-1, 1, 1))
+
+    # Prove legacy single-x_t interpolation fails on z0=0, z1=4, t=0.8, h=1.0:
+    # x_t = 3.2 is fed with t_boot = 0.0 -> v1 = 7.2, x_mid = 6.8, v2 = 8.8, target = 8.0, err^2 = 0.64.
+    stale_xt = (1.0 - t_08.view(1, 1, 1)) * z0 + t_08.view(1, 1, 1) * z1
+    legacy_bad = compute_anchored_shortcut_loss(
+        student_fn=lambda x, ti, hi: on_path_field(x, ti),
+        teacher_cfg_fn=on_path_field,
+        x_t=stale_xt,
+        t=t_08,
+        anchor_step=1.0 / 16.0,
+        bootstrap_steps=(1.0,),
+        generator=torch.Generator().manual_seed(0),
+    )
+    assert legacy_bad["bootstrap_loss"].item() == pytest.approx(0.64, abs=1e-5)
+
+    # Fixed endpoint path constructs matched x_anc at t_anc=0.8 (3.2) and x_boot at t_boot=0.0 (0.0).
+    seen_calls: list[tuple[str, float, float, float | None]] = []
+
+    def rec_teacher(x: torch.Tensor, ti: torch.Tensor) -> torch.Tensor:
+        seen_calls.append(("teacher", float(x.mean().item()), float(ti[0].item()), None))
+        return on_path_field(x, ti)
+
+    def rec_student(x: torch.Tensor, ti: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+        seen_calls.append(("student", float(x.mean().item()), float(ti[0].item()), float(hi[0].item())))
+        return on_path_field(x, ti)
+
+    fixed_08 = compute_anchored_shortcut_loss(
+        student_fn=rec_student,
+        teacher_cfg_fn=rec_teacher,
+        t=t_08,
+        z0=z0,
+        z1=z1,
+        anchor_step=1.0 / 16.0,
+        bootstrap_steps=(1.0,),
+        generator=torch.Generator().manual_seed(0),
+    )
+    assert fixed_08["anchor_loss"].item() == pytest.approx(0.0, abs=1e-7)
+    assert fixed_08["bootstrap_loss"].item() == pytest.approx(0.0, abs=1e-7)
+    assert fixed_08["t_anchor"].item() == pytest.approx(0.8, abs=1e-6)
+    assert fixed_08["t_bootstrap"].item() == pytest.approx(0.0, abs=1e-7)
+    assert len(seen_calls) == 5
+    # Teacher & anchor student at (x=3.2, t=0.8); bootstrap v1 & student at (x=0.0, t=0.0); v2 at (x=2.0, t=0.5)
+    assert seen_calls[0][1] == pytest.approx(3.2, abs=1e-5) and seen_calls[0][2] == pytest.approx(0.8, abs=1e-6)
+    assert seen_calls[1][1] == pytest.approx(3.2, abs=1e-5) and seen_calls[1][2] == pytest.approx(0.8, abs=1e-6)
+    assert seen_calls[2][1] == pytest.approx(0.0, abs=1e-6) and seen_calls[2][2] == pytest.approx(0.0, abs=1e-6)
+    assert seen_calls[3][1] == pytest.approx(2.0, abs=1e-5) and seen_calls[3][2] == pytest.approx(0.5, abs=1e-6)
+    assert seen_calls[4][1] == pytest.approx(0.0, abs=1e-6) and seen_calls[4][2] == pytest.approx(0.0, abs=1e-6)
+
+    # Anchor-clamping case: t=0.99 -> t_anc=0.9375 (x_anc=3.75, NOT 3.96) and h=0.5 -> t_boot=0.495 (x_boot=1.98).
+    t_99 = torch.tensor([0.99])
+    seen_99: list[tuple[str, float, float]] = []
+    res_99 = compute_anchored_shortcut_loss(
+        student_fn=lambda x, ti, hi: (seen_99.append(("s", float(x.mean()), float(ti[0]))), on_path_field(x, ti))[1],
+        teacher_cfg_fn=lambda x, ti: (seen_99.append(("t", float(x.mean()), float(ti[0]))), on_path_field(x, ti))[1],
+        t=t_99,
+        z0=z0,
+        z1=z1,
+        anchor_step=1.0 / 16.0,
+        bootstrap_steps=(0.5,),
+        generator=torch.Generator().manual_seed(0),
+    )
+    assert res_99["anchor_loss"].item() == pytest.approx(0.0, abs=1e-6)
+    assert res_99["bootstrap_loss"].item() == pytest.approx(0.0, abs=1e-6)
+    assert seen_99[0][0] == "t" and seen_99[0][1] == pytest.approx(3.75, abs=1e-5) and seen_99[0][2] == pytest.approx(0.9375, abs=1e-6)
+    assert seen_99[1][0] == "s" and seen_99[1][1] == pytest.approx(3.75, abs=1e-5) and seen_99[1][2] == pytest.approx(0.9375, abs=1e-6)
+    assert seen_99[2][1] == pytest.approx(1.98, abs=1e-5) and seen_99[2][2] == pytest.approx(0.495, abs=1e-5)
+    assert seen_99[3][1] == pytest.approx(2.98, abs=1e-5) and seen_99[3][2] == pytest.approx(0.745, abs=1e-5)
+
+    # 2. Curved non-constant ODE dx/dt = alpha * x + gamma * t (state-, time-, and step-dependent).
+    alpha, gamma = 0.6, 1.3
+    torch.manual_seed(17)
+    z0_ode = torch.randn(8, 4, 6)
+    z1_ode = torch.randn(8, 4, 6)
+    t_ode = torch.linspace(0.05, 0.98, 8)
+
+    def ode_teacher(x: torch.Tensor, ti: torch.Tensor) -> torch.Tensor:
+        return alpha * x + gamma * ti.view(-1, 1, 1)
+
+    def ode_exact_shortcut(x: torch.Tensor, ti: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+        hv = hi.view(-1, 1, 1)
+        tv = ti.view(-1, 1, 1)
+        eah = torch.exp(alpha * hv)
+        return ((eah - 1.0) / hv) * x + gamma * (
+            ((eah - 1.0) / (alpha * hv)) * tv + (eah - 1.0 - alpha * hv) / (alpha * alpha * hv)
+        )
+
+    res_ode = compute_anchored_shortcut_loss(
+        student_fn=ode_exact_shortcut,
+        teacher_cfg_fn=ode_teacher,
+        t=t_ode,
+        z0=z0_ode,
+        z1=z1_ode,
+        anchor_step=1.0 / 16.0,
+        bootstrap_steps=(1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0),
+        generator=torch.Generator().manual_seed(5),
+    )
+    assert res_ode["bootstrap_loss"].item() < 1e-10
+    # Verify exact nonzero anchor loss matches analytic residual at matched (x_anc, t_anc)
+    t_anc_exp = t_ode.clamp(0.0, 1.0 - 1.0 / 16.0)
+    x_anc_exp = (1.0 - t_anc_exp.view(-1, 1, 1)) * z0_ode + t_anc_exp.view(-1, 1, 1) * z1_ode
+    h_anc_exp = torch.full_like(t_anc_exp, 1.0 / 16.0)
+    expected_anc = (ode_exact_shortcut(x_anc_exp, t_anc_exp, h_anc_exp) - ode_teacher(x_anc_exp, t_anc_exp)).square().mean()
+    assert expected_anc.item() > 1e-3
+    assert res_ode["anchor_loss"].item() == pytest.approx(expected_anc.item(), rel=1e-5, abs=1e-6)
+
+    # 3. Large masked-channel perturbation + pure-noise z0 preservation (including through x_mid) + gradients.
+    z0_m = torch.randn(2, 4, 6)
+    z0_m[:, :, 3:] = -2.75  # Nonzero initial noise on unobserved channels
+    z1_base = torch.randn(2, 4, 6, requires_grad=True)
+    z1_pert = z1_base.detach().clone()
+    z1_pert[:, :, 3:] += 1.0e5  # Large perturbation on unobserved channels
+    z1_pert[0, 2:, :] -= 1.0e5  # Large perturbation on padded frames
+    mask = torch.ones(2, 4, 6)
+    mask[:, :, 3:] = 0.0
+    mask[0, 2:, :] = 0.0
+
+    w_mix = torch.randn(6, 6, requires_grad=True)
+    w_ema = w_mix.detach().clone() + 0.1
+    t_m = torch.tensor([0.8, 0.99])
+
+    def _run_masked(z1_in: torch.Tensor, capture_states: list[torch.Tensor] | None = None) -> dict[str, torch.Tensor]:
+        def _student_mix(x: torch.Tensor, ti: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+            if capture_states is not None:
+                capture_states.append(x.detach().clone())
+            return x @ w_mix + ti.view(-1, 1, 1) + 0.5 * hi.view(-1, 1, 1)
+
+        def _ema_mix(x: torch.Tensor, ti: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+            if capture_states is not None:
+                capture_states.append(x.detach().clone())
+            out = x @ w_ema + ti.view(-1, 1, 1) + 0.5 * hi.view(-1, 1, 1)
+            # Inject large velocity on unobserved channels to test x_mid pure-noise preservation
+            out = out.clone()
+            out[:, :, 3:] = 500.0
+            return out
+
+        def _teacher_mix(x: torch.Tensor, ti: torch.Tensor) -> torch.Tensor:
+            if capture_states is not None:
+                capture_states.append(x.detach().clone())
+            return x @ w_ema - 0.25 * ti.view(-1, 1, 1)
+
+        return compute_anchored_shortcut_loss(
+            student_fn=_student_mix,
+            teacher_cfg_fn=_teacher_mix,
+            t=t_m,
+            z0=z0_m,
+            z1=z1_in,
+            target_student_fn=_ema_mix,
+            anchor_step=1.0 / 16.0,
+            bootstrap_steps=(1.0,),
+            mask=mask,
+            generator=torch.Generator().manual_seed(9),
+        )
+
+    states_a: list[torch.Tensor] = []
+    states_b: list[torch.Tensor] = []
+    out_a = _run_masked(z1_base, states_a)
+    out_b = _run_masked(z1_pert, states_b)
+
+    # Every call (teacher, anchor student, EMA v1, EMA v2 at x_mid, bootstrap student) keeps exact z0 on mask==0
+    unobs = mask == 0.0
+    assert len(states_a) == 5
+    for sa, sb in zip(states_a, states_b, strict=True):
+        assert torch.equal(sa, sb)
+        assert torch.equal(sa[unobs], z0_m[unobs])
+
+    assert (out_a["anchor_loss"] - out_b["anchor_loss"]).abs().item() == 0.0
+    assert (out_a["bootstrap_loss"] - out_b["bootstrap_loss"]).abs().item() == 0.0
+    assert (out_a["total"] - out_b["total"]).abs().item() == 0.0
+
+    # Zero gradient into masked z1 entries; finite nonzero gradient into student weight w_mix
+    gz1, gw = torch.autograd.grad(out_a["total"], (z1_base, w_mix))
+    assert torch.isfinite(gz1).all() and torch.isfinite(gw).all()
+    assert gz1[unobs].abs().max().item() == 0.0
+    assert gw.abs().max().item() > 0.0
+
+    # Even NaN in masked z1 entries and empty all-zero mask remain completely finite with finite zero grads
+    z1_nan = z1_base.detach().clone()
+    z1_nan[unobs] = float("nan")
+    out_nan = _run_masked(z1_nan)
+    assert torch.isfinite(out_nan["total"])
+    (gw_nan,) = torch.autograd.grad(out_nan["total"], (w_mix,))
+    assert torch.isfinite(gw_nan).all()
+    torch.testing.assert_close(gw_nan, gw, atol=0.0, rtol=0.0)
+
+    empty_mask = torch.zeros_like(mask)
+    w_empty = torch.randn(6, 6, requires_grad=True)
+    out_empty = compute_anchored_shortcut_loss(
+        student_fn=lambda x, ti, hi: x @ w_empty,
+        teacher_cfg_fn=lambda x, ti: torch.zeros_like(x),
+        t=t_m,
+        z0=z0_m,
+        z1=z1_base.detach(),
+        mask=empty_mask,
+        generator=torch.Generator().manual_seed(1),
+    )
+    assert out_empty["total"].item() == 0.0
+    out_empty["total"].backward()
+    assert w_empty.grad is not None and torch.isfinite(w_empty.grad).all()
+    assert w_empty.grad.abs().max().item() == 0.0
+
+    # Argument validation guards
+    with pytest.raises(ValueError, match="both be provided"):
+        compute_anchored_shortcut_loss(lambda x, ti, hi: x, lambda x, ti: x, t=t_m, z0=z0_m)
+    with pytest.raises(ValueError, match="not both"):
+        compute_anchored_shortcut_loss(lambda x, ti, hi: x, lambda x, ti: x, x_t=z0_m, t=t_m, z0=z0_m, z1=z0_m)
+    with pytest.raises(ValueError, match="non-negative"):
+        compute_anchored_shortcut_loss(
+            lambda x, ti, hi: x, lambda x, ti: x, t=t_m, z0=z0_m, z1=z0_m, mask=-torch.ones_like(mask)
+        )
 
 
 # ---------------------------------------------------------------------------

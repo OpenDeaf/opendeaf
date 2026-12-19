@@ -10,17 +10,31 @@ import re
 _OVERLAP = re.compile(r"[別别]|不可(?!以)|不要|唔使")
 
 
+# Known lexical compounds overlapping modal/prohibitive triggers when jieba is unavailable.
+_FALLBACK_LEXICAL_COMPOUNDS = re.compile(
+    r"別人|别人|特別|特别|分別|分别|差別|差别|區別|区别|性別|性别|級別|级别|類別|类别|"
+    r"個別|个别|告別|告别|離別|离别|辨別|辨别|識別|识别|判別|判别|別墅|别墅|別名|别名|"
+    r"別處|别处|別緻|别致|別扭|别扭|別具|别具|"
+    r"不可思議|不可思议|不可抗力|不可或缺|不可多得|不可收拾|不可告人|不可開交|不可开交|"
+    r"不要緊|不要紧|唔使得|可靠"
+)
+
+
 @lru_cache(maxsize=1)
 def _resources():
-    import jieba.posseg
-    from opencc_purepy import OpenCC
-
+    try:
+        import jieba.posseg
+        from opencc_purepy import OpenCC
+    except ImportError:
+        return None, None
     return OpenCC("t2s"), jieba.posseg.POSTokenizer()
 
 
 @lru_cache(maxsize=4096)
 def _simplified_char(char: str) -> str:
     converter, _ = _resources()
+    if converter is None:
+        return char
     converted = converter.convert(char)
     return converted if len(converted) == 1 else char
 
@@ -38,6 +52,16 @@ def modal_boundaries(text: str) -> ModalBoundaries:
     if not matches:
         return ModalBoundaries()
     _, segmenter = _resources()
+    if segmenter is None:
+        protected = tuple((m.start(), m.end()) for m in _FALLBACK_LEXICAL_COMPOUNDS.finditer(text))
+        unresolved = tuple(
+            m.start()
+            for m in matches
+            if m[0] in ("別", "别")
+            and not any(s <= m.start() < e for s, e in protected)
+            and not text[m.end():].strip()
+        )
+        return ModalBoundaries(protected, unresolved)
     normalized = "".join(map(_simplified_char, text))
     # Give the Chinese segmenter the Cantonese demonstrative + classifier boundary.
     normalized = re.sub(r"[呢嗰](?=个)", lambda m: "这" if m[0] == "呢" else "那", normalized)
