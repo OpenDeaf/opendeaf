@@ -33,6 +33,17 @@ public struct NeuralClipState: Sendable {
 private final class ResourceAnchor: NSObject {}
 
 public enum SafetyGuardrail {
+  public static let strictGuardrailDefaultsKey = "opendeaf_strict_guardrail"
+
+  /// True when the phrase contains medical, dosage, financial, legal, or emergency details
+  /// that benefit from a subtle written-verification reminder (without blocking 3D signing when
+  /// `opendeaf_strict_guardrail` is off).
+  public static func requiresVerificationFootnote(_ text: String) -> Bool {
+    let n = normalize(text)
+    guard !n.isEmpty else { return false }
+    return isHighStakes(n)
+  }
+
   private struct DangerLexicon: Decodable {
     let cjk_terms, emergency_numbers, english_patterns: [String]
   }

@@ -49,6 +49,127 @@ struct RigCapabilityManifest: Decodable {
   var supportsTongueOut: Bool { jawDriverMode != .legacyWeldedTeeth && tongueOut }
 }
 
+/// Calibrated studio 3-point + catchlight lighting preset tuned for Deaf sign readability
+/// (high-contrast hand/finger silhouette separation against both Dark Obsidian and Daylight backdrops).
+public struct StudioLightingProfile: Equatable, Sendable {
+  public let keyDirection: SIMD3<Float>
+  public let keyColor: SIMD3<Float>
+  public let keyIntensity: Float
+  public let fillPosition: SIMD3<Float>
+  public let fillColor: SIMD3<Float>
+  public let fillIntensity: Float
+  public let rimPosition: SIMD3<Float>
+  public let rimColor: SIMD3<Float>
+  public let rimIntensity: Float
+  public let counterRimPosition: SIMD3<Float>
+  public let counterRimColor: SIMD3<Float>
+  public let counterRimIntensity: Float
+  public let catchlightPosition: SIMD3<Float>
+  public let catchlightColor: SIMD3<Float>
+  public let catchlightIntensity: Float
+  public let mtoonAmbient: SIMD3<Float>
+
+  public static let obsidianDark = StudioLightingProfile(
+    keyDirection: SIMD3(-1.65, 2.35, 3.15),
+    keyColor: SIMD3(1.0, 0.945, 0.875),
+    keyIntensity: 1450,
+    fillPosition: SIMD3(2.35, 1.05, 2.65),
+    fillColor: SIMD3(0.84, 0.92, 1.0),
+    fillIntensity: 700,
+    rimPosition: SIMD3(0.95, 2.15, -2.75),
+    rimColor: SIMD3(0.62, 0.95, 0.90),
+    rimIntensity: 1180,
+    counterRimPosition: SIMD3(-1.35, 1.55, -2.65),
+    counterRimColor: SIMD3(0.76, 0.88, 1.0),
+    counterRimIntensity: 540,
+    catchlightPosition: SIMD3(0.0, 0.30, 3.40),
+    catchlightColor: SIMD3(1.0, 0.975, 0.95),
+    catchlightIntensity: 290,
+    mtoonAmbient: SIMD3(0.30, 0.34, 0.38)
+  )
+
+  public static let daylightLight = StudioLightingProfile(
+    keyDirection: SIMD3(-1.65, 2.35, 3.15),
+    keyColor: SIMD3(1.0, 0.96, 0.91),
+    keyIntensity: 1620,
+    fillPosition: SIMD3(2.35, 1.05, 2.65),
+    fillColor: SIMD3(0.88, 0.94, 1.0),
+    fillIntensity: 860,
+    rimPosition: SIMD3(0.95, 2.15, -2.75),
+    rimColor: SIMD3(0.82, 0.94, 0.98),
+    rimIntensity: 840,
+    counterRimPosition: SIMD3(-1.35, 1.55, -2.65),
+    counterRimColor: SIMD3(0.86, 0.92, 1.0),
+    counterRimIntensity: 420,
+    catchlightPosition: SIMD3(0.0, 0.30, 3.40),
+    catchlightColor: SIMD3(1.0, 0.985, 0.97),
+    catchlightIntensity: 340,
+    mtoonAmbient: SIMD3(0.44, 0.47, 0.50)
+  )
+
+  public static func profile(isLightSurface: Bool) -> StudioLightingProfile {
+    isLightSurface ? .daylightLight : .obsidianDark
+  }
+}
+
+/// Natural organic idle eye-blink and chest breathing micro-motion helpers.
+/// Strictly gated so active signing ARKit blendshapes and 55-bone poses are NEVER overridden.
+public enum StudioMicroMotion {
+  /// Deterministic varied inter-blink cadence (seconds) mimicking relaxed human blink rhythm.
+  private static let blinkIntervals: [Double] = [3.4, 4.7, 2.9, 5.1, 3.8]
+  private static let totalCycleDuration: Double = blinkIntervals.reduce(0, +)
+
+  /// Asymmetric natural human blink curve in `[0, 1]`: quick lid close (~55 ms), smooth open (~120 ms).
+  public static func naturalBlinkWeight(at elapsed: TimeInterval) -> Float {
+    guard elapsed.isFinite, elapsed >= 0 else { return 0 }
+    var cursor = elapsed.truncatingRemainder(dividingBy: totalCycleDuration)
+    for interval in blinkIntervals {
+      if cursor < interval {
+        let closeDuration = 0.055
+        let openDuration = 0.120
+        let blinkStart = interval - (closeDuration + openDuration)
+        guard cursor >= blinkStart else { return 0 }
+        let local = cursor - blinkStart
+        if local < closeDuration {
+          let u = local / closeDuration
+          return Float(sin(u * Double.pi * 0.5))
+        } else {
+          let u = min(1.0, (local - closeDuration) / openDuration)
+          let eased = 0.5 * (1.0 + cos(u * Double.pi))
+          return Float(eased)
+        }
+      }
+      cursor -= interval
+    }
+    return 0
+  }
+
+  /// Gentle idle respiratory chest pitch (radians), strictly scaled by `idleBlend ∈ [0, 1]`.
+  public static func idleBreathingPitchRad(at elapsed: TimeInterval, idleBlend: Float) -> Float {
+    guard elapsed.isFinite, idleBlend > 1e-4 else { return 0 }
+    let primary = sin(Float(elapsed) * 1.44)
+    let secondary = sin(Float(elapsed) * 2.88 + 0.6) * 0.18
+    return (primary + secondary) * 0.010 * min(1, max(0, idleBlend))
+  }
+
+  /// Resolves final blink channel value: NEVER overrides observed ARKit blink during active signing.
+  public static func resolvedBlinkWeight(
+    observedValue: Float,
+    faceMask: UInt64,
+    isActivelySigning: Bool,
+    elapsed: TimeInterval
+  ) -> Float {
+    let clampedObserved = min(1, max(0, observedValue))
+    if MotionWireV3.allowsSyntheticBlink(faceMask: faceMask) {
+      return naturalBlinkWeight(at: elapsed)
+    }
+    if !isActivelySigning {
+      return max(clampedObserved, naturalBlinkWeight(at: elapsed))
+    }
+    return clampedObserved
+  }
+}
+
 /// RealityKit stage for canonical pose clips and revision-tagged v3 playback.
 @available(iOS 18.0, *)
 public struct VRMAvatarStageView: View {
@@ -144,6 +265,7 @@ public struct VRMAvatarStageView: View {
     .onChange(of: motion) { _, _ in syncControllerInput() }
     .onChange(of: speed) { _, _ in syncControllerInput() }
     .onChange(of: cameraYawDegrees) { _, _ in syncControllerInput() }
+    .onChange(of: isLightSurface) { _, _ in syncControllerInput() }
     .onChange(of: isPlaying) { _, _ in syncControllerInput() }
     .onChange(of: progress) { _, _ in syncControllerInput() }
   }
@@ -158,6 +280,7 @@ public struct VRMAvatarStageView: View {
     }
     controller.syncInput(
       clip: clip, motion: motion, speed: speed,
+      isLightSurface: isLightSurface,
       cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
       isPlaying: $isPlaying, progress: $progress, onReady: onReady, onFinish: onFinish)
   }
@@ -215,6 +338,13 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   private var isExportCapturing = false
   private var nextRenderContinuation: CheckedContinuation<Void, Never>?
   private var cameraEntity: PerspectiveCamera?
+  private var keyLightEntity: DirectionalLight?
+  private var fillLightEntity: DirectionalLight?
+  private var rimLightEntity: DirectionalLight?
+  private var counterRimLightEntity: DirectionalLight?
+  private var catchlightEntity: DirectionalLight?
+  private var isLightSurface = false
+  private var appliedLightSurface: Bool?
   private var vrmEntity: VRMEntity?
   private var updateSub: Cancellable?
   private var contentUpdateSub: EventSubscription?
@@ -239,12 +369,14 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   private var rootSupport: [Bool] = [false, false, false]
   private var speed: PlaybackSpeed = .normal
   private var cameraYawDegrees: Float = 0
+  private var currentCameraYawDegrees: Float = 0
   private var appliedCameraYawDegrees: Float = .nan
   private var loopMotionV3 = true
   private var isPlayingBinding: Binding<Bool>?
   private var progressBinding: Binding<Double>?
 
   private var elapsed: TimeInterval = 0
+  private var idleBreathBlend: Float = 0
   private var activeDriver: DriverMode = .v1
   private var v3PlaybackTime: TimeInterval = 0
   private var v3LastSyncedProgress: Double = -1
@@ -252,9 +384,9 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   private var v3RootRef: SIMD3<Float>?
   private var lastRenderedProgress: Double = -1
   private var lastRenderedClipID: String?
-  private let cameraRadius: Float = 4.45
-  private let cameraTarget = SIMD3<Float>(0, -0.05, 0)
-  private var activeCameraPosition = SIMD3<Float>(0, -0.05, 4.45)
+  private let cameraRadius: Float = 4.28
+  private let cameraTarget = SIMD3<Float>(0, -0.03, 0)
+  private var activeCameraPosition = SIMD3<Float>(0, -0.03, 4.28)
 
   private enum DriverMode { case v1, v3 }
 
@@ -334,25 +466,31 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     if cameraEntity == nil || cameraEntity?.parent !== stageAnchor {
       for child in Array(stageAnchor.children) where child !== avatarRoot { child.removeFromParent() }
       let camera = PerspectiveCamera()
-      camera.camera.fieldOfViewInDegrees = 36
+      camera.camera.fieldOfViewInDegrees = 35.5
       cameraEntity = camera
       stageAnchor.addChild(camera)
+      currentCameraYawDegrees = cameraYawDegrees
       updateCameraTransform(force: true)
 
-      // Balanced portrait 3-point lighting with controlled specular so skin and dark polo shirt read naturally.
-      let lights: [(SIMD3<Float>, UIColor, Float)] = [
-        (SIMD3(-1.9, 2.5, 3.2), UIColor(red: 1.0, green: 0.95, blue: 0.89, alpha: 1), 1250),
-        (SIMD3(2.2, 1.0, 2.7), UIColor(red: 0.86, green: 0.93, blue: 1.0, alpha: 1), 780),
-        (SIMD3(0.7, 2.2, -2.5), UIColor(red: 0.56, green: 0.96, blue: 0.88, alpha: 1), 920),
-        (SIMD3(0.0, 0.15, 3.2), UIColor(red: 1.0, green: 0.97, blue: 0.95, alpha: 1), 380),
-      ]
-      for (pos, color, intensity) in lights {
-        let light = DirectionalLight()
-        light.light.color = color
-        light.light.intensity = intensity
-        light.look(at: cameraTarget, from: pos, relativeTo: nil)
+      // Studio 3-point + counter-rim + subtle eye catchlight rig calibrated for Deaf sign legibility.
+      let key = DirectionalLight()
+      key.shadow = DirectionalLightComponent.Shadow(maximumDistance: 6.0, depthBias: 0.008)
+      let fill = DirectionalLight()
+      let rim = DirectionalLight()
+      let counterRim = DirectionalLight()
+      let catchlight = DirectionalLight()
+
+      keyLightEntity = key
+      fillLightEntity = fill
+      rimLightEntity = rim
+      counterRimLightEntity = counterRim
+      catchlightEntity = catchlight
+      appliedLightSurface = nil
+
+      for light in [key, fill, rim, counterRim, catchlight] {
         stageAnchor.addChild(light)
       }
+      applyStudioLighting(isLight: isLightSurface, force: true)
     }
     if avatarRoot.parent !== stageAnchor {
       stageAnchor.addChild(avatarRoot)
@@ -360,6 +498,99 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     if stageAnchor.parent !== worldAnchor {
       worldAnchor.addChild(stageAnchor)
     }
+  }
+
+  private func uiColor(_ rgb: SIMD3<Float>) -> UIColor {
+    UIColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1)
+  }
+
+  private func applyStudioLighting(isLight: Bool, force: Bool = false) {
+    guard force || appliedLightSurface != isLight else { return }
+    appliedLightSurface = isLight
+    let profile = StudioLightingProfile.profile(isLightSurface: isLight)
+
+    if let key = keyLightEntity {
+      key.light.color = uiColor(profile.keyColor)
+      key.light.intensity = profile.keyIntensity
+      key.look(at: cameraTarget, from: profile.keyDirection, relativeTo: nil)
+    }
+    if let fill = fillLightEntity {
+      fill.light.color = uiColor(profile.fillColor)
+      fill.light.intensity = profile.fillIntensity
+      fill.look(at: cameraTarget, from: profile.fillPosition, relativeTo: nil)
+    }
+    if let rim = rimLightEntity {
+      rim.light.color = uiColor(profile.rimColor)
+      rim.light.intensity = profile.rimIntensity
+      rim.look(at: cameraTarget, from: profile.rimPosition, relativeTo: nil)
+    }
+    if let counterRim = counterRimLightEntity {
+      counterRim.light.color = uiColor(profile.counterRimColor)
+      counterRim.light.intensity = profile.counterRimIntensity
+      counterRim.look(at: cameraTarget, from: profile.counterRimPosition, relativeTo: nil)
+    }
+    if let catchlight = catchlightEntity {
+      catchlight.light.color = uiColor(profile.catchlightColor)
+      catchlight.light.intensity = profile.catchlightIntensity
+      catchlight.look(at: cameraTarget, from: profile.catchlightPosition, relativeTo: nil)
+    }
+
+    if let entity = vrmEntity {
+      entity.setMToonLighting(
+        direction: simd_normalize(profile.keyDirection),
+        color: profile.keyColor,
+        ambient: profile.mtoonAmbient
+      )
+    }
+  }
+
+  /// Non-destructively refines PBR skin and clothing roughness/metallic response for studio clarity
+  /// without ever modifying MToon `CustomMaterial` shaders, textures, or bone bindings.
+  private func calibrateStudioMaterials(on root: Entity) {
+    func walk(_ entity: Entity) {
+      if var model = entity.components[ModelComponent.self] {
+        var didChange = false
+        let entityName = entity.name.lowercased()
+        let updatedMaterials: [RealityKit.Material] = model.materials.map { rawMat in
+          guard var pbr = rawMat as? PhysicallyBasedMaterial else {
+            return rawMat
+          }
+          let matName = (pbr.name ?? "").lowercased()
+          let token = "\(entityName) \(matName)"
+          let isClothingOrHair =
+            token.contains("shirt") || token.contains("polo") || token.contains("cloth")
+            || token.contains("top") || token.contains("jacket") || token.contains("coat")
+            || token.contains("pants") || token.contains("trouser") || token.contains("hair")
+          let isSkin =
+            token.contains("skin") || token.contains("face") || token.contains("body")
+            || token.contains("hand") || token.contains("head") || token.contains("neck")
+
+          if isClothingOrHair {
+            pbr.metallic = .init(floatLiteral: 0.0)
+            if pbr.roughness.texture == nil {
+              pbr.roughness = .init(floatLiteral: max(0.82, pbr.roughness.scale))
+            }
+            didChange = true
+          } else if isSkin {
+            pbr.metallic = .init(floatLiteral: 0.0)
+            if pbr.roughness.texture == nil {
+              let clamped = min(0.74, max(0.56, pbr.roughness.scale))
+              pbr.roughness = .init(floatLiteral: clamped)
+            }
+            didChange = true
+          }
+          return pbr
+        }
+        if didChange {
+          model.materials = updatedMaterials
+          entity.components.set(model)
+        }
+      }
+      for child in entity.children {
+        walk(child)
+      }
+    }
+    walk(root)
   }
 
   #if os(iOS)
@@ -413,6 +644,12 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     worldAnchor.removeFromParent()
     // Keep the installed rig in the controller so a transient view removal can reuse it.
     cameraEntity = nil
+    keyLightEntity = nil
+    fillLightEntity = nil
+    rimLightEntity = nil
+    counterRimLightEntity = nil
+    catchlightEntity = nil
+    appliedLightSurface = nil
     for child in Array(stageAnchor.children) where child !== avatarRoot { child.removeFromParent() }
   }
 
@@ -604,14 +841,23 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     #endif
   }
 
-  private func updateCameraTransform(force: Bool = false) {
+  private func updateCameraTransform(force: Bool = false, dt: TimeInterval = 0) {
     guard let cameraEntity else { return }
-    guard force || abs(appliedCameraYawDegrees - cameraYawDegrees) > 1e-3 else { return }
-    appliedCameraYawDegrees = cameraYawDegrees
-    let rad = cameraYawDegrees * .pi / 180
+    if force || isExportCapturing || dt <= 0 {
+      currentCameraYawDegrees = cameraYawDegrees
+    } else {
+      let alpha = Float(1.0 - exp(-10.0 * min(0.1, max(0, dt))))
+      currentCameraYawDegrees += (cameraYawDegrees - currentCameraYawDegrees) * alpha
+      if abs(cameraYawDegrees - currentCameraYawDegrees) < 0.05 {
+        currentCameraYawDegrees = cameraYawDegrees
+      }
+    }
+    guard force || abs(appliedCameraYawDegrees - currentCameraYawDegrees) > 1e-3 else { return }
+    appliedCameraYawDegrees = currentCameraYawDegrees
+    let rad = currentCameraYawDegrees * .pi / 180
     let pos = SIMD3<Float>(
       sin(rad) * cameraRadius,
-      cameraTarget.y,
+      cameraTarget.y + 0.04,
       cos(rad) * cameraRadius
     )
     activeCameraPosition = pos
@@ -622,6 +868,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     clip: CanonicalClip?,
     motion: MotionPlayback?,
     speed: PlaybackSpeed,
+    isLightSurface: Bool,
     cameraYawDegrees: Float,
     loopMotionV3: Bool,
     isPlaying: Binding<Bool>,
@@ -631,11 +878,15 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   ) {
     self.clip = clip
     self.speed = speed
+    self.isLightSurface = isLightSurface
     self.cameraYawDegrees = cameraYawDegrees
     self.loopMotionV3 = loopMotionV3
     self.isPlayingBinding = isPlaying
     self.progressBinding = progress
-    updateCameraTransform()
+    applyStudioLighting(isLight: isLightSurface)
+    if isExportCapturing {
+      updateCameraTransform(force: true)
+    }
 
     self.onReady = onReady
     self.onFinish = onFinish
@@ -718,10 +969,12 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       }
 
       entity.isAutomaticUpdateEnabled = false
+      calibrateStudioMaterials(on: entity)
+      let profile = StudioLightingProfile.profile(isLightSurface: isLightSurface)
       entity.setMToonLighting(
-        direction: simd_normalize(SIMD3<Float>(-1.8, 2.5, 3.2)),
-        color: SIMD3<Float>(1.0, 0.95, 0.88),
-        ambient: SIMD3<Float>(0.34, 0.36, 0.38))
+        direction: simd_normalize(profile.keyDirection),
+        color: profile.keyColor,
+        ambient: profile.mtoonAmbient)
       entity.lookAtTarget = nil
       entity.resetSpringBones()
 
@@ -999,6 +1252,11 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       return
     }
     elapsed += max(0, dt)
+    updateCameraTransform(dt: dt)
+    let isActivelySigning = isPlayingBinding?.wrappedValue == true
+    let targetIdleBlend: Float = isActivelySigning ? 0.0 : 1.0
+    let blendRate = Float(1.0 - exp(-12.0 * min(0.1, max(0, dt))))
+    idleBreathBlend += (targetIdleBlend - idleBreathBlend) * (dt > 0 ? blendRate : 1.0)
     if let motion {
       guard motion.frameCount > 0 else { return }
       let generation = motion.generation
@@ -1173,6 +1431,14 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       D[24] = simd_quatf(angle: scalar * manifest.destinationJawGainRad, axis: SIMD3(1, 0, 0))
     }
 
+    // Subtle idle chest breathing micro-motion ONLY when paused/resting (strictly 0 during active signing/export).
+    if !isExportCapturing {
+      let idlePitch = StudioMicroMotion.idleBreathingPitchRad(at: elapsed, idleBlend: idleBreathBlend)
+      if abs(idlePitch) > 1e-5 {
+        D[2] = simd_normalize(D[2] * simd_quatf(angle: idlePitch, axis: SIMD3<Float>(1, 0, 0)))
+      }
+    }
+
     for bone in v3Rig.bound where bone.wireIndex != 22 && bone.wireIndex != 23 {
       var delta = ident
       for ancestor in bone.missingAncestors { delta *= D[ancestor] }
@@ -1249,15 +1515,20 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     available: Set<ExpressionKey>
   ) {
     var weights = [ExpressionKey: CGFloat]()
-    let blinkCycle = elapsed.truncatingRemainder(dividingBy: 3.8)
-    let autoBlink: Float = blinkCycle < 0.14 ? sin(Float(blinkCycle / 0.14) * .pi) : 0
+    let isActivelySigning = isPlayingBinding?.wrappedValue == true || isExportCapturing
+    let autoBlink = StudioMicroMotion.naturalBlinkWeight(at: elapsed)
 
     var arkit = [String: Float](minimumCapacity: arkitBlendshapeNames.count)
     for (i, name) in arkitBlendshapeNames.enumerated() {
       let obs = (frame.faceMask & (UInt64(1) << i)) != 0
       var w: Float = obs ? Float(min(1, max(0, frame.face[i]))) : 0
-      if (i == 8 || i == 9) && MotionWireV3.allowsSyntheticBlink(faceMask: frame.faceMask) {
-        w = autoBlink
+      if i == 8 || i == 9 {
+        w = StudioMicroMotion.resolvedBlinkWeight(
+          observedValue: w,
+          faceMask: frame.faceMask,
+          isActivelySigning: isActivelySigning,
+          elapsed: elapsed
+        )
       }
       if i == 51 && !manifest.supportsTongueOut { w = 0 }
       if stageOwnsEyes && (10...17).contains(i) && manifest.eyeLookMorphsAreResidual != true { w = 0 }
@@ -1603,8 +1874,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     var weights = [ExpressionKey: CGFloat]()
     let rawArkit = MotionRefiner.arkitWeights(from: frame)
 
-    let blinkCycle = elapsed.truncatingRemainder(dividingBy: 3.8)
-    let autoBlink: Float = blinkCycle < 0.14 ? sin(Float(blinkCycle / 0.14) * .pi) : 0
+    let autoBlink = StudioMicroMotion.naturalBlinkWeight(at: elapsed)
 
     for name in arkitBlendshapeNames {
       let key = ExpressionKey.custom(name)

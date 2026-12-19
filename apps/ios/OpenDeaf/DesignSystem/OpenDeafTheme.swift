@@ -60,39 +60,39 @@ public struct OpenDeafTheme: Equatable, Sendable {
         amber = Color(hex: 0xF59E0B)
         crimson = Color(hex: 0xF43F5E)
         if isLight {
-            canvas = Color(hex: 0xF4F6FA)
-            canvasDeep = Color(hex: 0xE9EDF4)
+            canvas = Color(hex: 0xF7F6F3)
+            canvasDeep = Color(hex: 0xECEAE4)
             card = Color(hex: 0xFFFFFF)
-            cardRaised = Color(hex: 0xF0F3F8)
-            stroke = Color(hex: 0xD6DCE6)
-            strokeStrong = Color(hex: 0xB4BDCB)
-            textPrimary = Color(hex: 0x0B1220)
-            textSecondary = Color(hex: 0x334055)
-            textTertiary = Color(hex: 0x5E6A7E)
+            cardRaised = Color(hex: 0xF3F2EE)
+            stroke = Color(hex: 0xE2E0D9)
+            strokeStrong = Color(hex: 0xCBC8BF)
+            textPrimary = Color(hex: 0x111318)
+            textSecondary = Color(hex: 0x454C5C)
+            textTertiary = Color(hex: 0x767D8D)
             inverseText = Color(hex: 0xFFFFFF)
-            slate = Color(hex: 0x475569)
-            neuralInk = Color(hex: 0x0F766E)
-            personalInk = Color(hex: 0x047857)
+            slate = Color(hex: 0x525B6E)
+            neuralInk = Color(hex: 0x0D9488)
+            personalInk = Color(hex: 0x059669)
             amberInk = Color(hex: 0xB45309)
             crimsonInk = Color(hex: 0xBE123C)
-            shadow = Color(hex: 0x0B1220, opacity: 0.08)
+            shadow = Color(hex: 0x111318, opacity: 0.06)
         } else {
-            canvas = Color(hex: 0x060911)
-            canvasDeep = Color(hex: 0x03050A)
-            card = Color(hex: 0x0E1422)
-            cardRaised = Color(hex: 0x131B2D)
-            stroke = Color(hex: 0x172238)
-            strokeStrong = Color(hex: 0x24324F)
-            textPrimary = Color(hex: 0xF2F5FB)
-            textSecondary = Color(hex: 0xA3AEC4)
-            textTertiary = Color(hex: 0x66738D)
-            inverseText = Color(hex: 0x060911)
-            slate = Color(hex: 0x94A3B8)
+            canvas = Color(hex: 0x0A0B0F)
+            canvasDeep = Color(hex: 0x050609)
+            card = Color(hex: 0x13161F)
+            cardRaised = Color(hex: 0x1B1F2B)
+            stroke = Color(hex: 0x222736)
+            strokeStrong = Color(hex: 0x31384B)
+            textPrimary = Color(hex: 0xF5F7FB)
+            textSecondary = Color(hex: 0xA4ACB9)
+            textTertiary = Color(hex: 0x6E7688)
+            inverseText = Color(hex: 0x0A0B0F)
+            slate = Color(hex: 0x8B95A9)
             neuralInk = Color(hex: 0x5EEAD4)
             personalInk = Color(hex: 0x6EE7B7)
             amberInk = Color(hex: 0xFBBF24)
             crimsonInk = Color(hex: 0xFB7185)
-            shadow = Color.black.opacity(0.45)
+            shadow = Color.black.opacity(0.42)
         }
     }
 
@@ -138,11 +138,11 @@ extension EnvironmentValues {
 // MARK: - Layout & Type Tokens
 
 public enum OpenDeafLayout {
-    /// Bottom clearance so scroll content never hides under the floating tab bar.
-    public static let tabBarClearance: CGFloat = 104
+    /// Bottom clearance for modal scroll views.
+    public static let tabBarClearance: CGFloat = 32
     public static let contentMaxWidth: CGFloat = 760
-    public static let cardRadius: CGFloat = 24
-    public static let gutter: CGFloat = 16
+    public static let cardRadius: CGFloat = 22
+    public static let gutter: CGFloat = 14
 }
 
 public enum OpenDeafType {

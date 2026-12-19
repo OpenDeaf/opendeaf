@@ -1,41 +1,86 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Connect & Preferences: live Spark GB10 diagnostics, server presets, language and display settings.
+/// Clean, frontier-AI-lab Settings sheet:
+/// Safety guardrail toggle (`@AppStorage("opendeaf_strict_guardrail")`, default OFF),
+/// On-Device 0.8B bundle management, Spark Pro bridge connection, language/display preferences,
+/// and a quiet Developer Lab entry point.
 struct SettingsSheetView: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
+    @AppStorage(SafetyGuardrail.strictGuardrailDefaultsKey) private var strictGuardrail = false
+
+    var onOpenDeveloperLab: (() -> Void)? = nil
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 2) {
-                    SectionLabel("Connect", systemImage: "antenna.radiowaves.left.and.right")
-                    Text("Spark & Preferences")
-                        .font(.system(size: 30, weight: .bold))
-                        .foregroundStyle(theme.textPrimary)
-                }
-
-                DiagnosticsHeroCard()
-                FingerLabSettingsCard()
+            VStack(alignment: .leading, spacing: 14) {
+                SigningAndSafetyCard(strictGuardrail: $strictGuardrail)
+                OfflineRuntimeSettingsCard()
                 ServerCard()
                 PreferencesCard()
-                GuardrailsCard()
+
+                if let onOpenDeveloperLab {
+                    Button {
+                        OpenDeafHaptics.selection()
+                        onOpenDeveloperLab()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "wrench.and.screwdriver.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(theme.textSecondary)
+                                .frame(width: 34, height: 34)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Developer Lab")
+                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .foregroundStyle(theme.textPrimary)
+                                Text("55-Bone Finger Lab · Verification receipts · Bridge metrics")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(theme.textSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                        .glassCard(cornerRadius: 20, padding: 14)
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.98, haptic: nil))
+                }
 
                 Text(versionText)
                     .font(OpenDeafType.monoSmall)
                     .foregroundStyle(theme.textTertiary)
                     .frame(maxWidth: .infinity)
-                    .padding(.top, 8)
+                    .padding(.top, 6)
             }
             .padding(.horizontal, OpenDeafLayout.gutter)
-            .padding(.top, 12)
+            .padding(.top, 10)
             .padding(.bottom, OpenDeafLayout.tabBarClearance)
             .frame(maxWidth: OpenDeafLayout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
+        .background(theme.canvas.ignoresSafeArea())
         .scrollDismissesKeyboard(.interactively)
-        .task { vm.refreshHealth() }
+        .onAppear {
+            strictGuardrail = vm.strictGuardrailEnabled
+        }
+        .onChange(of: strictGuardrail) { _, newValue in
+            if vm.strictGuardrailEnabled != newValue {
+                vm.strictGuardrailEnabled = newValue
+            }
+        }
+        .onChange(of: vm.strictGuardrailEnabled) { _, newValue in
+            if strictGuardrail != newValue {
+                strictGuardrail = newValue
+            }
+        }
+        .task {
+            if !vm.offlineBundleManager.offlineModeEnabled {
+                vm.refreshHealth()
+            }
+        }
     }
 
     private var versionText: String {
@@ -46,234 +91,184 @@ struct SettingsSheetView: View {
     }
 }
 
-// MARK: - Diagnostics
+// MARK: - Signing & Safety
 
-private struct DiagnosticsHeroCard: View {
-    @EnvironmentObject private var vm: AppViewModel
+private struct SigningAndSafetyCard: View {
     @Environment(\.odTheme) private var theme
-    @State private var refreshTick = 0
+    @Binding var strictGuardrail: Bool
 
     var body: some View {
-        let health = vm.health
-        let condition = health.condition
-        let color = theme.color(for: condition)
+        VStack(alignment: .leading, spacing: 14) {
+            SectionLabel("Signing & Safety", systemImage: "shield.lefthalf.filled")
 
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 14) {
-                ZStack {
-                    Circle().fill(color.opacity(0.14)).frame(width: 52, height: 52)
-                    PulseStatusDot(color: color, isActive: condition == .online, size: 12)
+            Toggle(isOn: Binding(
+                get: { strictGuardrail },
+                set: { newValue in
+                    OpenDeafHaptics.impact(.medium)
+                    strictGuardrail = newValue
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Spark GB10")
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(theme.textPrimary)
-                    Text(statusText(health))
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                }
-                Spacer(minLength: 0)
-                Button {
-                    OpenDeafHaptics.impact(.light)
-                    refreshTick += 1
-                    vm.refreshHealth()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+            )) {
+                HStack(spacing: 12) {
+                    Image(systemName: strictGuardrail ? "shield.lefthalf.filled" : "sparkles")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                        .symbolEffect(.rotate, value: refreshTick)
-                        .frame(width: 44, height: 44)
-                        .background(Circle().fill(theme.cardRaised))
-                        .overlay(Circle().strokeBorder(theme.strokeStrong, lineWidth: 1))
+                        .foregroundStyle(strictGuardrail ? theme.crimsonInk : theme.neuralInk)
+                        .frame(width: 34, height: 34)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
+                        .contentTransition(.symbolEffect(.replace))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Strict Safety Guardrail")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(strictGuardrail
+                             ? "Blocks 3D signing on medical, dosage, financial, or legal phrases (caption only)."
+                             : "Off by default — signs any phrase smoothly in 3D with a small written-check note for critical details.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
-                .accessibilityLabel("Refresh health")
+            }
+            .tint(theme.isLight ? theme.textPrimary : theme.neural)
+        }
+        .glassCard(cornerRadius: 22, padding: 16)
+    }
+}
+
+// MARK: - On-Device 0.8B Offline Runtime
+
+private struct OfflineRuntimeSettingsCard: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+
+    private var manager: OfflineBundleManager { vm.offlineBundleManager }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                SectionLabel("On-Device 0.8B", systemImage: "cpu")
+                    .lineLimit(1)
+                Spacer()
+                bundleStatusChip
+            }
+
+            Toggle(isOn: Binding(
+                get: { manager.offlineModeEnabled },
+                set: { newValue in
+                    OpenDeafHaptics.impact(.medium)
+                    if newValue {
+                        vm.selectOnDeviceEngine()
+                    } else {
+                        vm.selectSparkProEngine()
+                    }
+                }
+            )) {
+                HStack(spacing: 12) {
+                    Image(systemName: manager.offlineModeEnabled ? "airplane.circle.fill" : "icloud.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(manager.offlineModeEnabled ? theme.personalInk : theme.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Prefer On-Device Offline")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text("Run 100% locally with Apple Neural Engine and zero network requests.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .tint(theme.isLight ? theme.textPrimary : theme.personal)
+
+            if let bundle = manager.activeBundle, let budget = bundle.manifest?.diskBudget {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(bundle.name)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text("\(bundle.runtimeFormatLabel) · \(String(format: "%.0f MB", budget.totalBundleMb))")
+                            .font(OpenDeafType.monoSmall)
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                    Spacer()
+                    if bundle.isVerified {
+                        TagChip("SHA-256 ✓", systemImage: "checkmark.seal.fill", tint: theme.personalInk)
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.cardRaised))
+            } else {
+                Text("Place an `.opendeaf` bundle in Files → OpenDeaf/Bundles, then tap Scan below.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 8) {
-                TagChip(health.neuralBackend, systemImage: "cpu", tint: health.neuralAvailable ? theme.neuralInk : theme.textTertiary)
-                TagChip(health.reachable ? "/api/health · 200" : "/api/health · unreachable",
-                        systemImage: health.reachable ? "checkmark" : "xmark",
-                        tint: health.reachable ? theme.personalInk : theme.crimsonInk)
-            }
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
-                MetricTile(title: "Latency", value: health.latencyMs.map { "\($0)" } ?? "—", unit: "ms", tint: latencyTint(health))
-                MetricTile(title: "Neural", value: health.neuralAvailable ? "Ready" : "Off", unit: nil, tint: health.neuralAvailable ? theme.neuralInk : theme.textTertiary)
-                MetricTile(title: "Text tokens", value: "\(health.maxTextTokens)", unit: "max", tint: theme.textPrimary)
-                MetricTile(title: "SLT frames", value: "\(health.maxSltFrames)", unit: "max", tint: theme.textPrimary)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                SectionLabel("Supported sign languages")
-                HStack(spacing: 6) {
-                    ForEach(health.supportedSignLanguages, id: \.self) { code in
-                        TagChip(code.uppercased(), tint: theme.textSecondary)
-                    }
-                }
-            }
-
-            if let error = health.errorMessage, !error.isEmpty {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(theme.amberInk)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.amber.opacity(0.1)))
-            }
-        }
-        .glassCard(cornerRadius: 26, padding: 18, tint: color)
-        .animation(.spring(response: 0.45, dampingFraction: 0.85), value: health)
-    }
-
-    private func statusText(_ health: BridgeHealthStatus) -> String {
-        switch health.condition {
-        case .online: return "Online · neural ready"
-        case .degraded: return "Reachable · neural offline"
-        case .offline: return "Offline · captions & personal signs still work"
-        }
-    }
-
-    private func latencyTint(_ health: BridgeHealthStatus) -> Color {
-        guard let ms = health.latencyMs else { return theme.textTertiary }
-        if ms < 400 { return theme.personalInk }
-        if ms < 1500 { return theme.textPrimary }
-        return theme.amberInk
-    }
-}
-
-private struct MetricTile: View {
-    var title: String
-    var value: String
-    var unit: String?
-    var tint: Color
-    @Environment(\.odTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased())
-                .font(OpenDeafType.label)
-                .tracking(0.8)
-                .foregroundStyle(theme.textTertiary)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(value)
-                    .font(.system(size: 24, weight: .bold, design: .monospaced))
-                    .foregroundStyle(tint)
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                if let unit {
-                    Text(unit)
-                        .font(OpenDeafType.monoSmall)
-                        .foregroundStyle(theme.textTertiary)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(theme.isLight ? theme.canvas : theme.canvasDeep.opacity(0.7)))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(theme.stroke, lineWidth: 1))
-        .accessibilityElement(children: .combine)
-    }
-}
-
-// MARK: - 3D Finger Lab Card
-
-private struct FingerLabSettingsCard: View {
-    @EnvironmentObject private var vm: AppViewModel
-    @Environment(\.odTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                SectionLabel("3D Finger Lab · Motion v3", systemImage: "cube.transparent")
-                Spacer()
-                Text("55-Bone Direct")
-                    .font(OpenDeafType.monoSmall)
-                    .foregroundStyle(theme.neuralInk)
-            }
-            Text("Inspect the four bundled 30 Hz `.od3m` handshape & forearm-twist proofs directly on the VRM rig (front 0° and oblique 45°).")
-                .font(.system(size: 13))
-                .foregroundStyle(theme.textSecondary)
-
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Live 3D Motion (OpenSign V3)")
-                        .font(.system(size: 14, weight: .semibold))
+                Button {
+                    OpenDeafHaptics.selection()
+                    manager.scanInstalledBundles()
+                } label: {
+                    Label("Scan Bundles", systemImage: "magnifyingglass")
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
-                    Text(vm.motionV3Status?.v3ModelReady == true
-                         ? "Spark V3 model ready · Human VRM only"
-                         : "Connecting to Spark V3 model…")
-                        .font(OpenDeafType.monoSmall)
-                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.cardRaised))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.stroke, lineWidth: 0.75))
                 }
-                Spacer()
-                TagChip(
-                    vm.motionV3Status?.v3ModelReady == true ? "Active" : "Waiting",
-                    systemImage: "sparkles",
-                    tint: vm.motionV3Status?.v3ModelReady == true ? theme.neuralInk : theme.amberInk
-                )
-            }
+                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 8)], spacing: 8) {
-                ForEach(DiagnosticFixture3D.allCases) { fixture in
-                    let isActive = vm.activeDiagnosticFixture == fixture
+                if let bundle = manager.activeBundle, bundle.isVerified, bundle.hasCoreMLCFM || bundle.hasCoreMLVAE {
                     Button {
                         OpenDeafHaptics.impact(.light)
-                        vm.selectDiagnosticFixture(fixture)
+                        Task { await manager.loadActiveBundleCoreMLModels() }
                     } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: fixture.systemImage)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(isActive ? theme.neuralInk : theme.textSecondary)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(fixture.shortTitle)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(theme.textPrimary)
-                                Text(fixture.subtitle)
-                                    .font(OpenDeafType.monoSmall)
-                                    .foregroundStyle(theme.textTertiary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
+                        HStack(spacing: 6) {
+                            if manager.isBusy {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "bolt.fill")
                             }
-                            Spacer(minLength: 0)
+                            Text(manager.coreMLState.isReady ? "Reload ANE" : "Load CoreML")
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(isActive ? theme.neural.opacity(0.14) : theme.cardRaised)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(isActive ? theme.neural.opacity(0.65) : theme.stroke, lineWidth: isActive ? 1.5 : 1)
-                        )
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.personalInk)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.personal.opacity(0.14)))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.personal.opacity(0.35), lineWidth: 0.75))
                     }
-                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: nil))
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
+                    .disabled(manager.isBusy)
                 }
+                Spacer(minLength: 0)
             }
         }
-        .glassCard(cornerRadius: 24, padding: 16)
+        .glassCard(cornerRadius: 22, padding: 16)
+    }
+
+    @ViewBuilder
+    private var bundleStatusChip: some View {
+        switch manager.verificationState {
+        case .notInstalled:
+            TagChip("Not Installed", systemImage: "shippingbox", tint: theme.textTertiary)
+        case .scanning:
+            TagChip("Scanning…", systemImage: "magnifyingglass", tint: theme.amberInk)
+        case .verified(_, _, let totalMb, let withinBudget):
+            TagChip(
+                String(format: "%.0f MB · Ready", totalMb),
+                systemImage: "checkmark.seal.fill",
+                tint: withinBudget ? theme.personalInk : theme.amberInk
+            )
+        case .invalid:
+            TagChip("Invalid", systemImage: "xmark.shield.fill", tint: theme.crimsonInk)
+        }
     }
 }
 
-// MARK: - Server
-
-private struct ServerPreset: Identifiable {
-    var name: String
-    var host: String
-    var url: String
-    var systemImage: String
-    var id: String { url }
-
-    init(name: String, host: String, url: String? = nil, systemImage: String) {
-        self.name = name
-        self.host = host
-        self.url = url ?? "http://\(host)"
-        self.systemImage = systemImage
-    }
-}
+// MARK: - Spark Pro Bridge Server
 
 private struct ServerCard: View {
     @EnvironmentObject private var vm: AppViewModel
@@ -281,31 +276,31 @@ private struct ServerCard: View {
     @State private var draftURL = ""
     @FocusState private var urlFocused: Bool
 
-    private let presets: [ServerPreset] = [
-        ServerPreset(name: "Localhost", host: "127.0.0.1:8731", systemImage: "laptopcomputer"),
-        ServerPreset(name: "LAN Bridge", host: "opendeaf-bridge.local:8731", systemImage: "wifi"),
-    ]
-
     private var trimmedDraft: String {
         draftURL.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            SectionLabel("Server", systemImage: "server.rack")
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], spacing: 8) {
-                ForEach(presets) { preset in
-                    presetButton(preset)
+        let condition = vm.health.condition
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                SectionLabel("Spark Pro · 35B Bridge", systemImage: "sparkles")
+                Spacer()
+                HStack(spacing: 5) {
+                    PulseStatusDot(color: theme.color(for: condition), isActive: condition == .online, size: 6)
+                        .frame(width: 12, height: 12)
+                    Text(condition == .online ? vm.health.latencyText : (condition == .degraded ? "Warming" : "Offline"))
+                        .font(OpenDeafType.monoSmall)
+                        .foregroundStyle(theme.textSecondary)
                 }
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "link")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(theme.textTertiary)
-                    TextField("http://host:8731", text: $draftURL)
+                    TextField("http://127.0.0.1:8731", text: $draftURL)
                         .font(OpenDeafType.mono)
                         .foregroundStyle(theme.textPrimary)
                         .keyboardType(.URL)
@@ -316,80 +311,79 @@ private struct ServerCard: View {
                         .onSubmit(apply)
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 46)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.isLight ? theme.canvas : theme.canvasDeep.opacity(0.8)))
+                .frame(height: 44)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.cardRaised))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(urlFocused ? theme.neural.opacity(0.6) : theme.stroke, lineWidth: 1)
+                        .strokeBorder(urlFocused ? theme.neural.opacity(0.6) : theme.stroke, lineWidth: 0.75)
                 )
 
                 Button(action: apply) {
-                    Text("Apply")
-                        .font(.system(size: 15, weight: .semibold))
+                    Text("Connect")
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(theme.inverseText)
-                        .padding(.horizontal, 18)
-                        .frame(height: 46)
+                        .padding(.horizontal, 16)
+                        .frame(height: 44)
                         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.isLight ? theme.textPrimary : theme.neural))
                 }
                 .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: .medium))
-                .disabled(trimmedDraft.isEmpty || trimmedDraft == vm.serverURL)
+                .disabled(trimmedDraft.isEmpty)
+            }
+
+            HStack(spacing: 8) {
+                presetPill("Localhost", url: "http://127.0.0.1:8731")
+                presetPill("LAN Bridge", url: "http://opendeaf-bridge.local:8731")
+                Spacer()
+                Button {
+                    OpenDeafHaptics.impact(.light)
+                    vm.refreshHealth()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(theme.cardRaised))
+                }
+                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
+                .accessibilityLabel("Refresh Spark connection")
             }
         }
-        .glassCard(cornerRadius: 24, padding: 16)
+        .glassCard(cornerRadius: 22, padding: 16)
         .onAppear { draftURL = vm.serverURL }
         .onChange(of: vm.serverURL) { _, newValue in
             if !urlFocused { draftURL = newValue }
         }
     }
 
-    private func presetButton(_ preset: ServerPreset) -> some View {
-        let normalizedServer = vm.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let isActive = normalizedServer == preset.url || normalizedServer.contains(preset.host)
+    private func presetPill(_ title: String, url: String) -> some View {
+        let isActive = vm.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == url
         return Button {
             OpenDeafHaptics.selection()
-            draftURL = preset.url
-            vm.updateServerURL(preset.url)
+            draftURL = url
+            vm.offlineBundleManager.offlineModeEnabled = false
+            vm.updateServerURL(url)
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: preset.systemImage)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isActive ? theme.neuralInk : theme.textSecondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(preset.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                    Text(preset.host)
-                        .font(OpenDeafType.monoSmall)
-                        .foregroundStyle(theme.textTertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(isActive ? theme.neural.opacity(0.12) : theme.cardRaised))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isActive ? theme.neural.opacity(0.6) : theme.stroke, lineWidth: isActive ? 1.5 : 1)
-            )
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isActive ? theme.neuralInk : theme.textSecondary)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(Capsule().fill(isActive ? theme.neural.opacity(0.14) : theme.cardRaised))
+                .overlay(Capsule().strokeBorder(isActive ? theme.neural.opacity(0.45) : theme.stroke, lineWidth: 0.75))
         }
         .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: nil))
-        .accessibilityLabel("\(preset.name), \(preset.host)")
-        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     private func apply() {
         urlFocused = false
         guard !trimmedDraft.isEmpty else { return }
         OpenDeafHaptics.notification(.success)
-        // updateServerURL validates the address and refreshes health itself.
+        vm.offlineBundleManager.offlineModeEnabled = false
         vm.updateServerURL(trimmedDraft)
     }
 }
 
-// MARK: - Preferences
+// MARK: - Language, Display & Custom Avatar
 
 private struct PreferencesCard: View {
     @EnvironmentObject private var vm: AppViewModel
@@ -397,46 +391,20 @@ private struct PreferencesCard: View {
     @State private var showVrmImporter = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("Digital signer · Human VRM", systemImage: "figure.stand")
-
-                HStack(spacing: 8) {
-                    Button {
-                        OpenDeafHaptics.impact(.light)
-                        showVrmImporter = true
-                    } label: {
-                        Label(vm.customVrmName ?? "Import Custom .vrm", systemImage: "square.and.arrow.down")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(theme.textPrimary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.cardRaised))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.stroke, lineWidth: 1))
-                    }
-                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
-
-                    if vm.customVrmURL != nil {
-                        Button {
-                            OpenDeafHaptics.selection()
-                            vm.resetDefaultVrm()
-                        } label: {
-                            Text("Reset")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(theme.amberInk)
-                                .padding(.horizontal, 12)
-                                .frame(height: 36)
-                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.amber.opacity(0.12)))
-                        }
-                        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
-                    }
-                    Spacer(minLength: 0)
-                }
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionLabel("Sign Language", systemImage: "hand.wave")
+                PillSegmentedControl(
+                    items: SignLanguage.allCases,
+                    selection: vm.signLanguage,
+                    tint: theme.neural,
+                    title: { $0.nativeBadge },
+                    onSelect: { vm.selectSignLanguage($0) }
+                )
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("Spoken input", systemImage: "waveform")
+            VStack(alignment: .leading, spacing: 8) {
+                SectionLabel("Spoken Voice Input", systemImage: "waveform")
                 PillSegmentedControl(
                     items: SpokenLanguage.allCases,
                     selection: vm.spokenLanguage,
@@ -446,8 +414,8 @@ private struct PreferencesCard: View {
                 )
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("Written script", systemImage: "character.book.closed")
+            VStack(alignment: .leading, spacing: 8) {
+                SectionLabel("Written Script", systemImage: "character.book.closed")
                 PillSegmentedControl(
                     items: WrittenScript.allCases,
                     selection: vm.writtenScript,
@@ -457,31 +425,17 @@ private struct PreferencesCard: View {
                 )
             }
 
-            Rectangle().fill(theme.stroke).frame(height: 1)
+            Rectangle().fill(theme.stroke).frame(height: 0.75)
 
-            Toggle(isOn: unrestrictedBinding) {
-                HStack(spacing: 12) {
-                    Image(systemName: vm.unrestrictedLiveMode ? "bolt.fill" : "shield.lefthalf.filled")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(vm.unrestrictedLiveMode ? theme.neuralInk : theme.amberInk)
-                        .frame(width: 34, height: 34)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
-                        .contentTransition(.symbolEffect(.replace))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Unrestricted live mode")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(theme.textPrimary)
-                        Text("Generate real-time neural signs for any phrase without vocabulary or length limits")
-                            .font(.system(size: 13))
-                            .foregroundStyle(theme.textSecondary)
+            Toggle(isOn: Binding(
+                get: { vm.highContrastLightMode },
+                set: { newValue in
+                    OpenDeafHaptics.impact(.medium)
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        vm.highContrastLightMode = newValue
                     }
                 }
-            }
-            .tint(theme.isLight ? theme.textPrimary : theme.neural)
-
-            Rectangle().fill(theme.stroke).frame(height: 1)
-
-            Toggle(isOn: daylightBinding) {
+            )) {
                 HStack(spacing: 12) {
                     Image(systemName: vm.highContrastLightMode ? "sun.max.fill" : "moon.stars.fill")
                         .font(.system(size: 16, weight: .semibold))
@@ -490,18 +444,53 @@ private struct PreferencesCard: View {
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
                         .contentTransition(.symbolEffect(.replace))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Daylight high contrast")
-                            .font(.system(size: 16, weight: .semibold))
+                        Text("Studio Light Mode")
+                            .font(.system(size: 15.5, weight: .semibold))
                             .foregroundStyle(theme.textPrimary)
-                        Text("Bright canvas and charcoal ink for sunny rooms")
-                            .font(.system(size: 13))
+                        Text("Warm alabaster canvas for bright rooms")
+                            .font(.system(size: 12.5))
                             .foregroundStyle(theme.textSecondary)
                     }
                 }
             }
             .tint(theme.isLight ? theme.textPrimary : theme.neural)
+
+            Rectangle().fill(theme.stroke).frame(height: 0.75)
+
+            HStack(spacing: 8) {
+                Button {
+                    OpenDeafHaptics.impact(.light)
+                    showVrmImporter = true
+                } label: {
+                    Label(vm.customVrmName ?? "Import Custom .vrm Avatar", systemImage: "figure.stand")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.cardRaised))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.stroke, lineWidth: 0.75))
+                }
+                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
+
+                if vm.customVrmURL != nil {
+                    Button {
+                        OpenDeafHaptics.selection()
+                        vm.resetDefaultVrm()
+                    } label: {
+                        Text("Reset")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.amberInk)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.amber.opacity(0.12)))
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
+                }
+                Spacer(minLength: 0)
+            }
         }
-        .glassCard(cornerRadius: 24, padding: 16)
+        .glassCard(cornerRadius: 22, padding: 16)
         .fileImporter(
             isPresented: $showVrmImporter,
             allowedContentTypes: [UTType(filenameExtension: "vrm") ?? .data]
@@ -512,125 +501,11 @@ private struct PreferencesCard: View {
         }
     }
 
-    private var unrestrictedBinding: Binding<Bool> {
-        Binding(
-            get: { vm.unrestrictedLiveMode },
-            set: { newValue in
-                OpenDeafHaptics.impact(.medium)
-                vm.unrestrictedLiveMode = newValue
-            }
-        )
-    }
-
-    private var daylightBinding: Binding<Bool> {
-        Binding(
-            get: { vm.highContrastLightMode },
-            set: { newValue in
-                OpenDeafHaptics.impact(.medium)
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    vm.highContrastLightMode = newValue
-                }
-            }
-        )
-    }
-
     private static func spokenTitle(_ language: SpokenLanguage) -> String {
         switch language {
         case .yue: return "廣東話"
         case .zh: return "普通話"
         case .en: return "English"
         }
-    }
-}
-
-// MARK: - Guardrails
-
-private struct GuardrailsCard: View {
-    @Environment(\.odTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            SectionLabel("Guardrails & architecture", systemImage: "checkmark.shield")
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Playback ladder")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(theme.textPrimary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(ladder.enumerated()), id: \.offset) { index, tier in
-                            TierBadgePill(tier: tier, compact: true)
-                            if index < ladder.count - 1 {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(theme.textTertiary)
-                            }
-                        }
-                    }
-                }
-                .scrollClipDisabled()
-                Text("Dad's own recordings always win. Generated signing only plays when the plan is verified.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(theme.textSecondary)
-            }
-
-            GuardrailRow(
-                systemImage: "shield.lefthalf.filled",
-                tint: theme.crimsonInk,
-                title: "Fail-closed safety wall",
-                detail: "Medication, dosage, money, legal and emergency content is never signed — caption only, with a human-interpreter reminder."
-            )
-            GuardrailRow(
-                systemImage: "hand.raised.fill",
-                tint: theme.personalInk,
-                title: "Confirm before speak",
-                detail: "Every sentence recognized from Dad's signing is reviewed and editable before it's spoken aloud or sent to AI."
-            )
-            GuardrailRow(
-                systemImage: "lock.iphone",
-                tint: theme.neuralInk,
-                title: "Private by default",
-                detail: "Personal signs stay on this iPhone. Only text and pose features travel — to your own Spark, over your own network."
-            )
-            GuardrailRow(
-                systemImage: "point.3.filled.connected.trianglepath.dotted",
-                tint: theme.amberInk,
-                title: "Architecture",
-                detail: "iPhone (capture · safety lexicon · sign bank)  ⇄  Wi-Fi / Tailscale  ⇄  DGX Spark GB10 (OpenSign V3 3D SLG + SLT)."
-            )
-        }
-        .glassCard(cornerRadius: 24, padding: 16)
-    }
-
-    private var ladder: [PlaybackTier] {
-        [.personalClip, .neuralBiLM, .composedPreview, .captionOnly]
-    }
-}
-
-private struct GuardrailRow: View {
-    var systemImage: String
-    var tint: Color
-    var title: String
-    var detail: String
-    @Environment(\.odTheme) private var theme
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: systemImage)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 32, height: 32)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(theme.textPrimary)
-                Text(detail)
-                    .font(.system(size: 13))
-                    .foregroundStyle(theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .accessibilityElement(children: .combine)
     }
 }

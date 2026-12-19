@@ -1096,6 +1096,44 @@ public enum MotionWireV3 {
       case measured, derived, generated, unknown
     }
 
+    public init(
+      streamID: UUID,
+      metadataRevision: UInt32 = 0,
+      streamKind: StreamKind = .generatedRender,
+      sampleFallback: Bool = false,
+      rootAxisSupport: [Bool] = [true, true, true],
+      perEyeSource: [EyeSource] = [.derivedListing, .derivedListing],
+      forearmTwistOwner: [ForearmTwistOwner] = [.renderer, .renderer],
+      sourceJawEncoding: JawEncoding = .scalarDerived,
+      sourceJawGainRad: Float = 0.25,
+      calibrationVersion: String = "openDeaf-rig-v2.0",
+      controlsApplied: [String] = [],
+      pinchIntentActive: [Bool] = [false, false],
+      thumbIndexRelation: [ThumbIndexRelation] = [.unknown, .unknown],
+      sourceID: String? = nil,
+      lineage: String? = nil,
+      measurementSupport: SourceMeasurement? = .generated
+    ) {
+      self.type = "provenance"
+      self.schemaID = Self.schema
+      self.streamID = streamID
+      self.metadataRevision = metadataRevision
+      self.streamKind = streamKind
+      self.sampleFallback = sampleFallback
+      self.rootAxisSupport = rootAxisSupport.count == 3 ? rootAxisSupport : [true, true, true]
+      self.perEyeSource = perEyeSource.count == 2 ? perEyeSource : [.derivedListing, .derivedListing]
+      self.forearmTwistOwner = forearmTwistOwner.count == 2 ? forearmTwistOwner : [.renderer, .renderer]
+      self.sourceJawEncoding = sourceJawEncoding
+      self.sourceJawGainRad = sourceJawGainRad.isFinite && sourceJawGainRad >= 0 ? sourceJawGainRad : 0.25
+      self.calibrationVersion = calibrationVersion.isEmpty ? "openDeaf-rig-v2.0" : calibrationVersion
+      self.controlsApplied = controlsApplied.filter { !$0.isEmpty }
+      self.pinchIntentActive = pinchIntentActive.count == 2 ? pinchIntentActive : [false, false]
+      self.thumbIndexRelation = thumbIndexRelation.count == 2 ? thumbIndexRelation : [.unknown, .unknown]
+      self.sourceID = sourceID?.isEmpty == true ? nil : sourceID
+      self.lineage = lineage?.isEmpty == true ? nil : lineage
+      self.measurementSupport = measurementSupport
+    }
+
     private enum CodingKeys: String, CodingKey, CaseIterable {
       case type
       case schemaID = "schema_id"

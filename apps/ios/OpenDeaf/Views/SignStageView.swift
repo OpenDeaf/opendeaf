@@ -1,481 +1,515 @@
 import SwiftUI
 import UIKit
 
-/// Family → Dad hero stage: type or speak, and OpenDeaf shows the safest faithful rendering —
-/// Dad's own recorded sign, an OpenSign V3 3D sign, or a large caption when signs aren't safe.
+/// Single-screen, frontier-AI-lab-grade OpenDeaf experience:
+/// Ultra-minimal floating top bar (`Menu` · `Model Switcher` · `Settings`),
+/// full-bleed hero 3D VRM signer stage with frosted caption overlay,
+/// slim 1-line playback micro-controls, 1-tap Cantonese quick chips,
+/// and an always-visible floating bottom composer dock.
 struct SignStageView: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
+
+    private enum ActiveSheet: Identifiable {
+        case tools
+        case modelPicker
+        case settings
+        case documentTranslator
+        case studio
+        case exportSign
+        case developerLab
+
+        var id: Int {
+            switch self {
+            case .tools: return 0
+            case .modelPicker: return 1
+            case .settings: return 2
+            case .documentTranslator: return 3
+            case .studio: return 4
+            case .exportSign: return 5
+            case .developerLab: return 6
+            }
+        }
+    }
+
+    @State private var activeSheet: ActiveSheet?
+    @State private var showCamera = false
     @State private var showGiantCaption = false
-    @State private var showExportSheet = false
+    @State private var composerText = ""
+    @FocusState private var composerFocused: Bool
+
+    private var showQuickChips: Bool {
+        !composerFocused && composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !vm.isRecordingMic
+    }
+
+    private var showPlaybackBar: Bool {
+        vm.hasPlayableMotion && !composerFocused
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                HeroStageCard(showGiantCaption: $showGiantCaption, showExportSheet: $showExportSheet)
-                    .containerRelativeFrame(.vertical) { length, _ in
-                        min(max(length * 0.47, 300), 660)
-                    }
+        VStack(spacing: 10) {
+            MinimalTopBar(
+                onOpenTools: {
+                    composerFocused = false
+                    OpenDeafHaptics.impact(.light)
+                    activeSheet = .tools
+                },
+                onOpenModelPicker: {
+                    composerFocused = false
+                    OpenDeafHaptics.selection()
+                    activeSheet = .modelPicker
+                },
+                onOpenSettings: {
+                    composerFocused = false
+                    OpenDeafHaptics.impact(.light)
+                    activeSheet = .settings
+                }
+            )
 
-                StageControlStrip(showExportSheet: $showExportSheet)
-
-                CivicReceiptRibbon()
-
-                FingerLabRibbon()
-
-                QuickPhraseRibbon()
-
-                ComposerDock()
+            HeroStageCard(
+                showGiantCaption: $showGiantCaption,
+                onTapLanguageBadge: {
+                    composerFocused = false
+                    OpenDeafHaptics.selection()
+                    activeSheet = .modelPicker
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .layoutPriority(1)
+            .onTapGesture {
+                if composerFocused { composerFocused = false }
             }
-            .padding(.horizontal, OpenDeafLayout.gutter)
-            .padding(.top, 10)
-            .padding(.bottom, OpenDeafLayout.tabBarClearance)
-            .frame(maxWidth: OpenDeafLayout.contentMaxWidth)
-            .frame(maxWidth: .infinity)
+
+            if vm.showsCriticalDetailsNotice {
+                CriticalDetailsFootnote()
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+
+            if showPlaybackBar {
+                SlimPlaybackPill(
+                    onExport: {
+                        OpenDeafHaptics.selection()
+                        activeSheet = .exportSign
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if showQuickChips {
+                QuickPhraseChipsRow()
+                    .padding(.horizontal, -OpenDeafLayout.gutter)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            FrontierComposerDock(
+                text: $composerText,
+                isFocused: $composerFocused,
+                onSubmit: submitComposer,
+                onOpenDocument: {
+                    composerFocused = false
+                    activeSheet = .documentTranslator
+                },
+                onOpenCamera: {
+                    composerFocused = false
+                    showCamera = true
+                },
+                onOpenStudio: {
+                    composerFocused = false
+                    activeSheet = .studio
+                }
+            )
         }
-        .scrollDismissesKeyboard(.interactively)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            StageHeaderBar()
-        }
+        .padding(.horizontal, OpenDeafLayout.gutter)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+        .frame(maxWidth: OpenDeafLayout.contentMaxWidth)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: showPlaybackBar)
+        .animation(.spring(response: 0.32, dampingFraction: 0.88), value: showQuickChips)
+        .animation(.easeInOut(duration: 0.22), value: vm.showsCriticalDetailsNotice)
         .fullScreenCover(isPresented: $showGiantCaption) {
-            GiantCaptionView(caption: vm.editedCaption ?? vm.displayCaption, tier: vm.selectedTier)
+            GiantCaptionView(caption: vm.activeCaptionText, tier: vm.selectedTier)
                 .odPresentationChrome(theme)
         }
-        .sheet(isPresented: $showExportSheet) {
-            SignExportSheet()
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraModalContainer(onClose: { showCamera = false })
+                .environmentObject(vm)
+                .odPresentationChrome(theme)
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .tools:
+                ToolsDrawerSheet(
+                    onOpenDocument: { openAfterDismiss(.documentTranslator) },
+                    onOpenCamera: {
+                        activeSheet = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                            showCamera = true
+                        }
+                    },
+                    onOpenStudio: { openAfterDismiss(.studio) },
+                    onOpenSettings: { openAfterDismiss(.settings) },
+                    onOpenDeveloperLab: { openAfterDismiss(.developerLab) }
+                )
+                .environmentObject(vm)
+                .odPresentationChrome(theme)
+                .presentationDetents([.fraction(0.62), .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+
+            case .modelPicker:
+                ModelPickerSheet()
+                    .environmentObject(vm)
+                    .odPresentationChrome(theme)
+                    .presentationDetents([.fraction(0.56), .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+
+            case .settings:
+                NavigationStack {
+                    SettingsSheetView(onOpenDeveloperLab: {
+                        openAfterDismiss(.developerLab)
+                    })
+                    .navigationTitle("Settings")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { activeSheet = nil }
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(theme.neuralInk)
+                        }
+                    }
+                }
                 .environmentObject(vm)
                 .odPresentationChrome(theme)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+
+            case .documentTranslator:
+                DocumentTranslatorSheet()
+                    .environmentObject(vm)
+                    .odPresentationChrome(theme)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+
+            case .studio:
+                NavigationStack {
+                    PersonalStudioView()
+                        .background(theme.canvas.ignoresSafeArea())
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Done") { activeSheet = nil }
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(theme.neuralInk)
+                            }
+                        }
+                }
+                .environmentObject(vm)
+                .odPresentationChrome(theme)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+
+            case .exportSign:
+                SignExportSheet()
+                    .environmentObject(vm)
+                    .odPresentationChrome(theme)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+
+            case .developerLab:
+                DeveloperLabSheet(onDismissAll: { activeSheet = nil })
+                    .environmentObject(vm)
+                    .odPresentationChrome(theme)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+            }
+        }
+        .onChange(of: vm.inputText) { _, newValue in
+            if activeSheet == .studio && !newValue.isEmpty {
+                activeSheet = nil
+            }
+        }
+    }
+
+    private func submitComposer() {
+        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        OpenDeafHaptics.impact(.medium)
+        composerFocused = false
+        composerText = ""
+        vm.submitPhrase(trimmed)
+    }
+
+    private func openAfterDismiss(_ next: ActiveSheet) {
+        activeSheet = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+            activeSheet = next
         }
     }
 }
 
-// MARK: - Civic Receipt & High-Stakes Safety Banner
+// MARK: - Minimal Floating Top Bar
 
-private struct CivicReceiptRibbon: View {
-    @EnvironmentObject private var vm: AppViewModel
-    @Environment(\.odTheme) private var theme
-    @State private var expanded = false
-
-    var body: some View {
-        if let receipt = vm.activeCivicReceipt {
-            VStack(spacing: 8) {
-                if receipt.safetyBannerRequired {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(Color.white)
-                            .frame(width: 32, height: 32)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.crimson))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("高風險醫療／政務提醒")
-                                .font(.system(size: 13, weight: .heavy))
-                                .foregroundStyle(theme.crimsonInk)
-                            Text("此句涉及劑量、醫療或緊急資訊，請同時核對原文或由註冊手語傳譯員確認。")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(theme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .padding(12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(theme.crimson.opacity(theme.isLight ? 0.08 : 0.14))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(theme.crimson.opacity(0.35), lineWidth: 1)
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Button {
-                        OpenDeafHaptics.impact(.light)
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
-                            expanded.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: receipt.verificationPassed ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(receipt.verificationPassed ? theme.neural : theme.amber)
-
-                            Text(receipt.bendLawsVerified ? "Bend 10/10 ✓" : "Civic Receipt")
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .foregroundStyle(theme.textPrimary)
-
-                            Text("· \(Int((receipt.anchorCoverage * 100).rounded()))% 詞庫 · \(receipt.droppedTokenCount) 丟詞")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(theme.textSecondary)
-                                .lineLimit(1)
-
-                            Spacer(minLength: 4)
-
-                            Text("#\(String(receipt.manifestHash.prefix(6)))")
-                                .font(OpenDeafType.monoSmall)
-                                .foregroundStyle(theme.textTertiary)
-
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(theme.textTertiary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if expanded {
-                        Divider().overlay(theme.stroke)
-
-                        if !receipt.semanticMatches.isEmpty {
-                            HStack(spacing: 6) {
-                                Text("語義配對")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(theme.textTertiary)
-                                ForEach(receipt.semanticMatches) { match in
-                                    Text("\(match.surface) → \(match.matchedKey)")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(theme.neural)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(Capsule().fill(theme.neural.opacity(0.12)))
-                                }
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(receipt.clauses) { clause in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Text(polarityLabel(clause.polarity))
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(clause.polarity == "affirmative" ? theme.neural : theme.crimsonInk)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(
-                                            Capsule().fill(
-                                                (clause.polarity == "affirmative" ? theme.neural : theme.crimson)
-                                                    .opacity(0.14)
-                                            )
-                                        )
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(clause.text)
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(theme.textPrimary)
-                                        Text(clause.glosses.joined(separator: " · "))
-                                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                            .foregroundStyle(theme.textSecondary)
-                                    }
-                                }
-                            }
-                        }
-
-                        if !receipt.oovSpans.isEmpty {
-                            Text("未收錄詞條：\(receipt.oovSpans.joined(separator: "、"))")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(theme.textTertiary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(theme.card.opacity(theme.isLight ? 1 : 0.85))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(theme.stroke, lineWidth: 1)
-                )
-            }
-            .transition(.opacity.combined(with: .move(edge: .top)))
-        }
-    }
-
-    private func polarityLabel(_ polarity: String) -> String {
-        switch polarity {
-        case "negative": return "否定"
-        case "neg_modal": return "無須"
-        default: return "肯定"
-        }
-    }
-}
-
-// MARK: - Header
-
-private struct StageHeaderBar: View {
+private struct MinimalTopBar: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
 
-    var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                OpenDeafEmblem(size: 30)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("OpenDeaf")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(theme.textPrimary)
-                    Text("FAMILY → DAD")
-                        .font(OpenDeafType.label)
-                        .tracking(1)
-                        .foregroundStyle(theme.textTertiary)
-                }
-                Spacer(minLength: 8)
-                HealthStatusPill(health: vm.health) {
-                    OpenDeafHaptics.impact(.light)
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                        vm.selectedTab = .settings
-                    }
-                }
-            }
+    var onOpenTools: () -> Void
+    var onOpenModelPicker: () -> Void
+    var onOpenSettings: () -> Void
 
-            PillSegmentedControl(
-                items: SignLanguage.allCases,
-                selection: vm.signLanguage,
-                tint: theme.neural,
-                title: { $0.nativeBadge },
-                onSelect: { vm.selectSignLanguage($0) }
+    var body: some View {
+        HStack(spacing: 10) {
+            GlassIconButton(
+                systemName: "line.3.horizontal",
+                size: 40,
+                accessibilityLabel: "Open tools and menu",
+                action: onOpenTools
             )
-            .accessibilityLabel("Sign language")
+
+            Spacer(minLength: 4)
+
+            ModelSwitcherPill(action: onOpenModelPicker)
+
+            Spacer(minLength: 4)
+
+            GlassIconButton(
+                systemName: "gearshape",
+                size: 40,
+                accessibilityLabel: "Open settings",
+                action: onOpenSettings
+            )
         }
-        .padding(.horizontal, OpenDeafLayout.gutter)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
-        .frame(maxWidth: OpenDeafLayout.contentMaxWidth)
-        .frame(maxWidth: .infinity)
-        .background {
-            Rectangle().fill(.ultraThinMaterial)
-            Rectangle().fill(theme.canvas.opacity(theme.isLight ? 0.55 : 0.6))
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(theme.stroke).frame(height: 0.5)
-        }
+        .frame(height: 44)
     }
 }
 
-/// Compact live Spark GB10 status pill (`opensign-v3` + latency). Taps jump to Connect.
-struct HealthStatusPill: View {
-    var health: BridgeHealthStatus
-    var action: () -> Void
+/// ChatGPT / Claude-style model switcher pill centered in the top bar.
+private struct ModelSwitcherPill: View {
+    @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
+    var action: () -> Void
+
+    private var isOnDevice: Bool {
+        vm.activeEngineMode == .onDevice
+    }
+
+    private var modelTitle: String {
+        if isOnDevice {
+            return "OpenDeaf 0.8B"
+        }
+        if vm.isUsingOfflineMotionV3 && vm.health.condition != .online {
+            return "OpenDeaf 0.8B"
+        }
+        return "OpenDeaf 35B Pro"
+    }
+
+    private var dotColor: Color {
+        if isOnDevice {
+            return vm.offlineBundleManager.canSynthesizeOffline ? theme.personal : theme.amber
+        }
+        switch vm.health.condition {
+        case .online: return theme.personal
+        case .degraded: return theme.amber
+        case .offline: return vm.offlineBundleManager.canSynthesizeOffline ? theme.personal : theme.textTertiary
+        }
+    }
+
+    private var shouldPulse: Bool {
+        !isOnDevice && vm.health.condition == .online
+    }
 
     var body: some View {
-        let condition = health.condition
-        let color = theme.color(for: condition)
         Button(action: action) {
-            HStack(spacing: 4) {
-                PulseStatusDot(color: color, isActive: condition == .online, size: 7)
-                    .frame(width: 16, height: 16)
-                Text(primaryText)
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            HStack(spacing: 7) {
+                PulseStatusDot(color: dotColor, isActive: shouldPulse, size: 7)
+                    .frame(width: 14, height: 14)
+
+                Text(modelTitle)
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
-                if condition != .offline {
-                    Text(health.latencyText)
-                        .font(OpenDeafType.monoSmall)
-                        .foregroundStyle(latencyColor)
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
-                }
+                    .contentTransition(.opacity)
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(theme.textTertiary)
             }
-            .padding(.leading, 6)
-            .padding(.trailing, 11)
-            .padding(.vertical, 6)
+            .padding(.leading, 12)
+            .padding(.trailing, 13)
+            .frame(height: 38)
             .background {
-                Capsule().fill(theme.card.opacity(theme.isLight ? 1 : 0.85))
+                Capsule().fill(.ultraThinMaterial)
+                Capsule().fill(theme.card.opacity(theme.isLight ? 0.88 : 0.72))
             }
-            .overlay(Capsule().strokeBorder(color.opacity(0.35), lineWidth: 1))
+            .overlay(Capsule().strokeBorder(theme.stroke.opacity(theme.isLight ? 0.95 : 0.85), lineWidth: 0.75))
+            .shadow(color: theme.shadow.opacity(0.65), radius: 10, y: 4)
         }
-        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: nil))
-        .accessibilityLabel(accessibilityText)
-        .accessibilityHint("Opens connection settings")
-    }
-
-    private var primaryText: String {
-        switch health.condition {
-        case .online: return health.neuralBackend
-        case .degraded: return "Spark · no neural"
-        case .offline: return "Offline"
-        }
-    }
-
-    private var latencyColor: Color {
-        guard let ms = health.latencyMs else { return theme.textTertiary }
-        return ms > 1500 ? theme.amberInk : theme.textSecondary
-    }
-
-    private var accessibilityText: String {
-        switch health.condition {
-        case .online: return "Spark online, \(health.neuralBackend), \(health.latencyText)"
-        case .degraded: return "Spark reachable, neural model unavailable"
-        case .offline: return "Spark offline"
-        }
+        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
+        .accessibilityLabel("Active model \(modelTitle)")
+        .accessibilityHint("Switch between On-Device 0.8B and Spark 35B Pro")
     }
 }
 
-// MARK: - Hero Stage
+// MARK: - Full-Bleed Hero 3D Signer Stage
 
 private struct HeroStageCard: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
     @Binding var showGiantCaption: Bool
-    @Binding var showExportSheet: Bool
+    var onTapLanguageBadge: () -> Void
 
-    private enum StageMode: Equatable { case player, captionCard, guardrail }
-
-    private var mode: StageMode {
-        if vm.activeMotionV3 != nil || vm.isMotionV3Preview { return .player }
-        if vm.selectedTier == .blockedHighStakes { return .guardrail }
-        if vm.isGeneratingNeural { return .player }
-        if vm.selectedTier == .captionOnly { return .captionCard }
-        if vm.unrestrictedLiveMode { return .player }
-        switch vm.selectedTier {
-        case .blockedHighStakes: return .guardrail
-        case .captionOnly, .verifying: return .captionCard
-        case .personalClip, .neuralBiLM, .composedPreview: return .player
-        }
+    private var showStrictGuardrailWall: Bool {
+        vm.strictGuardrailEnabled && vm.selectedTier == .blockedHighStakes && !vm.isMotionV3Preview
     }
 
     var body: some View {
-        let tierColor = theme.tierColor(vm.selectedTier)
-        let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
 
         ZStack {
-            shape.fill(mode == .guardrail ? guardrailSurface : theme.card)
+            shape.fill(showStrictGuardrailWall ? guardrailSurface : theme.card)
 
-            if mode != .guardrail {
-                AmbientGlow(color: tierColor)
+            if !showStrictGuardrailWall {
+                StudioStageBackdrop(isLight: theme.isLight, accentColor: theme.neural)
                     .clipShape(shape)
-                    .animation(.easeInOut(duration: 0.6), value: vm.selectedTier)
+                    .animation(.easeInOut(duration: 0.4), value: theme.isLight)
             }
 
             Group {
-                switch mode {
-                case .player:
-                    playerLayer
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                case .captionCard:
-                    CaptionOnlyStageCard()
-                        .transition(.opacity)
-                case .guardrail:
+                if showStrictGuardrailWall {
                     SafetyGuardrailCard()
                         .transition(.identity)
+                } else {
+                    playerLayer
+                        .transition(.opacity)
                 }
             }
             .clipShape(shape)
         }
         .overlay {
             shape.strokeBorder(
-                mode == .guardrail ? theme.crimson : tierColor.opacity(theme.isLight ? 0.35 : 0.28),
-                lineWidth: mode == .guardrail ? 2 : 1
+                showStrictGuardrailWall
+                    ? theme.crimson.opacity(0.85)
+                    : theme.stroke.opacity(theme.isLight ? 0.85 : 0.75),
+                lineWidth: showStrictGuardrailWall ? 1.5 : 0.75
             )
         }
-        .overlay(alignment: .topLeading) { topLeadingBadges.padding(14) }
-        .overlay(alignment: .topTrailing) {
-            HStack(spacing: 8) {
-                if vm.activeMotionV3 != nil {
-                    Button {
-                        OpenDeafHaptics.selection()
-                        vm.toggleStageCameraAngle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "rotate.3d")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(abs(vm.stageCameraYawDegrees) < 1 ? "0°" : "45°")
-                                .font(OpenDeafType.monoSmall)
-                        }
-                        .foregroundStyle(theme.neuralInk)
-                        .padding(.horizontal, 10)
-                        .frame(height: 40)
-                        .background(Capsule().fill(.ultraThinMaterial))
-                        .overlay(Capsule().strokeBorder(theme.neural.opacity(0.45), lineWidth: 1))
-                    }
-                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.92, haptic: nil))
-                    .accessibilityLabel("Toggle 3D camera angle between 0 and 45 degrees")
-                }
-                if mode == .player && !vm.isGeneratingNeural && (vm.activeMotionV3 != nil || vm.activeClip != nil) {
-                    GlassIconButton(
-                        systemName: "square.and.arrow.up",
-                        size: 40,
-                        tint: theme.neuralInk,
-                        accessibilityLabel: "Export sign as GIF or WhatsApp video"
-                    ) {
-                        OpenDeafHaptics.selection()
-                        showExportSheet = true
-                    }
-                }
-                GlassIconButton(
-                    systemName: "arrow.up.left.and.arrow.down.right",
-                    size: 40,
-                    accessibilityLabel: "Show giant caption for across the table"
-                ) {
-                    showGiantCaption = true
-                }
-            }
-            .padding(14)
+        .overlay(alignment: .topLeading) {
+            topLeadingOverlay.padding(12)
         }
-        .shadow(color: theme.shadow, radius: 24, y: 14)
-        .animation(mode == .guardrail ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: mode)
+        .overlay(alignment: .topTrailing) {
+            topTrailingOverlay.padding(12)
+        }
+        .shadow(color: theme.shadow, radius: 22, y: 10)
+        .animation(.easeInOut(duration: 0.25), value: showStrictGuardrailWall)
     }
 
     private var guardrailSurface: Color {
-        theme.isLight ? Color(hex: 0xFFF1F3) : Color(hex: 0x1A0A11)
+        theme.isLight ? Color(hex: 0xFFF1F3) : Color(hex: 0x1A0B12)
     }
 
     @ViewBuilder
-    private var topLeadingBadges: some View {
-        if mode == .guardrail {
+    private var topLeadingOverlay: some View {
+        if showStrictGuardrailWall {
             EmptyView()
         } else {
-            HStack(spacing: 8) {
-                if let title = vm.activeDiagnosticFixture?.shortTitle ?? vm.activeBridgeSampleName {
+            HStack(spacing: 6) {
+                if let labTitle = vm.activeDiagnosticFixture?.shortTitle ?? vm.activeBridgeSampleName {
                     HStack(spacing: 6) {
-                        Image(systemName: "cube.transparent.fill")
+                        Image(systemName: "cube.transparent")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(theme.neuralInk)
-                        Text("3D v3 · \(title)")
-                            .font(OpenDeafType.monoSmall)
-                            .foregroundStyle(theme.neuralInk)
+                        Text("Lab · \(labTitle)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
                             .lineLimit(1)
                         Button {
                             OpenDeafHaptics.selection()
                             vm.selectDiagnosticFixture(nil)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(theme.textSecondary)
+                                .font(.system(size: 13))
+                                .foregroundStyle(theme.textTertiary)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Exit 3D Finger Lab")
+                        .accessibilityLabel("Exit lab preview")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(Capsule().fill(.ultraThinMaterial))
-                    .overlay(Capsule().strokeBorder(theme.neural.opacity(0.5), lineWidth: 1))
-                } else if vm.activeMotionV3 != nil {
-                    TagChip("Motion v3", systemImage: "cube.transparent", tint: theme.neuralInk)
-                } else {
-                    TierBadgePill(tier: vm.selectedTier, compact: true)
-                        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: vm.selectedTier)
+                    .overlay(Capsule().strokeBorder(theme.neural.opacity(0.45), lineWidth: 0.75))
+                } else if vm.signLanguage != .hksl {
+                    Button(action: onTapLanguageBadge) {
+                        Text(vm.signLanguage.nativeBadge)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(.ultraThinMaterial))
+                            .overlay(Capsule().strokeBorder(theme.strokeStrong.opacity(0.55), lineWidth: 0.75))
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.94, haptic: nil))
+                    .accessibilityLabel("Sign language \(vm.signLanguage.displayName)")
                 }
+
                 if vm.isGeneratingNeural {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.mini)
                             .tint(theme.neural)
-                        Text("Generating")
-                            .font(OpenDeafType.monoSmall)
-                            .foregroundStyle(theme.neuralInk)
+                        Text("Signing…")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
                     .background(Capsule().fill(.ultraThinMaterial))
-                    .overlay(Capsule().strokeBorder(theme.neural.opacity(0.35), lineWidth: 1))
-                    .transition(.opacity.combined(with: .move(edge: .leading)))
-                    .accessibilityLabel("Generating neural sign preview")
+                    .overlay(Capsule().strokeBorder(theme.neural.opacity(0.35), lineWidth: 0.75))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
             }
-            .animation(.spring(response: 0.4, dampingFraction: 0.8), value: vm.isGeneratingNeural)
+            .animation(.spring(response: 0.32, dampingFraction: 0.85), value: vm.isGeneratingNeural)
+        }
+    }
+
+    private var topTrailingOverlay: some View {
+        HStack(spacing: 6) {
+            if vm.isMotionV3Preview && vm.activeMotionV3 != nil {
+                Button {
+                    OpenDeafHaptics.selection()
+                    vm.toggleStageCameraAngle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "rotate.3d")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(abs(vm.stageCameraYawDegrees) < 1 ? "0°" : "45°")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundStyle(theme.neuralInk)
+                    .padding(.horizontal, 9)
+                    .frame(height: 36)
+                    .background(Capsule().fill(.ultraThinMaterial))
+                    .overlay(Capsule().strokeBorder(theme.neural.opacity(0.45), lineWidth: 0.75))
+                }
+                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.92, haptic: nil))
+                .accessibilityLabel("Toggle 3D camera angle")
+            }
+
+            if !vm.activeCaptionText.isEmpty || showStrictGuardrailWall {
+                GlassIconButton(
+                    systemName: "arrow.up.left.and.arrow.down.right",
+                    size: 36,
+                    accessibilityLabel: "Expand fullscreen caption"
+                ) {
+                    showGiantCaption = true
+                }
+            }
         }
     }
 
@@ -503,28 +537,30 @@ private struct HeroStageCard: View {
                 }
             )
 
-            let caption = vm.editedCaption ?? vm.displayCaption
-            if !caption.isEmpty {
-                Text(caption)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(theme.textPrimary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.8)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 28)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity)
-                    .background {
-                        LinearGradient(
-                            colors: [theme.card.opacity(0), theme.card.opacity(0.92)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    }
-                    .contentTransition(.opacity)
-                    .accessibilityLabel("Caption: \(caption)")
-            }
+            // Bottom subtle legibility gradient + floating frosted caption pill.
+            LinearGradient(
+                colors: [
+                    Color.clear,
+                    (theme.isLight ? Color(hex: 0xD8DFE9) : Color(hex: 0x06080E)).opacity(0.55)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 110)
+            .allowsHitTesting(false)
+
+            StageCaptionOverlay(
+                caption: vm.activeCaptionText,
+                isPlaying: vm.isPlaying && vm.hasPlayableMotion,
+                progress: vm.playbackProgress,
+                onExpand: {
+                    guard !vm.activeCaptionText.isEmpty else { return }
+                    OpenDeafHaptics.impact(.light)
+                    showGiantCaption = true
+                }
+            )
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
         }
         .onDisappear {
             if let generation { vm.finishPlayback(generation: generation, reason: .stageDetached) }
@@ -532,226 +568,1047 @@ private struct HeroStageCard: View {
     }
 }
 
-// MARK: - Caption Only / Verifying
-
-private struct CaptionOnlyStageCard: View {
-    @EnvironmentObject private var vm: AppViewModel
+/// Floating frosted-glass caption pill at the bottom of the 3D stage.
+/// Highlights signed progress smoothly while playing; displays a calm welcome prompt when idle.
+private struct StageCaptionOverlay: View {
+    var caption: String
+    var isPlaying: Bool
+    var progress: Double
+    var onExpand: () -> Void
     @Environment(\.odTheme) private var theme
 
     var body: some View {
-        let tier = vm.selectedTier
-        let caption = vm.editedCaption ?? vm.displayCaption
-        VStack(spacing: 18) {
-            Spacer(minLength: 52)
-
-            ZStack {
-                Circle()
-                    .fill(theme.tierColor(tier).opacity(theme.isLight ? 0.12 : 0.14))
-                    .frame(width: 56, height: 56)
-                if tier == .verifying {
-                    ProgressView()
-                        .tint(theme.amber)
-                } else {
-                    Image(systemName: tier.systemImage)
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(theme.tierInk(tier))
-                }
-            }
-
-            Text(caption.isEmpty ? "Type or speak below to begin" : caption)
-                .font(.system(size: caption.isEmpty ? 22 : 32, weight: .bold))
-                .foregroundStyle(caption.isEmpty ? theme.textTertiary : theme.textPrimary)
-                .multilineTextAlignment(.center)
-                .minimumScaleFactor(0.6)
-                .lineLimit(5)
-                .contentTransition(.opacity)
-
-            Text(explanation)
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(theme.textSecondary)
-                .multilineTextAlignment(.center)
-                .lineSpacing(2)
-                .frame(maxWidth: 440)
-
-            Spacer(minLength: 16)
-        }
-        .padding(.horizontal, 24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var explanation: String {
-        if vm.selectedTier == .verifying {
-            return "Checking the sign plan against OpenDeaf's safety rules. Signs appear only after the plan is verified."
-        }
-        if !vm.safetyReason.isEmpty {
-            return vm.safetyReason
-        }
-        return "Not in the verified everyday vocabulary yet, so OpenDeaf shows the words instead of guessing signs."
-    }
-}
-
-// MARK: - Safety Guardrail
-
-/// Unmistakable, motionless, caption-only card for high-stakes content (medication, dosage, money…).
-private struct SafetyGuardrailCard: View {
-    @EnvironmentObject private var vm: AppViewModel
-    @Environment(\.odTheme) private var theme
-
-    var body: some View {
-        let caption = vm.editedCaption ?? vm.displayCaption
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 46, height: 46)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.crimson))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(PlaybackTier.blockedHighStakes.badgeTitle)
-                        .font(.system(size: 17, weight: .heavy))
-                        .foregroundStyle(theme.crimsonInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(vm.safetyReason.isEmpty ? "Signing is off for this message" : vm.safetyReason)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 44)
-            }
-
-            Rectangle().fill(theme.crimson.opacity(0.4)).frame(height: 1)
-
-            // Shrinks to fit rather than clipping: the full caption must always be readable.
-            Text(caption)
-                .font(.system(size: 30, weight: .bold))
-                .minimumScaleFactor(0.45)
-                .foregroundStyle(theme.textPrimary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .textSelection(.enabled)
-                .layoutPriority(1)
-
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "person.2.wave.2.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(theme.crimsonInk)
-                Text("Dosage, medication, money, legal or emergency details need a qualified human interpreter. Confirm together in writing.")
+        if caption.isEmpty {
+            VStack(spacing: 2) {
+                Text("輸入或講出廣東話，即時 3D 手語")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text("Type or speak Cantonese to sign in 3D")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(theme.textSecondary)
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.crimson.opacity(theme.isLight ? 0.1 : 0.14)))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(theme.crimson.opacity(0.5), lineWidth: 1))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background {
+                Capsule().fill(.ultraThinMaterial)
+                Capsule().fill(theme.card.opacity(theme.isLight ? 0.72 : 0.44))
+            }
+            .overlay(Capsule().strokeBorder(theme.stroke.opacity(theme.isLight ? 0.75 : 0.65), lineWidth: 0.75))
+            .shadow(color: theme.shadow.opacity(0.45), radius: 12, y: 4)
+            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            .accessibilityLabel("Type or speak Cantonese to sign in 3D")
+        } else {
+            Button(action: onExpand) {
+                HighlightedCaptionText(
+                    text: caption,
+                    progress: progress,
+                    isActive: isPlaying
+                )
+                .font(.system(size: 20, weight: .semibold))
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+                .minimumScaleFactor(0.76)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .frame(maxWidth: .infinity)
+                .background {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous).fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(theme.card.opacity(theme.isLight ? 0.78 : 0.56))
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(theme.stroke.opacity(theme.isLight ? 0.75 : 0.7), lineWidth: 0.75)
+                )
+                .shadow(color: theme.shadow.opacity(0.45), radius: 12, y: 4)
+            }
+            .buttonStyle(.plain)
+            .contentTransition(.opacity)
+            .accessibilityLabel("Current phrase: \(caption)")
+            .accessibilityHint("Double tap to view fullscreen caption")
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .transaction { $0.animation = nil }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Safety guardrail. Caption only.")
     }
 }
 
-// MARK: - Control Strip
-
-private struct StageControlStrip: View {
-    @EnvironmentObject private var vm: AppViewModel
+/// Smoothly highlights characters across a phrase in sync with 3D signing playback progress.
+private struct HighlightedCaptionText: View {
+    var text: String
+    var progress: Double
+    var isActive: Bool
     @Environment(\.odTheme) private var theme
-    @Binding var showExportSheet: Bool
 
     var body: some View {
-        let playable = vm.selectedTier.isPlayable || vm.activeMotionV3 != nil
-        let canExport = playable && !vm.isGeneratingNeural && (vm.activeMotionV3 != nil || vm.activeClip != nil)
-        let tint = playable ? theme.tierColor(vm.selectedTier) : theme.slate
-        VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                GlassIconButton(
-                    systemName: vm.isPlaying ? "pause.fill" : "play.fill",
-                    size: 48,
-                    tint: tint,
-                    filled: true,
-                    accessibilityLabel: vm.isPlaying ? "Pause" : "Play"
-                ) {
-                    vm.togglePlayback()
-                }
-                GlassIconButton(systemName: "gobackward", size: 40, accessibilityLabel: "Replay") {
-                    vm.replayCurrentClip()
-                }
-                TimelineScrubber(progress: $vm.playbackProgress, tint: tint)
-                Text(timeText)
-                    .font(OpenDeafType.monoSmall)
+        Text(attributedCaption)
+    }
+
+    private var attributedCaption: AttributedString {
+        var attributed = AttributedString(text)
+        attributed.foregroundColor = theme.textPrimary
+        guard isActive, !text.isEmpty else { return attributed }
+
+        let clamped = min(1, max(0, progress))
+        let total = text.count
+        guard total > 1 else { return attributed }
+
+        let activeEnd = max(1, min(total, Int(ceil(Double(total) * max(0.06, clamped)))))
+        let split = attributed.index(attributed.startIndex, offsetByCharacters: activeEnd)
+        if split < attributed.endIndex {
+            attributed[split..<attributed.endIndex].foregroundColor = theme.textPrimary.opacity(0.5)
+        }
+        return attributed
+    }
+}
+
+/// Calm photographic cyclorama studio backdrop tuned for crisp finger and palm silhouettes.
+private struct StudioStageBackdrop: View {
+    let isLight: Bool
+    let accentColor: Color
+
+    var body: some View {
+        GeometryReader { proxy in
+            let maxDim = max(proxy.size.width, proxy.size.height)
+            ZStack {
+                LinearGradient(
+                    colors: isLight
+                        ? [Color(hex: 0xF3F2EF), Color(hex: 0xE8E7E3), Color(hex: 0xDEDDD8)]
+                        : [Color(hex: 0x161A24), Color(hex: 0x10131B), Color(hex: 0x0A0C12)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                RadialGradient(
+                    colors: isLight
+                        ? [Color.white.opacity(0.72), Color(hex: 0xE6E5E0).opacity(0.18), .clear]
+                        : [Color(hex: 0x242C40).opacity(0.68), Color(hex: 0x141926).opacity(0.28), .clear],
+                    center: UnitPoint(x: 0.5, y: 0.38),
+                    startRadius: 12,
+                    endRadius: maxDim * 0.62
+                )
+
+                RadialGradient(
+                    colors: [accentColor.opacity(isLight ? 0.04 : 0.08), .clear],
+                    center: UnitPoint(x: 0.5, y: 0.90),
+                    startRadius: 0,
+                    endRadius: maxDim * 0.54
+                )
+
+                RadialGradient(
+                    colors: [.clear, Color.black.opacity(isLight ? 0.05 : 0.34)],
+                    center: UnitPoint(x: 0.5, y: 0.45),
+                    startRadius: maxDim * 0.32,
+                    endRadius: maxDim * 0.78
+                )
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Subtle Unobtrusive Critical Details Footnote (Non-Blocking Default)
+
+private struct CriticalDetailsFootnote: View {
+    @Environment(\.odTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(theme.amberInk)
+            Text("Verify critical details in writing")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.amberInk)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Capsule().fill(theme.amber.opacity(theme.isLight ? 0.11 : 0.13)))
+        .overlay(Capsule().strokeBorder(theme.amber.opacity(0.3), lineWidth: 0.75))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Verify critical details in writing")
+    }
+}
+
+// MARK: - Slim 1-Line Floating Playback Micro-Controls (44pt)
+
+private struct SlimPlaybackPill: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+    var onExport: () -> Void
+
+    var body: some View {
+        let accent = theme.isLight ? theme.textPrimary : theme.neural
+        let canExport = !vm.isGeneratingNeural && vm.hasPlayableMotion
+
+        HStack(spacing: 8) {
+            Button {
+                OpenDeafHaptics.impact(.light)
+                vm.togglePlayback()
+            } label: {
+                Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(theme.inverseText)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(accent))
+            }
+            .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
+            .accessibilityLabel(vm.isPlaying ? "Pause" : "Play")
+
+            TimelineScrubber(progress: $vm.playbackProgress, tint: theme.neural)
+
+            Button {
+                OpenDeafHaptics.impact(.light)
+                vm.replayCurrentClip()
+            } label: {
+                Image(systemName: "gobackward")
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
+            .accessibilityLabel("Replay")
+
+            Button {
+                OpenDeafHaptics.selection()
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                    vm.cyclePlaybackSpeed()
+                }
+            } label: {
+                Text(vm.playbackSpeed.label)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .frame(minWidth: 64, alignment: .trailing)
+                    .contentTransition(.numericText())
+                    .foregroundStyle(theme.textPrimary)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(Capsule().fill(theme.cardRaised))
+                    .overlay(Capsule().strokeBorder(theme.stroke, lineWidth: 0.75))
+            }
+            .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.92, haptic: nil))
+            .accessibilityLabel("Playback speed \(vm.playbackSpeed.label)")
+            .accessibilityHint("Tap to cycle speed")
+
+            Button(action: onExport) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(canExport ? theme.textPrimary : theme.textTertiary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
+            .disabled(!canExport)
+            .accessibilityLabel("Export or share sign")
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 8)
+        .frame(height: 44)
+        .background {
+            Capsule().fill(.ultraThinMaterial)
+            Capsule().fill(theme.card.opacity(theme.isLight ? 0.92 : 0.82))
+        }
+        .overlay(Capsule().strokeBorder(theme.stroke, lineWidth: 0.75))
+        .shadow(color: theme.shadow.opacity(0.6), radius: 12, y: 4)
+    }
+}
+
+// MARK: - Smart Quick-Tap Chips (1 Compact Horizontal Row)
+
+private struct QuickPhraseChipsRow: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(AppViewModel.quickFamilyPhrases.enumerated()), id: \.offset) { _, item in
+                    let isActive = vm.activeCaptionText == item.phrase
+                    Button {
+                        OpenDeafHaptics.selection()
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+                            vm.applyQuickPhrase(item.phrase, language: item.lang, script: item.script)
+                        }
+                    } label: {
+                        Text(item.title)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(isActive ? theme.neuralInk : theme.textSecondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 13)
+                            .frame(height: 34)
+                            .background {
+                                Capsule().fill(
+                                    isActive
+                                        ? theme.neural.opacity(theme.isLight ? 0.12 : 0.16)
+                                        : theme.card.opacity(theme.isLight ? 0.95 : 0.85)
+                                )
+                            }
+                            .overlay {
+                                Capsule().strokeBorder(
+                                    isActive ? theme.neural.opacity(0.55) : theme.stroke,
+                                    lineWidth: isActive ? 1 : 0.75
+                                )
+                            }
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.94, haptic: nil))
+                    .accessibilityLabel("Sign \(item.title)")
+                }
+            }
+            .padding(.horizontal, OpenDeafLayout.gutter)
+        }
+        .mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .black, location: 0.0),
+                    .init(color: .black, location: 0.91),
+                    .init(color: .clear, location: 1.0),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        )
+        .frame(height: 34)
+    }
+}
+
+// MARK: - Frontier AI Bottom Composer Dock
+
+private struct FrontierComposerDock: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+
+    @Binding var text: String
+    var isFocused: FocusState<Bool>.Binding
+    var onSubmit: () -> Void
+    var onOpenDocument: () -> Void
+    var onOpenCamera: () -> Void
+    var onOpenStudio: () -> Void
+
+    private var hasText: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Menu {
+                Button(action: onOpenDocument) {
+                    Label("Translate Document / PDF", systemImage: "doc.text.viewfinder")
+                }
+                Button(action: onOpenCamera) {
+                    Label("Camera Sign Capture", systemImage: "camera.viewfinder")
+                }
+                Button(action: onOpenStudio) {
+                    Label("Saved Phrases (\(vm.phrases.count))", systemImage: "bookmark.fill")
+                }
+                if !vm.activeCaptionText.isEmpty {
+                    Divider()
+                    Button(role: .destructive) {
+                        OpenDeafHaptics.impact(.light)
+                        vm.clearStage()
+                    } label: {
+                        Label("Clear Stage", systemImage: "xmark.circle")
+                    }
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(theme.cardRaised))
+                    .overlay(Circle().strokeBorder(theme.stroke, lineWidth: 0.75))
+            }
+            .accessibilityLabel("Attach document or open tools")
+
+            Group {
+                if vm.isRecordingMic {
+                    HStack(spacing: 8) {
+                        PulseStatusDot(color: theme.crimson, isActive: true, size: 7)
+                            .frame(width: 14, height: 14)
+                        AudioWaveformView(level: vm.micAudioLevel, active: true, tint: theme.crimson, barCount: 20)
+                            .frame(height: 20)
+                        Text("Listening…")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(theme.crimsonInk)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .transition(.opacity)
+                } else {
+                    TextField(
+                        "",
+                        text: $text,
+                        prompt: Text("輸入廣東話或文字…")
+                            .foregroundStyle(theme.isLight ? Color(hex: 0x8A909E) : Color(hex: 0x838C9E)),
+                        axis: .vertical
+                    )
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1...3)
+                        .focused(isFocused)
+                        .submitLabel(.send)
+                        .onSubmit(onSubmit)
+                        .onChange(of: text) { _, newValue in
+                            // Support single-tap Return submit on multi-line axis:.vertical TextField.
+                            if newValue.contains("\n") {
+                                let cleaned = newValue.replacingOccurrences(of: "\n", with: "")
+                                text = cleaned
+                                if !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    onSubmit()
+                                }
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 36)
+                        .accessibilityLabel("Message to sign in 3D")
+                        .transition(.opacity)
+                }
             }
 
-            HStack(spacing: 10) {
-                SectionLabel("Speed", systemImage: "tortoise")
-                    .fixedSize()
-                PillSegmentedControl(
-                    items: PlaybackSpeed.allCases,
-                    selection: vm.playbackSpeed,
-                    tint: tint,
-                    title: { $0.label },
-                    onSelect: { vm.playbackSpeed = $0 }
+            trailingActionButton
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .background {
+            RoundedRectangle(cornerRadius: 26, style: .continuous).fill(.ultraThinMaterial)
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(theme.card.opacity(theme.isLight ? 0.96 : 0.88))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(
+                    vm.isRecordingMic
+                        ? theme.crimson.opacity(0.6)
+                        : (isFocused.wrappedValue ? theme.neural.opacity(0.55) : theme.strokeStrong.opacity(0.7)),
+                    lineWidth: (isFocused.wrappedValue || vm.isRecordingMic) ? 1.2 : 0.75
                 )
-                .frame(maxWidth: 230)
-                .accessibilityLabel("Playback speed")
+        }
+        .shadow(color: theme.shadow.opacity(0.8), radius: 16, y: 6)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: hasText)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: vm.isRecordingMic)
+    }
+
+    @ViewBuilder
+    private var trailingActionButton: some View {
+        if vm.isRecordingMic {
+            Button {
+                OpenDeafHaptics.impact(.medium)
+                vm.toggleMic()
+            } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(theme.crimson))
+                    .shadow(color: theme.crimson.opacity(0.45), radius: 8)
+            }
+            .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
+            .accessibilityLabel("Stop voice input")
+            .transition(.scale.combined(with: .opacity))
+        } else if hasText {
+            Button(action: onSubmit) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(theme.inverseText)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(theme.isLight ? theme.textPrimary : theme.neural))
+                    .shadow(color: theme.neural.opacity(theme.isLight ? 0.12 : 0.4), radius: 8)
+            }
+            .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
+            .accessibilityLabel("Sign phrase")
+            .transition(.scale.combined(with: .opacity))
+        } else {
+            Button {
+                isFocused.wrappedValue = false
+                OpenDeafHaptics.impact(.medium)
+                vm.toggleMic()
+            } label: {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(theme.inverseText)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(theme.isLight ? theme.textPrimary : theme.neural))
+                    .shadow(color: theme.neural.opacity(theme.isLight ? 0.12 : 0.35), radius: 8)
+            }
+            .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
+            .accessibilityLabel("Start Cantonese voice input")
+            .transition(.scale.combined(with: .opacity))
+        }
+    }
+}
+
+// MARK: - Model & Engine Picker Sheet (ChatGPT / Claude Style)
+
+private struct ModelPickerSheet: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var editingURL = false
+    @State private var draftURL = ""
+    @FocusState private var urlFocused: Bool
+
+    private var manager: OfflineBundleManager { vm.offlineBundleManager }
+    private var primaryLanguages: [SignLanguage] { [.hksl, .csl, .asl] }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    onDeviceCard
+                    sparkProCard
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Sign Language")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.leading, 4)
+                        PillSegmentedControl(
+                            items: primaryLanguages,
+                            selection: primaryLanguages.contains(vm.signLanguage) ? vm.signLanguage : .hksl,
+                            tint: theme.neural,
+                            title: { $0.nativeBadge },
+                            onSelect: { vm.selectSignLanguage($0) }
+                        )
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+            }
+            .background(theme.canvas.ignoresSafeArea())
+            .navigationTitle("Model & Engine")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(theme.neuralInk)
+                }
+            }
+        }
+        .onAppear {
+            draftURL = vm.serverURL
+            if !manager.offlineModeEnabled {
+                vm.refreshHealth()
+            }
+        }
+    }
+
+    private var onDeviceCard: some View {
+        let isSelected = vm.activeEngineMode == .onDevice
+        let isReady = manager.canSynthesizeOffline
+        let accent = isSelected ? theme.personal : theme.stroke
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Button {
+                OpenDeafHaptics.selection()
+                vm.selectOnDeviceEngine()
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(theme.personal.opacity(theme.isLight ? 0.12 : 0.16))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "cpu")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(theme.personalInk)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("OpenDeaf 0.8B")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Text("On-Device")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(theme.personalInk)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(theme.personal.opacity(0.14)))
+                        }
+                        Text("Offline · Instant · Private")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    selectionCheck(isSelected: isSelected, tint: theme.personal)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isReady ? theme.personal : theme.amber)
+                    .frame(width: 7, height: 7)
+                Text(onDeviceStatusLine)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if isReady && !manager.coreMLState.isReady {
+                    Button {
+                        OpenDeafHaptics.impact(.light)
+                        Task { await manager.loadActiveBundleCoreMLModels() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if manager.isBusy {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(manager.isBusy ? "Loading…" : "Load ANE")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(theme.personalInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(theme.personal.opacity(0.14)))
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.94, haptic: nil))
+                    .disabled(manager.isBusy)
+                } else if !isReady {
+                    Button {
+                        OpenDeafHaptics.selection()
+                        manager.scanInstalledBundles()
+                    } label: {
+                        Text("Scan Files")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(theme.cardRaised))
+                            .overlay(Capsule().strokeBorder(theme.stroke, lineWidth: 0.75))
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.94, haptic: nil))
+                }
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(theme.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(isSelected ? accent.opacity(0.75) : theme.stroke, lineWidth: isSelected ? 1.5 : 0.75)
+        )
+    }
+
+    private var onDeviceStatusLine: String {
+        if let bundle = manager.activeBundle, bundle.isVerified {
+            let mb = bundle.totalBundleMb.map { String(format: "%.0f MB", $0) } ?? ""
+            if manager.coreMLState.isReady {
+                return mb.isEmpty ? "Ready · Apple Neural Engine" : "Ready · \(mb) · ANE"
+            }
+            return mb.isEmpty ? "Verified bundle installed" : "Verified · \(mb) · Tap Load"
+        }
+        return "No .opendeaf bundle installed yet"
+    }
+
+    private var sparkProCard: some View {
+        let isSelected = vm.activeEngineMode == .sparkPro
+        let condition = vm.health.condition
+        let accent = isSelected ? theme.neural : theme.stroke
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Button {
+                OpenDeafHaptics.selection()
+                vm.selectSparkProEngine()
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(theme.neural.opacity(theme.isLight ? 0.12 : 0.16))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(theme.neuralInk)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("OpenDeaf 35B-A3B")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Text("Spark Pro")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(theme.neuralInk)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(theme.neural.opacity(0.14)))
+                        }
+                        Text("Flagship · Live Bridge")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    selectionCheck(isSelected: isSelected, tint: theme.neural)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                PulseStatusDot(
+                    color: theme.color(for: condition),
+                    isActive: condition == .online,
+                    size: 7
+                )
+                .frame(width: 14, height: 14)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(sparkStatusText)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    Text(vm.serverURL)
+                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
 
                 Spacer(minLength: 4)
 
                 Button {
                     OpenDeafHaptics.selection()
-                    showExportSheet = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("GIF")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        editingURL.toggle()
+                        if editingURL { draftURL = vm.serverURL }
                     }
-                    .foregroundStyle(canExport ? theme.neuralInk : theme.textTertiary)
-                    .padding(.horizontal, 11)
-                    .frame(height: 36)
-                    .background(Capsule().fill(theme.neural.opacity(canExport ? 0.14 : 0.05)))
-                    .overlay(Capsule().strokeBorder(theme.neural.opacity(canExport ? 0.45 : 0.15), lineWidth: 1))
+                } label: {
+                    Text(editingURL ? "Cancel" : "Edit")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.neuralInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(theme.neural.opacity(0.12)))
                 }
                 .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.94, haptic: nil))
-                .disabled(!canExport)
-                .accessibilityLabel("Export as GIF or WhatsApp video")
+            }
+
+            if editingURL {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("http://127.0.0.1:8731", text: $draftURL)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.textPrimary)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .focused($urlFocused)
+                            .onSubmit(connectDraftURL)
+                            .padding(.horizontal, 12)
+                            .frame(height: 40)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.cardRaised))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.stroke, lineWidth: 0.75))
+
+                        Button(action: connectDraftURL) {
+                            Text("Connect")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(theme.inverseText)
+                                .padding(.horizontal, 14)
+                                .frame(height: 40)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.isLight ? theme.textPrimary : theme.neural))
+                        }
+                        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: .medium))
+                    }
+
+                    HStack(spacing: 8) {
+                        presetChip(label: "Localhost", url: "http://127.0.0.1:8731")
+                        presetChip(label: "LAN Bridge", url: "http://opendeaf-bridge.local:8731")
+                        Spacer()
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .glassCard(cornerRadius: 22, padding: 14)
-        .disabled(!playable)
-        .opacity(playable ? 1 : 0.55)
-        .animation(.easeInOut(duration: 0.25), value: playable)
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(theme.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(isSelected ? accent.opacity(0.75) : theme.stroke, lineWidth: isSelected ? 1.5 : 0.75)
+        )
     }
 
-    private var timeText: String {
-        let duration: Double
-        if let chunk = vm.activeMotionV3 {
-            duration = Double(chunk.frameCount) / Double(MotionWireV3.fps)
-        } else {
-            duration = vm.activeClip?.durationSeconds ?? 0
+    private var sparkStatusText: String {
+        switch vm.health.condition {
+        case .online:
+            if let ms = vm.health.latencyMs { return "Connected · \(ms) ms" }
+            return "Connected"
+        case .degraded:
+            return "Bridge reachable · warming up"
+        case .offline:
+            return "Not connected"
         }
-        let elapsed = duration * min(1, max(0, vm.playbackProgress))
-        return String(format: "%.1fs / %.1fs", elapsed, duration)
+    }
+
+    private func presetChip(label: String, url: String) -> some View {
+        Button {
+            OpenDeafHaptics.selection()
+            draftURL = url
+            connectDraftURL()
+        } label: {
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(theme.cardRaised))
+                .overlay(Capsule().strokeBorder(theme.stroke, lineWidth: 0.75))
+        }
+        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: nil))
+    }
+
+    private func connectDraftURL() {
+        let trimmed = draftURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        urlFocused = false
+        editingURL = false
+        vm.offlineBundleManager.offlineModeEnabled = false
+        vm.updateServerURL(trimmed)
+    }
+
+    private func selectionCheck(isSelected: Bool, tint: Color) -> some View {
+        ZStack {
+            Circle()
+                .strokeBorder(isSelected ? tint : theme.strokeStrong, lineWidth: 1.5)
+                .frame(width: 22, height: 22)
+            if isSelected {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 22, height: 22)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(theme.inverseText)
+            }
+        }
     }
 }
 
-// MARK: - 3D Finger Lab Ribbon (Bundled 55-Bone .od3m Proofs)
+// MARK: - Minimal Tools & Navigation Drawer Sheet
 
-private struct FingerLabRibbon: View {
+private struct ToolsDrawerSheet: View {
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
-    @State private var showSparkSamples = false
+    @Environment(\.dismiss) private var dismiss
+
+    var onOpenDocument: () -> Void
+    var onOpenCamera: () -> Void
+    var onOpenStudio: () -> Void
+    var onOpenSettings: () -> Void
+    var onOpenDeveloperLab: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(spacing: 8) {
+                        toolRow(
+                            title: "Translate Document / PDF",
+                            subtitle: "PDF, DOCX, or pasted notices",
+                            icon: "doc.text.viewfinder",
+                            tint: theme.neuralInk,
+                            action: onOpenDocument
+                        )
+                        toolRow(
+                            title: "Camera Sign Capture",
+                            subtitle: "Sign to camera → speech",
+                            icon: "camera.viewfinder",
+                            tint: theme.personalInk,
+                            action: onOpenCamera
+                        )
+                        toolRow(
+                            title: "Saved Phrases & Studio",
+                            subtitle: vm.phrases.isEmpty
+                                ? "Record private home signs"
+                                : "\(vm.phrases.count) private family signs",
+                            icon: "bookmark.fill",
+                            tint: theme.amberInk,
+                            action: onOpenStudio
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Sign Language")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.leading, 4)
+                        PillSegmentedControl(
+                            items: SignLanguage.allCases,
+                            selection: vm.signLanguage,
+                            tint: theme.neural,
+                            title: { $0.nativeBadge },
+                            onSelect: { vm.selectSignLanguage($0) }
+                        )
+                    }
+
+                    VStack(spacing: 8) {
+                        Button {
+                            OpenDeafHaptics.impact(.light)
+                            withAnimation(.easeInOut(duration: 0.3)) {
+                                vm.highContrastLightMode.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: vm.highContrastLightMode ? "sun.max.fill" : "moon.stars.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(vm.highContrastLightMode ? theme.amberInk : theme.neuralInk)
+                                    .frame(width: 34, height: 34)
+                                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("Appearance")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(theme.textPrimary)
+                                    Text(vm.highContrastLightMode ? "Warm Studio Light" : "Obsidian Studio Dark")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(theme.textSecondary)
+                                }
+                                Spacer()
+                                Text(vm.highContrastLightMode ? "Light" : "Dark")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(theme.textTertiary)
+                            }
+                            .padding(12)
+                            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(theme.card))
+                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(theme.stroke, lineWidth: 0.75))
+                        }
+                        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.98, haptic: nil))
+
+                        toolRow(
+                            title: "Developer Lab",
+                            subtitle: "55-Bone Lab · Receipts · Diagnostics",
+                            icon: "wrench.and.screwdriver.fill",
+                            tint: theme.textSecondary,
+                            action: onOpenDeveloperLab
+                        )
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+            }
+            .background(theme.canvas.ignoresSafeArea())
+            .navigationTitle("OpenDeaf")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .accessibilityLabel("Settings")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(theme.neuralInk)
+                }
+            }
+        }
+    }
+
+    private func toolRow(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            OpenDeafHaptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.cardRaised))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    Text(subtitle)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.textTertiary)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(theme.card))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(theme.stroke, lineWidth: 0.75))
+        }
+        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.98, haptic: nil))
+    }
+}
+
+// MARK: - Developer Lab Sheet (Finger Lab · Verification Receipt · Spark Diagnostics)
+
+private struct DeveloperLabSheet: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
+    @State private var showSparkSamples = false
+    var onDismissAll: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    fingerLabSection
+                    receiptSection
+                    diagnosticsSection
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 28)
+            }
+            .background(theme.canvas.ignoresSafeArea())
+            .navigationTitle("Developer Lab")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(theme.neuralInk)
+                }
+            }
+        }
+        .sheet(isPresented: $showSparkSamples) {
+            SparkMotionSamplePicker(onSelected: {
+                showSparkSamples = false
+                onDismissAll()
+            })
+            .environmentObject(vm)
+            .odPresentationChrome(theme)
+        }
+    }
+
+    private var fingerLabSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                SectionLabel("3D Finger Lab · 55-Bone v3", systemImage: "cube.transparent")
+                SectionLabel("55-Bone Finger Lab · Motion v3", systemImage: "cube.transparent")
                 Spacer()
                 Button {
                     OpenDeafHaptics.selection()
@@ -762,70 +1619,160 @@ private struct FingerLabRibbon: View {
                         .foregroundStyle(theme.neuralInk)
                 }
                 .buttonStyle(.plain)
-                if vm.isMotionV3Preview {
+            }
+
+            Text("Tap any bundled 30 Hz `.od3m` proof to preview it live on the 3D human VRM stage.")
+                .font(.system(size: 13))
+                .foregroundStyle(theme.textSecondary)
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 8)], spacing: 8) {
+                ForEach(DiagnosticFixture3D.allCases) { fixture in
+                    let isSelected = vm.activeDiagnosticFixture == fixture
+                    Button {
+                        OpenDeafHaptics.impact(.light)
+                        vm.selectDiagnosticFixture(isSelected ? nil : fixture)
+                        if !isSelected { onDismissAll() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: fixture.systemImage)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(isSelected ? theme.neuralInk : theme.textSecondary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(fixture.shortTitle)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(theme.textPrimary)
+                                Text(fixture.subtitle)
+                                    .font(OpenDeafType.monoSmall)
+                                    .foregroundStyle(theme.textTertiary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(isSelected ? theme.neural.opacity(0.14) : theme.cardRaised))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(isSelected ? theme.neural.opacity(0.65) : theme.stroke, lineWidth: isSelected ? 1.5 : 0.75)
+                        )
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.96, haptic: nil))
+                }
+            }
+
+            if vm.isMotionV3Preview {
+                HStack(spacing: 8) {
+                    Button {
+                        OpenDeafHaptics.selection()
+                        vm.toggleStageCameraAngle()
+                    } label: {
+                        Label("Camera \(abs(vm.stageCameraYawDegrees) < 1 ? "0°" : "45°")", systemImage: "rotate.3d")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.neuralInk)
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                            .background(Capsule().fill(theme.neural.opacity(0.12)))
+                    }
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: nil))
+
                     Button {
                         OpenDeafHaptics.selection()
                         vm.selectDiagnosticFixture(nil)
                     } label: {
-                        Text("Exit Lab")
-                            .font(OpenDeafType.monoSmall)
+                        Text("Exit Lab Preview")
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(theme.amberInk)
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                            .background(Capsule().fill(theme.amber.opacity(0.12)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.95, haptic: nil))
                 }
             }
-            .padding(.horizontal, 4)
+        }
+        .glassCard(cornerRadius: 22, padding: 16)
+    }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(DiagnosticFixture3D.allCases) { fixture in
-                        let isSelected = vm.activeDiagnosticFixture == fixture
-                        Button {
-                            withAnimation(.spring(response: 0.36, dampingFraction: 0.8)) {
-                                vm.selectDiagnosticFixture(isSelected ? nil : fixture)
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: fixture.systemImage)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(isSelected ? theme.neuralInk : theme.textSecondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(fixture.shortTitle)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(theme.textPrimary)
-                                        .lineLimit(1)
-                                    Text(fixture.subtitle)
-                                        .font(OpenDeafType.monoSmall)
-                                        .foregroundStyle(isSelected ? theme.neuralInk : theme.textTertiary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background {
-                                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    .fill(isSelected ? theme.neural.opacity(0.14) : theme.card)
-                            }
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    .strokeBorder(
-                                        isSelected ? theme.neural.opacity(0.75) : theme.stroke,
-                                        lineWidth: isSelected ? 1.5 : 1)
+    private var receiptSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionLabel("Verification Receipt", systemImage: "checkmark.seal")
+
+            if let receipt = vm.activeCivicReceipt {
+                HStack(spacing: 8) {
+                    Image(systemName: receipt.verificationPassed ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(receipt.verificationPassed ? theme.personalInk : theme.amberInk)
+                    Text(receipt.bendLawsVerified ? "Bend 10/10 ✓" : "Civic Receipt")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundStyle(theme.textPrimary)
+                    Text("· \(Int((receipt.anchorCoverage * 100).rounded()))% 詞庫 · \(receipt.droppedTokenCount) 丟詞")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                    Spacer()
+                    Text("#\(String(receipt.manifestHash.prefix(6)))")
+                        .font(OpenDeafType.monoSmall)
+                        .foregroundStyle(theme.textTertiary)
+                }
+
+                if !receipt.semanticMatches.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(receipt.semanticMatches) { match in
+                                TagChip("\(match.surface) → \(match.matchedKey)", tint: theme.neuralInk)
                             }
                         }
-                        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.93, haptic: .light))
-                        .accessibilityLabel("3D proof \(fixture.title)")
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
-                .padding(.vertical, 2)
+
+                ForEach(receipt.clauses) { clause in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(clause.text)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(clause.glosses.joined(separator: " · "))
+                            .font(OpenDeafType.monoSmall)
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } else {
+                Text("Sign a phrase with Spark Pro to inspect Bend 10/10 verification receipts, coverage, and gloss alignment.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.textSecondary)
             }
-            .scrollClipDisabled()
         }
-        .sheet(isPresented: $showSparkSamples) {
-            SparkMotionSamplePicker()
-                .odPresentationChrome(theme)
+        .glassCard(cornerRadius: 22, padding: 16)
+    }
+
+    private var diagnosticsSection: some View {
+        let health = vm.health
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                SectionLabel("Bridge Telemetry", systemImage: "antenna.radiowaves.left.and.right")
+                Spacer()
+                Button {
+                    OpenDeafHaptics.impact(.light)
+                    vm.refreshHealth()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.neuralInk)
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                TagChip(health.neuralBackend, systemImage: "cpu", tint: health.neuralAvailable ? theme.neuralInk : theme.textTertiary)
+                TagChip(health.latencyText, systemImage: "speedometer", tint: theme.textSecondary)
+                if let ms = vm.lastOfflineLatencyMs, ms > 0 {
+                    TagChip(String(format: "ANE %.0fms", ms), systemImage: "bolt.fill", tint: theme.personalInk)
+                }
+            }
+
+            Text(vm.serverURL)
+                .font(OpenDeafType.monoSmall)
+                .foregroundStyle(theme.textTertiary)
         }
+        .glassCard(cornerRadius: 22, padding: 16)
     }
 }
 
@@ -834,6 +1781,7 @@ private struct SparkMotionSamplePicker: View {
     @Environment(\.dismiss) private var dismiss
     @State private var samples: [MotionV3SamplesResponse.Sample]?
     @State private var loadError: String?
+    var onSelected: () -> Void
 
     var body: some View {
         NavigationStack {
@@ -849,7 +1797,7 @@ private struct SparkMotionSamplePicker: View {
                         List(samples) { sample in
                             Button {
                                 vm.previewBridgeSample(sample.name)
-                                dismiss()
+                                onSelected()
                             } label: {
                                 LabeledContent(sample.name) {
                                     Text(ByteCountFormatter.string(
@@ -862,7 +1810,7 @@ private struct SparkMotionSamplePicker: View {
                     ProgressView("Loading Spark samples")
                 }
             }
-            .navigationTitle("Spark 3D")
+            .navigationTitle("Spark 3D Samples")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -880,6 +1828,94 @@ private struct SparkMotionSamplePicker: View {
     }
 }
 
+// MARK: - Camera Full-Screen Modal Wrapper
+
+private struct CameraModalContainer: View {
+    var onClose: () -> Void
+
+    var body: some View {
+        CameraSignerView()
+            .overlay(alignment: .topLeading) {
+                Button {
+                    OpenDeafHaptics.impact(.light)
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(Color.white)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(.ultraThinMaterial))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
+                        .environment(\.colorScheme, .dark)
+                }
+                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
+                .padding(.leading, 16)
+                .padding(.top, 56)
+                .accessibilityLabel("Close camera")
+            }
+    }
+}
+
+// MARK: - Strict Safety Guardrail Card (Only shown when user enables Strict Guardrail in Settings)
+
+private struct SafetyGuardrailCard: View {
+    @EnvironmentObject private var vm: AppViewModel
+    @Environment(\.odTheme) private var theme
+
+    var body: some View {
+        let caption = vm.activeCaptionText
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 42, height: 42)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.crimson))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Strict Safety Guardrail")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(theme.crimsonInk)
+                    Text(vm.safetyReason.isEmpty ? "Caption-only mode active for high-stakes details" : vm.safetyReason)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 36)
+            }
+
+            Rectangle().fill(theme.crimson.opacity(0.35)).frame(height: 0.75)
+
+            Text(caption)
+                .font(.system(size: 28, weight: .bold))
+                .minimumScaleFactor(0.5)
+                .foregroundStyle(theme.textPrimary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .textSelection(.enabled)
+
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "person.2.wave.2.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(theme.crimsonInk)
+                Text("Verify medication, dosage, financial, legal, or emergency details in writing or with a qualified interpreter.")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.crimson.opacity(theme.isLight ? 0.08 : 0.14)))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(theme.crimson.opacity(0.45), lineWidth: 0.75))
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .transaction { $0.animation = nil }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Strict safety guardrail. Caption only.")
+    }
+}
+
+// MARK: - Timeline Scrubber (Shared with PersonalStudioView)
+
 /// Tactile timeline scrubber. Track thickens while dragging; supports VoiceOver adjustments.
 struct TimelineScrubber: View {
     @Binding var progress: Double
@@ -892,18 +1928,18 @@ struct TimelineScrubber: View {
         GeometryReader { proxy in
             let width = max(1, proxy.size.width)
             let clamped = min(1, max(0, progress))
-            let trackHeight: CGFloat = isDragging ? 8 : 5
+            let trackHeight: CGFloat = isDragging ? 6 : 4
             ZStack(alignment: .leading) {
-                Capsule().fill(theme.stroke).frame(height: trackHeight)
+                Capsule().fill(theme.strokeStrong.opacity(0.75)).frame(height: trackHeight)
                 Capsule()
-                    .fill(LinearGradient(colors: [tint.opacity(0.7), tint], startPoint: .leading, endPoint: .trailing))
+                    .fill(tint)
                     .frame(width: max(trackHeight, width * clamped), height: trackHeight)
                 Circle()
                     .fill(theme.isLight ? Color.white : theme.textPrimary)
-                    .frame(width: isDragging ? 20 : 14, height: isDragging ? 20 : 14)
-                    .shadow(color: tint.opacity(0.6), radius: isDragging ? 8 : 4)
-                    .overlay(Circle().strokeBorder(tint, lineWidth: 2))
-                    .offset(x: width * clamped - (isDragging ? 10 : 7))
+                    .frame(width: isDragging ? 16 : 12, height: isDragging ? 16 : 12)
+                    .shadow(color: tint.opacity(0.5), radius: isDragging ? 6 : 3)
+                    .overlay(Circle().strokeBorder(tint, lineWidth: 1.8))
+                    .offset(x: max(0, min(width - (isDragging ? 16 : 12), width * clamped - (isDragging ? 8 : 6))))
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
@@ -921,9 +1957,9 @@ struct TimelineScrubber: View {
                         isDragging = false
                     }
             )
-            .animation(.spring(response: 0.25, dampingFraction: 0.75), value: isDragging)
+            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isDragging)
         }
-        .frame(height: 32)
+        .frame(height: 28)
         .accessibilityElement()
         .accessibilityLabel("Playback position")
         .accessibilityValue("\(Int((progress * 100).rounded())) percent")
@@ -937,284 +1973,9 @@ struct TimelineScrubber: View {
     }
 }
 
-// MARK: - Quick Phrases
+// MARK: - Giant Caption (Across-the-Table Fullscreen View)
 
-private struct QuickPhraseRibbon: View {
-    @EnvironmentObject private var vm: AppViewModel
-    @Environment(\.odTheme) private var theme
-
-    typealias QuickPhrase = (title: String, phrase: String, lang: SignLanguage, script: WrittenScript)
-
-    private static let fallback: [QuickPhrase] = [
-        ("屋企食飯", "屋企食飯", .hksl, .zhHantHK),
-        ("飲水", "飲水", .hksl, .zhHantHK),
-        ("落樓接你", "落樓接你", .hksl, .zhHantHK),
-        ("你食咗飯未", "你食咗飯未？", .hksl, .zhHantHK),
-        ("we eat dinner at home", "we eat dinner at home", .asl, .en),
-    ]
-
-    private var phrases: [QuickPhrase] {
-        AppViewModel.quickFamilyPhrases.isEmpty ? Self.fallback : AppViewModel.quickFamilyPhrases
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                SectionLabel("Everyday family phrases", systemImage: "house.fill")
-                Spacer()
-                Text("Tap to sign")
-                    .font(OpenDeafType.monoSmall)
-                    .foregroundStyle(theme.textTertiary)
-            }
-            .padding(.horizontal, 4)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(Array(phrases.enumerated()), id: \.offset) { _, item in
-                        Button {
-                            withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                                vm.applyQuickPhrase(item.phrase, language: item.lang, script: item.script)
-                            }
-                        } label: {
-                            PhraseChip(title: item.title, language: item.lang, isActive: vm.inputText == item.phrase)
-                        }
-                        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.92, haptic: .light))
-                        .accessibilityLabel("Sign \(item.title)")
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .scrollClipDisabled()
-        }
-    }
-}
-
-private struct PhraseChip: View {
-    var title: String
-    var language: SignLanguage
-    var isActive: Bool
-    @Environment(\.odTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(theme.textPrimary)
-                .lineLimit(1)
-            Text(language.nativeBadge)
-                .font(OpenDeafType.monoSmall)
-                .foregroundStyle(isActive ? theme.neuralInk : theme.textTertiary)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(theme.card)
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(isActive ? theme.neural.opacity(0.7) : theme.stroke, lineWidth: isActive ? 1.5 : 1)
-        }
-        .shadow(color: theme.shadow.opacity(0.6), radius: 8, y: 4)
-    }
-}
-
-// MARK: - Composer Dock
-
-private struct ComposerDock: View {
-    @EnvironmentObject private var vm: AppViewModel
-    @Environment(\.odTheme) private var theme
-    @FocusState private var focused: Field?
-
-    private enum Field { case caption, input }
-
-    var body: some View {
-        let tier = vm.selectedTier
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                SectionLabel("Dad's caption", systemImage: "text.bubble.fill", tint: theme.tierInk(tier))
-                Spacer()
-                if vm.isPlanPending {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini).tint(theme.amber)
-                        Text("Planning").font(OpenDeafType.monoSmall).foregroundStyle(theme.amberInk)
-                    }
-                    .transition(.opacity)
-                }
-                if vm.editedCaption != nil {
-                    TagChip("Edited", systemImage: "pencil", tint: theme.textSecondary)
-                }
-            }
-
-            TextField("What Dad will read…", text: captionBinding, axis: .vertical)
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(theme.textPrimary)
-                .lineLimit(1...4)
-                .focused($focused, equals: .caption)
-                .submitLabel(.done)
-                .accessibilityLabel("Dad's caption, editable")
-
-            if !vm.nmmTags.isEmpty || !vm.fingerspellingSpans.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(vm.nmmTags, id: \.self) { tag in
-                            TagChip(tag, systemImage: "face.smiling", tint: theme.neuralInk)
-                        }
-                        ForEach(vm.fingerspellingSpans, id: \.self) { span in
-                            TagChip(span, systemImage: "hand.point.up.left", tint: theme.personalInk)
-                        }
-                    }
-                }
-                .scrollClipDisabled()
-                .transition(.opacity)
-            }
-
-            if let suggestion = vm.llmSuggestion {
-                Button {
-                    OpenDeafHaptics.notification(.success)
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                        vm.applyLlmSuggestion()
-                    }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(theme.neuralInk)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("CLEARER FOR DAD")
-                                .font(OpenDeafType.label)
-                                .tracking(0.8)
-                                .foregroundStyle(theme.neuralInk)
-                            Text(suggestion)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(theme.textPrimary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
-                        Spacer(minLength: 6)
-                        Text("Use")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(theme.inverseText)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(theme.isLight ? theme.neuralInk : theme.neural))
-                    }
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(theme.neural.opacity(theme.isLight ? 0.08 : 0.1)))
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(theme.neural.opacity(0.35), lineWidth: 1))
-                }
-                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.97, haptic: nil))
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            Rectangle().fill(theme.stroke).frame(height: 1)
-
-            HStack(spacing: 12) {
-                inputField
-                MicButton(isRecording: vm.isRecordingMic, level: vm.micAudioLevel) {
-                    focused = nil
-                    OpenDeafHaptics.impact(.medium)
-                    vm.toggleMic()
-                }
-            }
-        }
-        .glassCard(cornerRadius: 26, padding: 16)
-        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: vm.llmSuggestion)
-        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: vm.nmmTags)
-        .animation(.easeInOut(duration: 0.2), value: vm.isPlanPending)
-    }
-
-    private var captionBinding: Binding<String> {
-        Binding(
-            get: { vm.editedCaption ?? vm.displayCaption },
-            set: { vm.updateEditedCaption($0) }
-        )
-    }
-
-    private var inputBinding: Binding<String> {
-        Binding(get: { vm.inputText }, set: { vm.updateText($0) })
-    }
-
-    private var inputField: some View {
-        ZStack(alignment: .leading) {
-            if vm.isRecordingMic {
-                HStack(spacing: 10) {
-                    Text("Listening…")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(theme.neuralInk)
-                    AudioWaveformView(level: vm.micAudioLevel, active: true, barCount: 22)
-                        .frame(height: 22)
-                }
-                .transition(.opacity)
-            } else {
-                HStack(spacing: 8) {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(theme.textTertiary)
-                    TextField("Type to sign · \(vm.spokenLanguage.displayName)", text: inputBinding)
-                        .font(.system(size: 16, weight: .regular))
-                        .foregroundStyle(theme.textPrimary)
-                        .focused($focused, equals: .input)
-                        .submitLabel(.done)
-                        .onSubmit { focused = nil }
-                        .accessibilityLabel("Message to sign")
-                    if !vm.inputText.isEmpty {
-                        Button {
-                            vm.updateText("")
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(theme.textTertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear message")
-                    }
-                }
-                .transition(.opacity)
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 50)
-        .background(Capsule().fill(theme.isLight ? theme.canvasDeep : theme.canvasDeep.opacity(0.85)))
-        .overlay(Capsule().strokeBorder(focused == .input ? theme.neural.opacity(0.6) : theme.stroke, lineWidth: 1))
-        .animation(.easeInOut(duration: 0.2), value: vm.isRecordingMic)
-        .animation(.easeInOut(duration: 0.2), value: focused)
-    }
-}
-
-/// Glowing circular voice button wrapped in a live radial waveform ring.
-struct MicButton: View {
-    var isRecording: Bool
-    var level: CGFloat
-    var action: () -> Void
-    @Environment(\.odTheme) private var theme
-
-    var body: some View {
-        Button(action: action) {
-            ZStack {
-                AudioWaveformView(level: level, active: isRecording, tint: theme.neural, style: .ring, barCount: 36)
-                    .frame(width: 74, height: 74)
-                    .opacity(isRecording ? 1 : 0)
-                Circle()
-                    .fill(isRecording ? theme.neural : theme.cardRaised)
-                    .frame(width: 52, height: 52)
-                    .shadow(color: theme.neural.opacity(isRecording ? 0.7 : 0.15), radius: isRecording ? 16 : 6)
-                    .overlay(Circle().strokeBorder(theme.neural.opacity(isRecording ? 0 : 0.5), lineWidth: 1))
-                Image(systemName: isRecording ? "stop.fill" : "mic.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(isRecording ? theme.inverseText : theme.neuralInk)
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .frame(width: 60, height: 60)
-            .contentShape(Circle())
-        }
-        .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
-        .animation(.spring(response: 0.35, dampingFraction: 0.7), value: isRecording)
-        .accessibilityLabel(isRecording ? "Stop voice input" : "Start voice input")
-    }
-}
-
-// MARK: - Giant Caption
-
-/// Full-screen, 48pt+ caption for Dad across the table. Can flip 180° so the person opposite reads it upright.
+/// Full-screen, 48pt+ caption for across the table. Can flip 180° so the person opposite reads it upright.
 struct GiantCaptionView: View {
     var caption: String
     var tier: PlaybackTier
@@ -1226,22 +1987,21 @@ struct GiantCaptionView: View {
         ZStack {
             theme.canvas.ignoresSafeArea()
             if tier != .blockedHighStakes {
-                AmbientGlow(color: theme.tierColor(tier), intensity: 0.5).ignoresSafeArea()
+                AmbientGlow(color: theme.neural, intensity: 0.4).ignoresSafeArea()
             }
 
             VStack(spacing: 16) {
                 HStack(spacing: 10) {
-                    TierBadgePill(tier: tier, compact: false)
                     Spacer()
                     GlassIconButton(
                         systemName: "arrow.triangle.2.circlepath",
-                        size: 48,
+                        size: 46,
                         accessibilityLabel: flipped ? "Turn caption upright" : "Flip caption for across the table"
                     ) {
                         OpenDeafHaptics.impact(.medium)
-                        withAnimation(.spring(response: 0.55, dampingFraction: 0.8)) { flipped.toggle() }
+                        withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { flipped.toggle() }
                     }
-                    GlassIconButton(systemName: "xmark", size: 48, accessibilityLabel: "Close") {
+                    GlassIconButton(systemName: "xmark", size: 46, accessibilityLabel: "Close") {
                         dismiss()
                     }
                 }
@@ -1249,8 +2009,8 @@ struct GiantCaptionView: View {
                 GeometryReader { proxy in
                     ScrollView {
                         Text(caption.isEmpty ? "…" : caption)
-                            .font(.system(size: 56, weight: .bold))
-                            .minimumScaleFactor(0.86)
+                            .font(.system(size: 54, weight: .bold))
+                            .minimumScaleFactor(0.7)
                             .foregroundStyle(theme.textPrimary)
                             .multilineTextAlignment(.center)
                             .lineSpacing(6)
@@ -1261,15 +2021,9 @@ struct GiantCaptionView: View {
                 }
                 .rotationEffect(.degrees(flipped ? 180 : 0))
 
-                if tier == .blockedHighStakes {
-                    Label("Safety guardrail · confirm with a human interpreter", systemImage: "shield.lefthalf.filled")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(theme.crimsonInk)
-                } else {
-                    Text(flipped ? "Flipped for across the table" : "Turn the phone toward Dad")
-                        .font(OpenDeafType.mono)
-                        .foregroundStyle(theme.textTertiary)
-                }
+                Text(flipped ? "Flipped for across the table" : "Turn the phone toward the reader")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.textTertiary)
             }
             .padding(20)
         }
@@ -1279,7 +2033,7 @@ struct GiantCaptionView: View {
     }
 }
 
-// MARK: - Presentation chrome
+// MARK: - Presentation Chrome Helper
 
 extension View {
     /// Re-applies theme + color scheme to modal presentations so sheets always match the app.

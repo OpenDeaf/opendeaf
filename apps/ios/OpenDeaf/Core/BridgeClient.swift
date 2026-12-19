@@ -123,7 +123,8 @@ public enum MotionStreamEvent: Sendable {
 
   static func decodeText(_ json: String) throws -> Self {
     let bytes = Data(json.utf8)
-    if let error = try? JSONDecoder().decode(MotionV3StreamError.self, from: bytes), error.type == "error" {
+    if let error = try? JSONDecoder().decode(MotionV3StreamError.self, from: bytes),
+       error.type == "error" || error.type == "abstain" {
       return .terminalError(error)
     }
     let snakeDecoder = JSONDecoder()

@@ -122,13 +122,13 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   public static let maxReadyQueueCapacity = 8
   public static let maxBiLMTicks = 120
 
-  @Published public private(set) var inputText = "屋企食飯"
+  @Published public private(set) var inputText = ""
   @Published public private(set) var editedCaption: String?
   @Published public private(set) var signLanguage: SignLanguage = .hksl
   @Published public private(set) var spokenLanguage: SpokenLanguage = .yue
   @Published public private(set) var writtenScript: WrittenScript = .zhHantHK
-  @Published public private(set) var selectedTier: PlaybackTier = .verifying
-  @Published public private(set) var displayCaption = "屋企食飯"
+  @Published public private(set) var selectedTier: PlaybackTier = .neuralBiLM
+  @Published public private(set) var displayCaption = ""
   @Published public private(set) var llmSuggestion: String?
   @Published public private(set) var nmmTags = [String]()
   @Published public private(set) var fingerspellingSpans = [String]()
@@ -137,8 +137,22 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   @Published public private(set) var activeBridgeSampleName: String?
   @Published public private(set) var activeMotionV3: MotionPlayback?
   @Published public private(set) var activeCivicReceipt: CivicReceiptMessage?
+  @Published public private(set) var isUsingOfflineMotionV3 = false
+  @Published public private(set) var lastOfflinePlan: OfflineSignPlan?
+  @Published public private(set) var lastOfflineLatencyMs: Double?
   public let stageExportBridge = SignStageExportBridge()
   public let whatsappStickerStore = WhatsAppStickerPackStore()
+  public let offlineBundleManager: OfflineBundleManager
+  public let docTranslateClient: DocTranslateClient
+  private let customOfflinePlanner: OfflineSemanticPlanner?
+
+  public var activeOfflineBundleVersion: String? {
+    offlineBundleManager.activeBundle?.manifest?.modelName
+  }
+
+  public var activeOfflinePlanner: OfflineSemanticPlanner {
+    customOfflinePlanner ?? offlineBundleManager.makeActivePlanner()
+  }
   @Published public var stageCameraYawDegrees: Float = 0
   @Published public var isPlaying = false {
     didSet {
@@ -153,7 +167,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   @Published public var playbackSpeed: PlaybackSpeed = .normal
   @Published public var playbackProgress = 0.0
   @Published public private(set) var isGeneratingNeural = false
-  @Published public private(set) var isPlanPending = true
+  @Published public private(set) var isPlanPending = false
   @Published public private(set) var safetyReason = ""
   @Published public private(set) var serverURL: String
   @Published public private(set) var health = BridgeHealthStatus()
@@ -174,14 +188,44 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   {
     didSet { UserDefaults.standard.set(highContrastLightMode, forKey: "OpenDeaf.light") }
   }
+  private var isSyncingGuardrail = false
+  @Published public var strictGuardrailEnabled: Bool =
+    UserDefaults.standard.bool(forKey: SafetyGuardrail.strictGuardrailDefaultsKey)
+  {
+    didSet {
+      UserDefaults.standard.set(strictGuardrailEnabled, forKey: SafetyGuardrail.strictGuardrailDefaultsKey)
+      guard !isSyncingGuardrail else { return }
+      if !strictGuardrailEnabled { blockedSources.removeAll() }
+      isSyncingGuardrail = true
+      unrestrictedLiveMode = !strictGuardrailEnabled
+      isSyncingGuardrail = false
+      if !isMotionV3Preview { clearActiveMotionV3() }
+      invalidateLiveSession(markCancelled: true)
+      if !SafetyGuardrail.normalize(editedCaption ?? inputText).isEmpty {
+        schedulePlan()
+      } else {
+        selectedTier = .neuralBiLM
+        safetyReason = ""
+      }
+    }
+  }
   @Published public var unrestrictedLiveMode: Bool =
-    UserDefaults.standard.object(forKey: "OpenDeaf.unrestrictedLive") as? Bool ?? true
+    !UserDefaults.standard.bool(forKey: SafetyGuardrail.strictGuardrailDefaultsKey)
   {
     didSet {
       UserDefaults.standard.set(unrestrictedLiveMode, forKey: "OpenDeaf.unrestrictedLive")
+      guard !isSyncingGuardrail else { return }
+      if unrestrictedLiveMode && strictGuardrailEnabled {
+        isSyncingGuardrail = true
+        strictGuardrailEnabled = false
+        isSyncingGuardrail = false
+        blockedSources.removeAll()
+      }
       if !isMotionV3Preview { clearActiveMotionV3() }
       invalidateLiveSession(markCancelled: true)
-      schedulePlan()
+      if !SafetyGuardrail.normalize(editedCaption ?? inputText).isEmpty {
+        schedulePlan()
+      }
     }
   }
   @Published public var avatarStyle: AvatarRenderStyle = .realisticVRM
@@ -208,10 +252,141 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   public var previewSession: AVCaptureSession? { recorder.captureSession }
   public static let quickFamilyPhrases:
     [(title: String, phrase: String, lang: SignLanguage, script: WrittenScript)] = [
-      ("屋企食飯", "屋企食飯", .hksl, .zhHantHK), ("飲水", "飲水", .hksl, .zhHantHK),
-      ("落樓接你", "落樓接你", .hksl, .zhHantHK),
-      ("你食咗飯未", "你食咗飯未", .hksl, .zhHantHK), ("Dinner at home", "we eat dinner at home", .asl, .en),
+      ("食咗飯未", "食咗飯未", .hksl, .zhHantHK),
+      ("唔使等我", "唔使等我", .hksl, .zhHantHK),
+      ("飲水", "飲水", .hksl, .zhHantHK),
+      ("我今日仲未食午飯", "我今日仲未食午飯", .hksl, .zhHantHK),
+      ("多謝你", "多謝你", .hksl, .zhHantHK),
     ]
+
+  public enum ActiveEngineMode: Equatable, Sendable {
+    case onDevice
+    case sparkPro
+  }
+
+  public var activeEngineMode: ActiveEngineMode {
+    offlineBundleManager.offlineModeEnabled ? .onDevice : .sparkPro
+  }
+
+  public var activeCaptionText: String {
+    (editedCaption ?? displayCaption).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// True when the active phrase includes medical, dosage, financial, legal, or emergency details
+  /// while strict guardrail blocking is OFF — displays a quiet amber reminder without blocking 3D signing.
+  public var showsCriticalDetailsNotice: Bool {
+    guard !strictGuardrailEnabled, !activeCaptionText.isEmpty else { return false }
+    return SafetyGuardrail.requiresVerificationFootnote(activeCaptionText)
+      || activeCivicReceipt?.safetyBannerRequired == true
+      || lastOfflinePlan?.isHighStakes == true
+  }
+
+  public var hasPlayableMotion: Bool {
+    (activeMotionV3 != nil || activeClip != nil)
+      && !(strictGuardrailEnabled && selectedTier == .blockedHighStakes)
+  }
+
+  public func selectOnDeviceEngine() {
+    statusBanner = nil
+    offlineBundleManager.offlineModeEnabled = true
+    if offlineBundleManager.activeBundle == nil {
+      offlineBundleManager.scanInstalledBundles()
+    }
+    if offlineBundleManager.canSynthesizeOffline && !offlineBundleManager.coreMLState.isReady {
+      Task { [weak self] in
+        await self?.offlineBundleManager.loadActiveBundleCoreMLModels()
+      }
+    }
+  }
+
+  public func selectSparkProEngine() {
+    statusBanner = nil
+    offlineBundleManager.offlineModeEnabled = false
+    refreshHealth()
+    if !activeCaptionText.isEmpty && !isMotionV3Preview {
+      schedulePlan(immediate: true)
+    }
+  }
+
+  public func cyclePlaybackSpeed() {
+    let all = PlaybackSpeed.allCases
+    guard let idx = all.firstIndex(of: playbackSpeed) else {
+      playbackSpeed = .normal
+      return
+    }
+    playbackSpeed = all[(idx + 1) % all.count]
+  }
+
+  public func clearStage() {
+    planTask?.cancel()
+    clearMotionStage()
+    invalidateLiveSession(markCancelled: false)
+    inputText = ""
+    editedCaption = nil
+    displayCaption = ""
+    activeClip = nil
+    activeCivicReceipt = nil
+    lastOfflinePlan = nil
+    safetyReason = ""
+    nmmTags = []
+    llmSuggestion = nil
+    fingerspellingSpans = []
+    selectedTier = .neuralBiLM
+    isPlanPending = false
+    isGeneratingNeural = false
+    playbackProgress = 0
+    isPlaying = false
+  }
+
+  public func submitPhrase(_ text: String) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    statusBanner = nil
+    if trimmed == inputText && editedCaption == nil && !isMotionV3Preview && hasPlayableMotion {
+      replayCurrentClip()
+      return
+    }
+    clearMotionStage()
+    invalidateLiveSession(markCancelled: true)
+    inputText = trimmed
+    editedCaption = nil
+    schedulePlan(immediate: true)
+  }
+
+  private func friendlyErrorMessage(_ error: Error) -> String {
+    if let streamError = error as? MotionV3StreamError {
+      let msg = streamError.message.trimmingCharacters(in: .whitespacesAndNewlines)
+      return msg.isEmpty ? "Spark couldn’t sign this phrase right now." : msg
+    }
+    if let wireError = error as? MotionWireV3.WireError {
+      switch wireError {
+      case .invalidControlMessage, .invalidHeader, .invalidSize:
+        return "3D stream interrupted — tap replay or switch to On-Device 0.8B."
+      default:
+        return "Motion stream out of sync — tap replay to try again."
+      }
+    }
+    if let interrupted = error as? MotionPlaybackInterrupted {
+      return friendlyErrorMessage(interrupted.underlying)
+    }
+    if let urlError = error as? URLError {
+      switch urlError.code {
+      case .notConnectedToInternet, .networkConnectionLost:
+        return "Connection lost — switch to On-Device 0.8B or retry."
+      case .timedOut:
+        return "Spark took too long to respond."
+      case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+        return "Couldn’t reach Spark server — check the URL in the model menu."
+      default:
+        return "Network hiccup — tap replay to try again."
+      }
+    }
+    let raw = error.localizedDescription
+    if raw.contains("WireError") || raw.contains("OpenDeaf.") || raw.contains("error ") {
+      return "Couldn’t complete 3D signing — tap replay or switch to On-Device 0.8B."
+    }
+    return raw
+  }
 
   /// Observable queue diagnostics for unit testing and UI inspection.
   public var readyQueueCount: Int { readyClips.count }
@@ -246,8 +421,17 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   private var confirmedForChat: PendingSltReview?
   private var chatTask: Task<Void, Never>?
 
-  public init(bridge: BridgeClient = BridgeClient(), autoScheduleInitialPlan: Bool = true) {
+  public init(
+    bridge: BridgeClient = BridgeClient(),
+    autoScheduleInitialPlan: Bool = true,
+    offlineBundleManager: OfflineBundleManager? = nil,
+    offlinePlanner: OfflineSemanticPlanner? = nil,
+    docTranslateClient: DocTranslateClient = DocTranslateClient()
+  ) {
     self.bridge = bridge
+    self.offlineBundleManager = offlineBundleManager ?? OfflineBundleManager(autoScan: autoScheduleInitialPlan)
+    self.customOfflinePlanner = offlinePlanner
+    self.docTranslateClient = docTranslateClient
     store = PersonalPhraseStore()
     phrases = store.phrases
     serverURL =
@@ -259,10 +443,44 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       in: &subscriptions)
     speech.$isListening.assign(to: &$isRecordingMic)
     speech.$audioLevel.assign(to: &$micAudioLevel)
+    self.offlineBundleManager.objectWillChange
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &subscriptions)
+    self.offlineBundleManager.$offlineModeEnabled
+      .dropFirst()
+      .removeDuplicates()
+      .sink { [weak self] enabled in
+        guard let self else { return }
+        if enabled {
+          self.healthTask?.cancel()
+          self.motionConnection?.cancel()
+          self.motionConnection = nil
+          self.health = BridgeHealthStatus(
+            reachable: false,
+            neuralAvailable: self.offlineBundleManager.canSynthesizeOffline,
+            neuralBackend: self.offlineBundleManager.activeBundle?.isVerified == true
+              ? "offline-bundle" : "airplane-mode",
+            errorMessage: nil
+          )
+          if self.offlineBundleManager.canSynthesizeOffline && !self.offlineBundleManager.coreMLState.isReady {
+            Task { [weak self] in
+              await self?.offlineBundleManager.loadActiveBundleCoreMLModels()
+            }
+          }
+          self.schedulePlan()
+        } else {
+          self.isUsingOfflineMotionV3 = false
+          self.refreshHealth()
+          self.schedulePlan()
+        }
+      }
+      .store(in: &subscriptions)
     statusBanner = store.errorMessage
     loadSavedCustomVrm()
     if autoScheduleInitialPlan {
-      schedulePlan()
+      if !SafetyGuardrail.normalize(inputText).isEmpty {
+        schedulePlan()
+      }
       refreshHealth()
     }
   }
@@ -297,7 +515,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       isPlaying = true
       selectedTab = .signStage
     } catch {
-      statusBanner = "Could not load \(fixture.resourceName).od3m: \(error.localizedDescription)"
+      statusBanner = "Could not load 3D proof: \(friendlyErrorMessage(error))"
     }
   }
 
@@ -327,7 +545,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       } catch {
         guard !Task.isCancelled else { return }
         if self.activeBridgeSampleName == name { self.activeBridgeSampleName = nil }
-        self.statusBanner = "Could not play \(name): \(error.localizedDescription)"
+        self.statusBanner = "Couldn’t play sample: \(self.friendlyErrorMessage(error))"
       }
     }
   }
@@ -347,6 +565,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   private func clearActiveMotionV3() {
     motionConnection?.cancel()
     motionConnection = nil
+    isUsingOfflineMotionV3 = false
     guard let generation = activeMotionV3?.generation else { return }
     finishPlayback(generation: generation, reason: .cleared)
     activeMotionV3 = nil
@@ -408,7 +627,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
     let requestID = UUID()
     let supported = ["provenance_v1", "clause_plan_v1", "incremental_commits_v1"]
     var capabilities = supported.filter { motionV3Status?.capabilities.contains($0) == true }
-    if !capabilities.contains("civic_receipt_v1") {
+    if strictGuardrailEnabled && !capabilities.contains("civic_receipt_v1") {
       capabilities.append("civic_receipt_v1")
     }
     let retryDelays = [150, 300, 600]
@@ -443,6 +662,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
             onStart()
             activeClip = nil
             activeCivicReceipt = nil
+            isUsingOfflineMotionV3 = false
             activeMotionV3 = MotionPlayback(generation: generation, ledger: ledger)
             selectedTier = .neuralBiLM
             safetyReason = ""
@@ -462,9 +682,6 @@ private struct MotionPlaybackInterrupted: LocalizedError {
             }
             try activeMotionV3.ledger.register(message)
           case .civicReceipt(let receipt):
-            guard let activeMotionV3, accepted == activeMotionV3.generation else {
-              throw MotionWireV3.WireError.invalidControlMessage
-            }
             activeCivicReceipt = receipt
           case .chunk(let chunk):
             guard let playback = activeMotionV3, accepted == playback.generation else {
@@ -503,10 +720,75 @@ private struct MotionPlaybackInterrupted: LocalizedError {
     preferV3MotionStream && (motionV3Status?.canSynthesize == true || motionV3Status?.v3ModelReady == true)
   }
 
+  /// Runs 100% on-device offline planning (`OfflinePlannerBridge`) and CoreML 3D synthesis
+  /// (`OfflineMotionSynthesizer`) into `activeMotionV3` with zero network calls.
+  @discardableResult
+  public func tryOfflineMotionV3Synthesis(
+    _ text: String,
+    signLanguage: SignLanguage,
+    nmmTags explicitNMMTags: [String] = [],
+    onStart: () -> Void = {}
+  ) async -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+
+    let effectiveLang: SignLanguage = signLanguage == .family ? .hksl : signLanguage
+    let offlinePlan = await activeOfflinePlanner.plan(
+      text: trimmed,
+      signLanguage: effectiveLang,
+      explicitNMMTags: explicitNMMTags
+    )
+    guard !Task.isCancelled else { return false }
+
+    lastOfflinePlan = offlinePlan
+    if !offlinePlan.nmmTags.isEmpty {
+      var merged = nmmTags
+      for tag in offlinePlan.nmmTags where !merged.contains(tag) {
+        merged.append(tag)
+      }
+      nmmTags = merged
+    }
+
+    guard offlineBundleManager.canSynthesizeOffline else {
+      return false
+    }
+
+    do {
+      let synthesizer = try await offlineBundleManager.ensureSynthesizerReady()
+      try Task.checkCancellation()
+      let result = try await synthesizer.synthesize(plan: offlinePlan)
+      try Task.checkCancellation()
+
+      motionConnection?.cancel()
+      motionConnection = nil
+      let generation = beginPlayback()
+      let playback = try result.makeMotionPlayback(generation: generation)
+      onStart()
+      activeClip = nil
+      activeCivicReceipt = nil
+      isUsingOfflineMotionV3 = true
+      lastOfflineLatencyMs = result.totalLatencyMs
+      activeMotionV3 = playback
+      selectedTier = .neuralBiLM
+      safetyReason = ""
+      playbackProgress = 0
+      isPlaying = true
+      return true
+    } catch is CancellationError {
+      return false
+    } catch {
+      if !Task.isCancelled {
+        statusBanner = "On-device synthesis unavailable — \(friendlyErrorMessage(error))"
+      }
+      return false
+    }
+  }
+
   private func tryMotionV3Synthesis(
     _ text: String, signLanguage: SignLanguage, nmmTags: [String] = [],
     onStart: () -> Void = {}
   ) async throws -> Bool {
+    guard !offlineBundleManager.offlineModeEnabled else { return false }
     if motionV3Status == nil {
       if let fetched = try? await bridge.fetchMotionV3Status(serverURL: serverURL) {
         motionV3Status = fetched
@@ -525,24 +807,38 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       case "v3_model_unavailable":
         motionV3Status = nil
         return false
-      case "safety_blocked", "blocked_high_stakes", "caption_only", "input_too_long", "unsupported_language":
-        clearActiveMotionV3()
-        activeClip = nil
-        playbackProgress = 0
-        isPlaying = false
-        let blocked = error.code == "safety_blocked" || error.code == "blocked_high_stakes"
-        selectedTier = blocked ? .blockedHighStakes : .captionOnly
-        safetyReason = error.message
-        if blocked { blockedSources.insert(sourceKey) }
-        return true
+      case "safety_blocked", "blocked_high_stakes", "civic_verification_failed":
+        if strictGuardrailEnabled {
+          clearActiveMotionV3()
+          activeClip = nil
+          playbackProgress = 0
+          isPlaying = false
+          selectedTier = .blockedHighStakes
+          safetyReason = error.message
+          blockedSources.insert(sourceKey)
+          return true
+        }
+        // Strict guardrail is OFF ("no limit" default): let caller fall through to on-device 3D signing.
+        return false
+      case "caption_only", "input_too_long", "unsupported_language":
+        if strictGuardrailEnabled {
+          clearActiveMotionV3()
+          activeClip = nil
+          playbackProgress = 0
+          isPlaying = false
+          selectedTier = .captionOnly
+          safetyReason = error.message
+          return true
+        }
+        return false
       default:
-        statusBanner = error.message
+        statusBanner = friendlyErrorMessage(error)
         throw error
       }
     } catch is CancellationError {
       throw CancellationError()
     } catch {
-      if !Task.isCancelled { statusBanner = "Could not stream 3D motion: \(error.localizedDescription)" }
+      if !Task.isCancelled { statusBanner = friendlyErrorMessage(error) }
       throw error
     }
   }
@@ -570,13 +866,90 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   }
   public func applyLlmSuggestion() { if let s = llmSuggestion { updateEditedCaption(s) } }
   public func applyQuickPhrase(_ text: String, language: SignLanguage, script: WrittenScript) {
+    statusBanner = nil
     clearMotionStage()
     invalidateLiveSession(markCancelled: true)
     signLanguage = language
     writtenScript = script
     inputText = text
     editedCaption = nil
-    schedulePlan()
+    schedulePlan(immediate: true)
+  }
+
+  /// Sends a verified `ClausePlanV2` clause from the Document Translator straight to the 3D sign stage.
+  public func playDocumentClause(_ clause: DocClausePlanV2, signLanguageCode: String) {
+    let targetLang: SignLanguage
+    switch signLanguageCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "hksl": targetLang = .hksl
+    case "csl": targetLang = .csl
+    case "asl": targetLang = .asl
+    default: targetLang = .hksl
+    }
+
+    planTask?.cancel()
+    clearMotionStage()
+    invalidateLiveSession(markCancelled: true)
+
+    let clauseText = clause.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tags = (clause.streamPayload?.nmmTags ?? []).map(SafetyGuardrail.normalizeTag)
+    signLanguage = targetLang
+    inputText = clauseText
+    editedCaption = nil
+    displayCaption = clauseText
+    nmmTags = tags
+    llmSuggestion = nil
+    fingerspellingSpans = []
+    selectedTab = .signStage
+
+    guard !clauseText.isEmpty else { return }
+
+    if strictGuardrailEnabled || !unrestrictedLiveMode {
+      schedulePlan()
+      return
+    }
+
+    let key = [
+      inputText, "", signLanguage.rawValue, writtenScript.rawValue,
+      spokenLanguage.rawValue, serverURL, "doc-clause-\(clause.clauseId)",
+    ].joined(separator: "\u{1f}")
+    generation = generation.next(key: key)
+    let ticket = generation
+    isPlanPending = false
+    isGeneratingNeural = true
+    render()
+
+    planTask = Task { [weak self] in
+      guard let self else { return }
+      defer { if self.generation == ticket && !Task.isCancelled { self.isGeneratingNeural = false } }
+      if self.offlineBundleManager.offlineModeEnabled {
+        let ok = await self.tryOfflineMotionV3Synthesis(clauseText, signLanguage: targetLang, nmmTags: tags)
+        guard self.generation == ticket, !Task.isCancelled else { return }
+        self.settled = .init(generation: ticket, offline: true)
+        if !ok { self.render() }
+        return
+      }
+      do {
+        if try await self.tryMotionV3Synthesis(clauseText, signLanguage: targetLang, nmmTags: tags) {
+          self.settled = .init(generation: ticket, offline: false)
+          return
+        }
+        if await self.tryOfflineMotionV3Synthesis(clauseText, signLanguage: targetLang, nmmTags: tags) {
+          self.settled = .init(generation: ticket, offline: true)
+          return
+        }
+        self.statusBanner = "OpenSign V3 is warming up or unreachable."
+        self.settled = .init(generation: ticket, offline: false)
+        self.render()
+      } catch {
+        guard self.generation == ticket, !Task.isCancelled else { return }
+        if await self.tryOfflineMotionV3Synthesis(clauseText, signLanguage: targetLang, nmmTags: tags) {
+          self.settled = .init(generation: ticket, offline: true)
+          return
+        }
+        self.settled = .init(generation: ticket, offline: true)
+        self.render()
+      }
+    }
   }
   public func selectSignLanguage(_ value: SignLanguage) {
     clearMotionStage()
@@ -645,7 +1018,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       safetyReason = ""
       return
     }
-    if unrestrictedLiveMode {
+    if unrestrictedLiveMode && !strictGuardrailEnabled {
       let clips = exactPhrase?.clips ?? []
       let personal = clips.last { $0.source == "vision-camera" || $0.source == "personal" }
       let generated = neural?.clip(for: generation)
@@ -707,10 +1080,10 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   private func composedClipUnrestricted() -> CanonicalClip? {
     let caption = SafetyGuardrail.normalize(displayCaption).lowercased()
     let concepts: [(String, CanonicalClip)] = [
-      (#"你好|您好|\b(?:hi|hello)\b"#, StarterClips.hello),
-      (#"食飯|吃饭|吃飯|食咗飯|\b(?:eat|dinner|meal)\b"#, StarterClips.eatDinner),
+      (#"你好|您好|多謝|謝謝|唔該|\b(?:hi|hello|thanks?)\b"#, StarterClips.hello),
+      (#"食飯|吃饭|吃飯|食咗飯|午飯|晚飯|早餐|\b(?:eat|dinner|lunch|meal)\b"#, StarterClips.eatDinner),
       (#"飲水|喝水|\b(?:drink|water)\b"#, StarterClips.drinkWater),
-      (#"落樓|下楼|下樓|\bdownstairs\b"#, StarterClips.downstairs),
+      (#"落樓|下楼|下樓|等我|\bdownstairs\b"#, StarterClips.downstairs),
       (#"^好[!.。！]?$|\byes\b"#, StarterClips.yes),
     ]
     let matches = concepts.compactMap { pattern, clip -> (String.Index, CanonicalClip)? in
@@ -896,12 +1269,13 @@ private struct MotionPlaybackInterrupted: LocalizedError {
 
   // MARK: - Planning & Typed Execution
 
-  private func schedulePlan() {
+  private func schedulePlan(immediate: Bool = false) {
     guard !isMotionV3Preview else { return }
     planTask?.cancel()
     clearActiveMotionV3()
     isGeneratingNeural = false
-    if unrestrictedLiveMode {
+    let useUnrestricted = unrestrictedLiveMode && !strictGuardrailEnabled
+    if useUnrestricted {
       let key = [
         inputText, editedCaption ?? "", signLanguage.rawValue, writtenScript.rawValue,
         spokenLanguage.rawValue, serverURL, "unrestricted",
@@ -919,6 +1293,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
         invalidateLiveSession(markCancelled: false)
         isGeneratingNeural = false
         activeClip = nil
+        activeCivicReceipt = nil
         selectedTier = .neuralBiLM
         playbackProgress = 0
         isPlaying = false
@@ -938,7 +1313,9 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       }
       render()
       planTask = Task { [weak self] in
-        do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        if !immediate {
+          do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        }
         guard let self, self.generation == ticket else { return }
         await self.resolveUnrestricted(ticket, text: targetText)
       }
@@ -977,6 +1354,25 @@ private struct MotionPlaybackInterrupted: LocalizedError {
   private func resolveUnrestricted(_ ticket: PlanGeneration, text: String) async {
     let clauses = Self.splitOversizedText(text)
     guard !clauses.isEmpty else { return }
+    if offlineBundleManager.offlineModeEnabled {
+      if clauses.count > 1 && offlineBundleManager.canSynthesizeOffline {
+        invalidateLiveSession(markCancelled: false)
+        let session = liveSessionID
+        for clause in clauses {
+          enqueueCommittedClause(clause, sessionID: session, replaceActiveOnFirst: true)
+        }
+        return
+      }
+      isGeneratingNeural = true
+      defer { if generation == ticket && !Task.isCancelled { isGeneratingNeural = false } }
+      let ok = await tryOfflineMotionV3Synthesis(
+        clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage
+      )
+      guard generation == ticket, !Task.isCancelled else { return }
+      settled = .init(generation: ticket, offline: true)
+      if !ok { render() }
+      return
+    }
     if clauses.count > 1 {
       // Multi-clause oversized typed input flows through the lossless FIFO queue (preserves final clause/negation!).
       invalidateLiveSession(markCancelled: false)
@@ -996,17 +1392,51 @@ private struct MotionPlaybackInterrupted: LocalizedError {
         settled = .init(generation: ticket, offline: false)
         return
       }
-      statusBanner = "OpenSign V3 is warming up or unreachable."
+      if await tryOfflineMotionV3Synthesis(
+        clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage)
+      {
+        settled = .init(generation: ticket, offline: true)
+        return
+      }
+      if activeClip == nil {
+        statusBanner = "Spark offline — switch to On-Device 0.8B or check connection in the model menu."
+      }
       settled = .init(generation: ticket, offline: false)
       render()
     } catch {
       guard generation == ticket, !Task.isCancelled else { return }
+      if await tryOfflineMotionV3Synthesis(
+        clauses[0], signLanguage: signLanguage == .family ? .hksl : signLanguage)
+      {
+        settled = .init(generation: ticket, offline: true)
+        return
+      }
       settled = .init(generation: ticket, offline: true)
       render()
     }
   }
 
   private func resolve(_ ticket: PlanGeneration) async {
+    if offlineBundleManager.offlineModeEnabled {
+      let offlinePlan = await activeOfflinePlanner.plan(
+        text: displayCaption,
+        signLanguage: signLanguage == .family ? .hksl : signLanguage,
+        explicitNMMTags: []
+      )
+      guard generation == ticket, !Task.isCancelled else { return }
+      lastOfflinePlan = offlinePlan
+      settled = .init(generation: ticket, offline: true)
+      nmmTags = SafetyGuardrail.offlineTags(inputText) + SafetyGuardrail.offlineTags(displayCaption)
+      isPlanPending = false
+      render()
+      guard eligibility().eligible, selectedTier != .personalClip, offlineBundleManager.canSynthesizeOffline else {
+        return
+      }
+      isGeneratingNeural = true
+      defer { if generation == ticket && !Task.isCancelled { isGeneratingNeural = false } }
+      _ = await tryOfflineMotionV3Synthesis(displayCaption, signLanguage: signLanguage, nmmTags: nmmTags)
+      return
+    }
     let req = SignPlanRequest(
       text: inputText, signLanguage: signLanguage, spokenLanguage: spokenLanguage,
       writtenScript: writtenScript, knownPhrases: phrases)
@@ -1033,6 +1463,9 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       if try await tryMotionV3Synthesis(displayCaption, signLanguage: signLanguage, nmmTags: nmmTags) {
         return
       }
+      if await tryOfflineMotionV3Synthesis(displayCaption, signLanguage: signLanguage, nmmTags: nmmTags) {
+        return
+      }
       render()
     } catch {
       guard generation == ticket, !Task.isCancelled else { return }
@@ -1044,6 +1477,11 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       }
       isPlanPending = false
       render()
+      if eligibility().eligible, selectedTier != .personalClip, offlineBundleManager.canSynthesizeOffline {
+        isGeneratingNeural = true
+        defer { if generation == ticket && !Task.isCancelled { isGeneratingNeural = false } }
+        _ = await tryOfflineMotionV3Synthesis(displayCaption, signLanguage: signLanguage, nmmTags: nmmTags)
+      }
     }
   }
 
@@ -1066,6 +1504,16 @@ private struct MotionPlaybackInterrupted: LocalizedError {
 
   public func refreshHealth() {
     healthTask?.cancel()
+    if offlineBundleManager.offlineModeEnabled {
+      health = BridgeHealthStatus(
+        reachable: false,
+        neuralAvailable: offlineBundleManager.canSynthesizeOffline,
+        neuralBackend: offlineBundleManager.activeBundle?.isVerified == true
+          ? "offline-bundle" : "airplane-mode",
+        errorMessage: nil
+      )
+      return
+    }
     let url = serverURL
     healthTask = Task {
       async let v3Status = try? bridge.fetchMotionV3Status(serverURL: url)
@@ -1157,7 +1605,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       micTask?.cancel()
       micTask = nil
       speech.stopListening()
-      if unrestrictedLiveMode { flushRemainingLiveTailOnce() }
+      if unrestrictedLiveMode && !strictGuardrailEnabled { flushRemainingLiveTailOnce() }
       return
     }
     clearMotionStage()
@@ -1168,7 +1616,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
       guard let self, !Task.isCancelled else { return }
       await self.speech.startListening(spoken: self.spokenLanguage) { [weak self] text, isFinal in
         guard let self, self.liveSessionID == session else { return }
-        if self.unrestrictedLiveMode {
+        if self.unrestrictedLiveMode && !self.strictGuardrailEnabled {
           self.receiveLiveTranscript(text, isFinal: isFinal)
         } else {
           self.updateText(text, cancelLiveSession: false)
@@ -1325,7 +1773,7 @@ private struct MotionPlaybackInterrupted: LocalizedError {
           continue
         }
         if !self.replaceActiveOnNextLiveClip,
-          self.canStreamV3 || self.activeMotionV3 != nil
+          self.canStreamV3 || self.activeMotionV3 != nil || self.offlineBundleManager.canSynthesizeOffline
         {
           await self.waitForLivePlayback()
           guard !Task.isCancelled, self.liveSessionID == session, self.selectedTab == .signStage else { return }
@@ -1333,12 +1781,31 @@ private struct MotionPlaybackInterrupted: LocalizedError {
         self.isGeneratingNeural = true
         self.liveQueueState = .running
         do {
-          let handled = try await self.tryMotionV3Synthesis(
-            clause.text, signLanguage: lang == .family ? .hksl : lang
-          ) {
-            self.removePendingClause(clause)
-            self.replaceActiveOnNextLiveClip = false
-            self.activeClauseSequence = clause.sequence
+          let clauseLang: SignLanguage = lang == .family ? .hksl : lang
+          let handled: Bool
+          if self.offlineBundleManager.offlineModeEnabled {
+            handled = await self.tryOfflineMotionV3Synthesis(clause.text, signLanguage: clauseLang) {
+              self.removePendingClause(clause)
+              self.replaceActiveOnNextLiveClip = false
+              self.activeClauseSequence = clause.sequence
+            }
+          } else {
+            let onlineHandled = try await self.tryMotionV3Synthesis(clause.text, signLanguage: clauseLang) {
+              self.removePendingClause(clause)
+              self.replaceActiveOnNextLiveClip = false
+              self.activeClauseSequence = clause.sequence
+            }
+            if onlineHandled {
+              handled = true
+            } else if self.offlineBundleManager.canSynthesizeOffline {
+              handled = await self.tryOfflineMotionV3Synthesis(clause.text, signLanguage: clauseLang) {
+                self.removePendingClause(clause)
+                self.replaceActiveOnNextLiveClip = false
+                self.activeClauseSequence = clause.sequence
+              }
+            } else {
+              handled = false
+            }
           }
           if handled {
             self.removePendingClause(clause)
@@ -1353,8 +1820,21 @@ private struct MotionPlaybackInterrupted: LocalizedError {
           return
         } catch {
           guard !Task.isCancelled, clause.sessionID == self.liveSessionID else { return }
+          if self.offlineBundleManager.canSynthesizeOffline, self.pendingClauses.first == clause {
+            let clauseLang: SignLanguage = lang == .family ? .hksl : lang
+            let offlineHandled = await self.tryOfflineMotionV3Synthesis(clause.text, signLanguage: clauseLang) {
+              self.removePendingClause(clause)
+              self.replaceActiveOnNextLiveClip = false
+              self.activeClauseSequence = clause.sequence
+            }
+            if offlineHandled {
+              self.removePendingClause(clause)
+              self.isGeneratingNeural = false
+              continue
+            }
+          }
           self.liveQueueState = .failed(sequence: clause.sequence, message: error.localizedDescription)
-          self.statusBanner = "Clause #\(clause.sequence) failed: \(error.localizedDescription)"
+          self.statusBanner = self.friendlyErrorMessage(error)
           // A pre-acceptance failure parks the FIFO head. An accepted clause has already
           // been removed and may not be synthesized again under a new stream UUID.
           if self.pendingClauses.first == clause { return }

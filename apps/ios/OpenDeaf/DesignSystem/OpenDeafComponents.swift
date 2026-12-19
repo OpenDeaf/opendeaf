@@ -69,10 +69,10 @@ public struct GlassIconButton: View {
                             .shadow(color: (tint ?? .clear).opacity(0.45), radius: 10)
                     } else {
                         Circle().fill(.ultraThinMaterial)
-                        Circle().fill(theme.cardRaised.opacity(theme.isLight ? 0.7 : 0.55))
+                        Circle().fill(theme.cardRaised.opacity(theme.isLight ? 0.8 : 0.62))
                     }
                 }
-                .overlay(Circle().strokeBorder(filled ? Color.clear : theme.strokeStrong.opacity(0.7), lineWidth: 1))
+                .overlay(Circle().strokeBorder(filled ? Color.clear : theme.strokeStrong.opacity(theme.isLight ? 0.55 : 0.65), lineWidth: 0.75))
                 .contentShape(Circle())
         }
         .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9))
@@ -395,21 +395,23 @@ public struct StatusToast: View {
 
     public var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "info.circle.fill").foregroundStyle(theme.neural)
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.neuralInk)
             Text(text)
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(theme.textPrimary)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
         .background {
-            Capsule().fill(.regularMaterial)
-            Capsule().fill(theme.cardRaised.opacity(0.6))
+            Capsule().fill(.ultraThinMaterial)
+            Capsule().fill(theme.cardRaised.opacity(theme.isLight ? 0.85 : 0.75))
         }
-        .overlay(Capsule().strokeBorder(theme.strokeStrong, lineWidth: 1))
-        .shadow(color: theme.shadow, radius: 18, y: 8)
+        .overlay(Capsule().strokeBorder(theme.strokeStrong.opacity(0.7), lineWidth: 0.75))
+        .shadow(color: theme.shadow, radius: 14, y: 6)
         .accessibilityElement(children: .combine)
     }
 }
