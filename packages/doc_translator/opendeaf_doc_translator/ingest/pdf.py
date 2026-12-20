@@ -11,20 +11,18 @@ CRITICAL DESIGN RULES:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import io
-from pathlib import Path
 import re
-from typing import Any, BinaryIO, Literal, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, BinaryIO, Literal
 
 from ..source_doc import (
     BBox,
     BlockKind,
-    CodePointSpan,
     DomainRisk,
     SourceBlock,
     SourceDocument,
-    TableCell,
 )
 from .firewall import assert_backend_allowed
 from .markup import _TextAccumulator, detect_block_language, link_bilingual_blocks
@@ -413,22 +411,25 @@ def ingest_pdf_pypdf(
         for page in pypdf_reader.pages:
             page_texts.append((page.extract_text() or "").strip())
     else:
-        try:
-            import pypdf  # type: ignore[import-not-found]
+        from ..multimodal import read_bounded
 
-            reader_input: Any = io.BytesIO(source) if isinstance(source, bytes) else source
-            reader = pypdf.PdfReader(reader_input)
-            for page in reader.pages:
-                page_texts.append((page.extract_text() or "").strip())
+        raw_bytes = read_bounded(source)
+        try:
+            import pypdf
         except ImportError:
+            pypdf = None
+        # The original minimal uncompressed fixtures have no cross-reference table.
+        # Preserve this subset even when optional pypdf is installed.
+        if pypdf is None or b"startxref" not in raw_bytes:
             backend_used = "stdlib_pdf"
-            if isinstance(source, bytes):
-                raw_bytes = source
-            elif isinstance(source, (str, Path)):
-                raw_bytes = Path(source).read_bytes()
-            else:
-                raw_bytes = source.read()
             page_texts = _extract_pages_stdlib_simple_pdf(raw_bytes)
+        else:
+            try:
+                reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
+                for page in reader.pages:
+                    page_texts.append((page.extract_text() or "").strip())
+            except (pypdf.errors.PyPdfError, KeyError, TypeError, IndexError) as exc:
+                raise ValueError("Invalid or encrypted PDF.") from exc
 
     acc = _TextAccumulator()
     blocks: list[SourceBlock] = []
@@ -491,6 +492,20 @@ def ingest_pdf(
             pair_bilingual=pair_bilingual,
         )
 
+    from ..multimodal import (
+        MAX_UPLOAD_BYTES,
+        InputLimitError,
+        ingest_scanned_pdf,
+        read_bounded,
+    )
+
+    if isinstance(source, (str, Path)):
+        if Path(source).stat().st_size > MAX_UPLOAD_BYTES:
+            raise InputLimitError("Input exceeds 10 MiB.")
+        source_uri = source_uri or str(source)
+    else:
+        source = read_bounded(source)  # replayable even for a non-seekable stream
+
     if norm_backend in ("docling", "docling_dom", "docling_dom_adapter", "auto"):
         try:
             from docling.document_converter import DocumentConverter  # type: ignore[import-not-found]
@@ -498,7 +513,7 @@ def ingest_pdf(
             converter = DocumentConverter()
             result = converter.convert(source)
             # NEVER call result.document.export_to_markdown()! Consume structured DOM directly.
-            return ingest_docling_dom(
+            structured = ingest_docling_dom(
                 result.document,
                 doc_id=doc_id,
                 source_uri=source_uri or (str(source) if isinstance(source, (str, Path)) else None),
@@ -507,19 +522,20 @@ def ingest_pdf(
                 index_pii=index_pii,
                 pair_bilingual=pair_bilingual,
             )
+            if structured.blocks or norm_backend != "auto":
+                return structured
         except ImportError:
             if norm_backend == "docling":
                 raise
 
-    return ingest_pdf_pypdf(
-        source,
-        doc_id=doc_id,
-        source_uri=source_uri,
-        language=language,
-        domain=domain,
-        index_pii=index_pii,
-        pair_bilingual=pair_bilingual,
-    )
+    options = {
+        "doc_id": doc_id, "source_uri": source_uri, "language": language, "domain": domain,
+        "index_pii": index_pii, "pair_bilingual": pair_bilingual,
+    }
+    doc = ingest_pdf_pypdf(source, **options)
+    if doc.blocks:
+        return doc
+    return ingest_scanned_pdf(source, **options)
 
 
 __all__ = [

@@ -27,7 +27,7 @@ BlockKind = Literal[
     "caption",
     "asr_turn",
 ]
-SourceFormat = Literal["pdf", "docx", "markdown", "html", "txt", "asr"]
+SourceFormat = Literal["pdf", "docx", "markdown", "html", "txt", "asr", "image"]
 PiiCategory = Literal["hkid", "hk_phone", "bank_account", "email"]
 DomainRisk = Literal["general", "news", "civic_gov", "medical", "legal"]
 

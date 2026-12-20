@@ -649,14 +649,52 @@ def checkpoint_runtime(monkeypatch, tmp_path):
 
     import torch
     from safetensors.torch import save_file
-    from opendeaf_bilm import OpenDeafVocabSpec, train_bilm
+    import sys
+    from types import ModuleType
+
     from opendeaf_bridge.neural_runtime import NeuralSignRuntime
-    from opendeaf_tokenizer import PartAwareFSQVAE
+
+    # The public bridge ships without the optional training stack. Stand in for
+    # its model and vocabulary interfaces only. Exercise the real runtime,
+    # metadata loading, prompt construction, feature masking and HTTP handlers.
+    class FixtureVocab:
+        base_vocab_size = 512
+        sign_languages = ("hksl", "csl", "asl")
+        sign_start_id = 512
+
+        def text_lang_id(self, script):
+            locale = script.strip().lower()
+            if locale == "zh-hant-hk":
+                locale = "zh-hant"
+            return 513 + ("zh-hant", "zh-hans", "yue", "en").index(locale)
+
+        def sign_lang_id(self, language):
+            return 517 + self.sign_languages.index(language)
+
+        def token_to_id(self, token):
+            return 520 + ("<|nmm:full|>", "<|nmm:2d_only|>").index(token)
+
+    def encode(text, **kwargs):
+        return [*text.encode("utf-8"), 257]
+
+    def decode(ids, **kwargs):
+        return bytes(value for value in ids if value < 256).decode("utf-8")
+
+    train_bilm = ModuleType("opendeaf_bilm.train_bilm")
+    train_bilm.select_device = torch.device
+    train_bilm._encode_text_ids = encode
+    train_bilm._decode_text_ids = decode
+    train_bilm.build_model_from_config = None
+    monkeypatch.setitem(sys.modules, "opendeaf_bilm", SimpleNamespace(train_bilm=train_bilm))
+    monkeypatch.setitem(sys.modules, "opendeaf_bilm.train_bilm", train_bilm)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda *_: None),
+    ))
 
     tokenizer_ckpt = tmp_path / "pose.safetensors"
     adapter_ckpt = tmp_path / "adapter.safetensors"
     adapter_ckpt.touch()
-    vocab = OpenDeafVocabSpec(base_vocab_size=512)
+    vocab = FixtureVocab()
     prompts = {"slg": [], "slt": []}
     part_ids = torch.zeros((1, 1), dtype=torch.long)
 
@@ -699,8 +737,10 @@ def checkpoint_runtime(monkeypatch, tmp_path):
             assert strict
             return self.adapter_meta
 
-    monkeypatch.setattr(PartAwareFSQVAE, "load_checkpoint", lambda *args, **kwargs: PoseTokenizer())
-    monkeypatch.setattr(train_bilm.AutoTokenizer, "from_pretrained", lambda *args: None)
+    monkeypatch.setitem(sys.modules, "opendeaf_tokenizer", SimpleNamespace(
+        PartAwareFSQVAE=SimpleNamespace(load_checkpoint=lambda *args, **kwargs: PoseTokenizer()),
+    ))
+
     def load(tokenizer_meta, adapter_meta, **options):
         save_file(
             {"unused": torch.zeros(1)}, str(tokenizer_ckpt),

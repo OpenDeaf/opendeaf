@@ -12,19 +12,21 @@ Routes all text and multipart file inputs through the clean-room Apache-2.0/MIT
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
-from pathlib import Path
 import re
 import sys
-from typing import Annotated, Any, Literal
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from pathlib import Path
+from typing import Annotated, Any, Literal
+from urllib.parse import unquote
 
 import anyio
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, BeforeValidator, Field, field_validator
 
 # Ensure local monorepo package `packages/doc_translator` is importable without altering global env.
@@ -32,7 +34,7 @@ _DOC_TRANSLATOR_ROOT = Path(__file__).resolve().parents[3] / "packages" / "doc_t
 if _DOC_TRANSLATOR_ROOT.is_dir() and str(_DOC_TRANSLATOR_ROOT) not in sys.path:
     sys.path.insert(0, str(_DOC_TRANSLATOR_ROOT))
 
-from opendeaf_doc_translator import (  # noqa: E402
+from opendeaf_doc_translator import (
     HIGH_STAKES_DOMAINS,
     LOCUS_COORDS_3D,
     BidirectionalVerifier,
@@ -54,15 +56,17 @@ from opendeaf_doc_translator import (  # noqa: E402
     ingest_markdown,
     ingest_pdf,
     ingest_txt,
+    media_backends,
+    multimodal,
     to_legacy_locus_name,
 )
-from opendeaf_doc_translator.planners import (  # noqa: E402
+from opendeaf_doc_translator.planners import (
     DeterministicFastPlanner,
     EdgeR30M17Planner,
     ProDocPlanner,
 )
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_UPLOAD_BYTES = multimodal.MAX_UPLOAD_BYTES
 MAX_TEXT_CHARS = 1_000_000
 SUPPORTED_UPLOAD_FORMATS: tuple[str, ...] = ("txt", "md", "html", "docx", "pdf")
 LICENSE_FIREWALL_LABEL = "apache-2.0-clean-room"
@@ -127,6 +131,19 @@ _MIME_TO_FORMAT: dict[str, str] = {
     "application/pdf": "pdf",
 }
 
+_EXTRA_MIMES = {
+    "srt": ("application/x-subrip", "text/srt", "text/plain", "application/srt"),
+    "vtt": ("text/vtt", "text/plain"),
+    "png": ("image/png",), "jpg": ("image/jpeg", "image/jpg"), "jpeg": ("image/jpeg", "image/jpg"),
+    "webp": ("image/webp",), "bmp": ("image/bmp", "image/x-ms-bmp"),
+    "tiff": ("image/tiff",), "tif": ("image/tiff",),
+    "wav": ("audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave"),
+    "mp3": ("audio/mpeg", "audio/mp3"), "m4a": ("audio/mp4", "audio/x-m4a", "audio/m4a"),
+    "ogg": ("application/ogg", "audio/ogg", "video/ogg"),
+    "mp4": ("video/mp4", "audio/mp4"), "mov": ("video/quicktime",),
+    "mkv": ("video/x-matroska", "audio/x-matroska"),
+}
+
 _HTML_TAG_RE = re.compile(
     r"(?is)<!doctype\s+html|"
     r"</?(?:html|head|body|article|main|section|div|p|h[1-6]|table|thead|tbody|tr|td|th|"
@@ -138,7 +155,7 @@ _MD_FOOTNOTE_DEF_RE = re.compile(r"(?m)^\[\^[^\]]+\]:\s*\S")
 _MD_LIST_RE = re.compile(r"(?m)^\s*(?:[-*+]|\d+[.)])\s+\S")
 _MD_QUOTE_RE = re.compile(r"(?m)^\s*>\s+\S")
 
-router = APIRouter(prefix="/api/v3/doc", tags=["doc_translator"])
+router = APIRouter(prefix="/api/v3", tags=["doc_translator"])
 doc_router = router
 
 
@@ -174,7 +191,7 @@ class DocTranslateRequest(BaseModel):
 
 
 def get_tier_runtime_config() -> dict[str, Any]:
-    """Read env-configured OpenDeaf1 two-tier model metadata & optional live Pro35 endpoint."""
+    """Read env-configured OpenDeaf two-tier model metadata & optional live Pro35 endpoint."""
     pro35_endpoint = (os.environ.get("OPENDEAF_PRO35_ENDPOINT") or "").strip() or None
     return {
         "tier0_model_id": "OpenDeaf1-Deterministic-Tier0",
@@ -231,6 +248,7 @@ def _call_live_pro35_status6(
 
 def get_document_router(
     pro35_telemetry: dict[str, Any] | None = None,
+    *, cue_telemetry: dict[str, dict[str, Any]] | None = None,
 ) -> TwoTierRouter:
     """Create a fresh thread-safe TwoTierRouter wired to OpenDeaf1-4B / OpenDeaf1-35B-A3B-Pro."""
     cfg = get_tier_runtime_config()
@@ -242,15 +260,14 @@ def get_document_router(
         def _pro35_model_fn(prompt: str, doc: SourceDocument, ledger: Any, discourse: Any) -> Any:
             base_plan = fallback.plan(doc, ledger, discourse)
             ledger_by_id = {c.clause_id: c for c in ledger.clauses}
-            redact_remote = os.environ.get("OPENDEAF_REDACT_REMOTE_PII", "1") != "0"
             items: list[tuple[str, str]] = []
             for node in base_plan.clauses:
                 lc = ledger_by_id.get(node.clause_id)
-                if redact_remote and doc.pii_spans:
-                    c_text = doc.redacted_excerpt(node.source_span)
-                else:
-                    c_text = lc.text if lc is not None else doc.slice_span(node.source_span)
+                c_text = lc.text if lc is not None else doc.slice_span(node.source_span)
                 surface = node.sign_units[0].gloss if node.sign_units else c_text[:24]
+                if doc.pii_spans and media_backends.redact_remote_pii():
+                    c_text = doc.redacted_excerpt(node.source_span, max_chars=len(c_text) + 128)
+                    surface = c_text[:24]
                 items.append((c_text, surface))
             resp = _call_live_pro35_status6(endpoint, items)
             if resp is None or len(resp.get("results", [])) != len(base_plan.clauses):
@@ -267,11 +284,14 @@ def get_document_router(
                     "confidence": conf,
                 }
                 updated_clauses.append(node.model_copy(update={"confidence": conf}))
+            telemetry = {
+                "verified": True, "latency_ms": resp.get("latency_ms"),
+                "engine": resp.get("engine"), "by_clause": by_clause,
+            }
             if pro35_telemetry is not None:
-                pro35_telemetry["verified"] = True
-                pro35_telemetry["latency_ms"] = resp.get("latency_ms")
-                pro35_telemetry["engine"] = resp.get("engine")
-                pro35_telemetry["by_clause"] = by_clause
+                pro35_telemetry.update(telemetry)
+            if cue_telemetry is not None:
+                cue_telemetry[doc.doc_id] = telemetry
             mean_conf = round(sum(confs) / len(confs), 4) if confs else base_plan.overall_confidence
             return base_plan.model_copy(
                 update={
@@ -286,11 +306,20 @@ def get_document_router(
             model_name=cfg["pro35_model_id"],
             fallback_planner=fallback,
         )
+    elif endpoint and media_backends.redact_remote_pii():
+        live = ProDocPlanner(endpoint_url=endpoint, model_name=cfg["pro35_model_id"])
+        local = ProDocPlanner()
+
+        def _private_pro_plan(prompt: str, doc: SourceDocument, ledger: Any, discourse: Any) -> Any:
+            # Generic prompts include derived identifiers and quantities. Preserve exact
+            # spans by verifying sensitive documents locally instead of rewriting the plan.
+            if doc.pii_spans:
+                return local.plan(doc, ledger, discourse)
+            return live.plan(doc, ledger, discourse)
+
+        tier2 = ProDocPlanner(model_fn=_private_pro_plan, model_name=cfg["pro35_model_id"])
     else:
-        tier2 = ProDocPlanner(
-            endpoint_url=endpoint,
-            model_name=cfg["pro35_model_id"],
-        )
+        tier2 = ProDocPlanner(endpoint_url=endpoint, model_name=cfg["pro35_model_id"])
 
     return TwoTierRouter(
         tier0_planner=DeterministicFastPlanner(),
@@ -374,29 +403,23 @@ def _make_doc_id(prefix: str, payload: bytes, explicit_doc_id: str | None = None
     return f"{prefix}_{digest}"
 
 
-def _detect_upload_format(filename: str | None, content_type: str | None) -> str:
+def _detect_upload_format(filename: str | None, content_type: str | None, *, media: bool = False) -> str:
     name = (filename or "").strip()
-    ext = Path(name).suffix.lower() if name else ""
-    if ext:
-        if ext in _EXT_TO_FORMAT:
-            return _EXT_TO_FORMAT[ext]
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Unsupported file format {ext!r}. "
-                "Supported formats: .pdf, .docx, .md, .html, .txt."
-            ),
-        )
+    if re.search(r"[/\\:\x00-\x1f]", unquote(name)) or name in (".", ".."):
+        raise HTTPException(400, "Use a filename without directory components.")
+    ext = Path(name).suffix.lower()
     mime = (content_type or "").split(";")[0].strip().lower()
-    if mime in _MIME_TO_FORMAT:
-        return _MIME_TO_FORMAT[mime]
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            f"Unsupported or unrecognized upload format (filename={name!r}, content_type={mime!r}). "
-            "Supported formats: .pdf, .docx, .md, .html, .txt."
-        ),
-    )
+    fmt = _EXT_TO_FORMAT.get(ext, ext[1:]) if ext else _MIME_TO_FORMAT.get(mime)
+    extra = _EXTRA_MIMES if media else multimodal.SUBTITLE_FORMATS
+    if fmt not in SUPPORTED_UPLOAD_FORMATS and fmt not in extra:
+        raise HTTPException(400, "Unsupported file format.")
+    if mime not in ("", "application/octet-stream"):
+        valid = mime in _EXTRA_MIMES[fmt] if fmt in _EXTRA_MIMES else (
+            _MIME_TO_FORMAT.get(mime) == fmt or mime == "text/plain" and fmt in ("md", "html")
+        )
+        if not valid:
+            raise HTTPException(400, "Content type does not match file extension.")
+    return fmt
 
 
 def _ingest_text_document(
@@ -693,6 +716,10 @@ def _serialize_translation_result(
     tier_cfg = get_tier_runtime_config()
     model_used, tier_backend_mode = _describe_selected_model(routing.selected_tier, tier_cfg)
     pro35_verified = bool(pro35_telemetry and pro35_telemetry.get("verified"))
+    if (tier_backend_mode == "live_pro35_endpoint" and not pro35_verified
+            and (tier_cfg["pro35_endpoint"].rstrip("/").endswith("/v1/status6")
+                 or (doc.pii_spans and media_backends.redact_remote_pii()))):
+        tier_backend_mode = "verified_deterministic_fallback"
     pro35_by_clause = (pro35_telemetry or {}).get("by_clause") or {}
     if pro35_by_clause:
         for sc in serialized_clauses:
@@ -756,7 +783,7 @@ def _run_document_pipeline(
     )
 
 
-@router.get("/health")
+@router.get("/doc/health")
 def doc_health() -> dict[str, Any]:
     """Health check reporting clean-room document translator capabilities."""
     return {
@@ -767,9 +794,9 @@ def doc_health() -> dict[str, Any]:
     }
 
 
-@router.get("/tiers")
+@router.get("/doc/tiers")
 def doc_tiers() -> dict[str, Any]:
-    """Expose OpenDeaf1 two-tier planner catalog and live Pro35 endpoint routing state."""
+    """Expose OpenDeaf two-tier planner catalog and live Pro35 endpoint routing state."""
     cfg = get_tier_runtime_config()
     return {
         "status": "ok",
@@ -808,7 +835,7 @@ def doc_tiers() -> dict[str, Any]:
     }
 
 
-@router.post("/translate")
+@router.post("/doc/translate")
 def translate_document(req: DocTranslateRequest) -> dict[str, Any]:
     """Ingest and translate raw text/Markdown/HTML through Tier 0/1/2 + V1-V6 verification."""
     _enforce_license_firewall()
@@ -837,8 +864,58 @@ def translate_document(req: DocTranslateRequest) -> dict[str, Any]:
     )
 
 
-@router.post("/upload")
+@router.get("/multimodal/capabilities")
+def multimodal_capabilities() -> dict[str, Any]:
+    """Report installed/configured adapters without uploading data or probing any servers."""
+    status = media_backends.backend_status()
+    images = bool(status["pillow"] and status["ocr"])
+    media = bool(status["ffmpeg"] and status["asr"])
+    return {
+        "supported_formats": [*SUPPORTED_UPLOAD_FORMATS, *_EXTRA_MIMES],
+        "available_formats": [
+            *SUPPORTED_UPLOAD_FORMATS, *multimodal.SUBTITLE_FORMATS,
+            *(multimodal.IMAGE_FORMATS if images else ()), *(multimodal.MEDIA_FORMATS if media else ()),
+        ],
+        "modalities": {"document": True, "subtitles": True, "image": images,
+                       "scanned_pdf": images and status["pdfium"], "audio": media, "video": media},
+        "backends": status,
+        "max_upload_bytes": MAX_UPLOAD_BYTES,
+        "max_media_seconds": multimodal.MAX_MEDIA_SECONDS,
+        "max_cues": multimodal.MAX_CUES,
+        "max_pages": multimodal.MAX_PAGES,
+    }
+
+
+def _translate_timeline(raw: bytes, fmt: str, filename: str, doc_id: str, language: str,
+                        domain: DomainRisk, sign_language: SignLanguageCode,
+                        civic_strict: bool, force_tier: PlannerTierName | None) -> dict[str, Any]:
+    telemetry: dict[str, dict[str, Any]] = {}
+    ingest = multimodal.ingest_subtitles if fmt in multimodal.SUBTITLE_FORMATS else multimodal.ingest_media_timeline
+    timeline = ingest(raw, filename=filename, doc_id=doc_id, language=language, domain=domain,
+                      router=get_document_router(cue_telemetry=telemetry), force_tier=force_tier)
+    segments = []
+    for segment in timeline.segments:
+        result = segment.translation
+        payload = _serialize_translation_result(
+            result, sign_language=sign_language, civic_strict=civic_strict,
+            pro35_telemetry=telemetry.get(result.document.doc_id),
+        )
+        segments.append({"start_s": segment.start_s, "end_s": segment.end_s,
+                         "text": result.document.redacted_text(), **payload})
+    return {
+        "document_id": timeline.document_id, "source_format": timeline.source_format,
+        "source_sha256": timeline.source_sha256, "ingestor_backend": timeline.ingestor_backend,
+        "sign_language": sign_language, "domain": domain,
+        "segments": segments, "segment_count": len(segments),
+        "abstain": any(s["abstain"] for s in segments),
+        "frames_emitted_allowed": all(s["frames_emitted_allowed"] for s in segments),
+    }
+
+
+@router.post("/multimodal/translate")
+@router.post("/doc/upload")
 async def upload_document(
+    request: Request,
     file: Annotated[UploadFile, File()],
     sign_language: Annotated[str, Form()] = "hksl",
     domain: Annotated[str, Form()] = "general",
@@ -847,11 +924,13 @@ async def upload_document(
     pdf_backend: Annotated[str, Form()] = "auto",
     language: Annotated[str, Form()] = "yue-Hant-HK",
 ) -> dict[str, Any]:
-    """Upload a .pdf/.docx/.md/.html/.txt file (<= 10 MB) and run full Pillar B translation."""
+    """Translate a bounded document or return timed, individually verified sign plans."""
     resolved_sl = _resolve_sign_language(sign_language)
     resolved_domain = _resolve_domain(domain, civic_strict=civic_strict)
     force_tier = _resolve_tier_hint(tier_hint, civic_strict=civic_strict)
-    upload_fmt = _detect_upload_format(file.filename, file.content_type)
+    upload_fmt = _detect_upload_format(
+        file.filename, file.content_type, media=request.url.path.endswith("/multimodal/translate")
+    )
 
     raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw_bytes) > MAX_UPLOAD_BYTES:
@@ -867,7 +946,14 @@ async def upload_document(
 
     def _ingest_and_translate() -> dict[str, Any]:
         try:
-            if upload_fmt == "pdf":
+            _enforce_license_firewall()
+            if upload_fmt in (*multimodal.MEDIA_FORMATS, *multimodal.SUBTITLE_FORMATS):
+                return _translate_timeline(raw_bytes, upload_fmt, source_uri or "", doc_id, language,
+                                           resolved_domain, resolved_sl, civic_strict, force_tier)
+            if upload_fmt in multimodal.IMAGE_FORMATS:
+                doc = multimodal.ingest_image(raw_bytes, filename=source_uri, doc_id=doc_id,
+                                               language=language, domain=resolved_domain)
+            elif upload_fmt == "pdf":
                 _enforce_license_firewall(pdf_backend)
                 doc = ingest_pdf(
                     raw_bytes,
@@ -881,6 +967,12 @@ async def upload_document(
                 )
             elif upload_fmt == "docx":
                 _enforce_license_firewall("zipfile_xml")
+                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+                    entries = archive.infolist()
+                    if len(entries) > 2000 or sum(item.file_size for item in entries) > 4 * MAX_UPLOAD_BYTES:
+                        raise multimodal.InputLimitError("DOCX expanded size exceeds limit.")
+                    if any(item.flag_bits & 1 for item in entries):
+                        raise ValueError("Encrypted DOCX files are unsupported.")
                 doc = ingest_docx(
                     raw_bytes,
                     doc_id=doc_id,
@@ -891,7 +983,11 @@ async def upload_document(
                     pair_bilingual=True,
                 )
             else:
-                decoded = raw_bytes.decode("utf-8")
+                decoded = raw_bytes.decode("utf-8-sig")
+                if len(decoded) > MAX_TEXT_CHARS:
+                    raise multimodal.InputLimitError("Text exceeds character limit.")
+                if "\x00" in decoded:
+                    raise ValueError("Binary content in text upload.")
                 if not decoded.strip():
                     raise HTTPException(status_code=400, detail="Uploaded text document is empty.")
                 doc = _ingest_text_document(
@@ -906,10 +1002,16 @@ async def upload_document(
             raise
         except LicensePolicyError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except (zipfile.BadZipFile, ET.ParseError, UnicodeDecodeError, ValueError) as exc:
+        except multimodal.InputLimitError as exc:
+            raise HTTPException(413, str(exc)) from exc
+        except multimodal.UnsupportedBackendError as exc:
+            raise HTTPException(503, {"code": "unsupported_backend", "message": str(exc)}) from exc
+        except multimodal.BackendError as exc:
+            raise HTTPException(502, {"code": "backend_error", "message": str(exc)}) from exc
+        except (zipfile.BadZipFile, ET.ParseError, UnicodeDecodeError, ValueError, NotImplementedError) as exc:
             raise HTTPException(
                 status_code=400,
-                detail=f"Malformed {upload_fmt} document: {exc}",
+                detail=f"Malformed {upload_fmt} document.",
             ) from exc
 
         return _run_document_pipeline(
@@ -923,8 +1025,8 @@ async def upload_document(
 
 
 __all__ = [
-    "DocTranslateRequest",
     "MAX_UPLOAD_BYTES",
+    "DocTranslateRequest",
     "doc_router",
     "get_document_router",
     "get_tier_runtime_config",

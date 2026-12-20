@@ -306,7 +306,10 @@ def test_section_10b_bilingual_mismatch_and_meaning_v1_dispute_abstain() -> None
         "quotes": [],
         "spatial": [],
         "senses": [],
-        "issues": [{"kind": "conflicting_status", "nodes": ["e3-5"]}],
+        "issues": [
+            {"kind": "conflicting_status", "nodes": ["e3-5"]},
+            {"kind": "unresolved_roles", "nodes": ["e3-5"]},
+        ],
         "interpretation": "partial_hypotheses",
         "verified_sign_plan": False,
     }

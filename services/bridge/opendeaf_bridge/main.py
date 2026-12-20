@@ -222,28 +222,22 @@ def _redact_remote_text(text: str) -> str:
     """Mask Hong Kong PCPD PII before optional remote LLM calls (enabled by default)."""
     if os.environ.get("OPENDEAF_REDACT_REMOTE_PII", "1") == "0":
         return text
+    import re
+
     try:
-        from opendeaf_doc_translator.ingest.pii import detect_pii_spans
-        spans = detect_pii_spans(text)
-        if not spans:
-            return text
-        out: list[str] = []
-        cursor = 0
-        for sp in sorted(spans, key=lambda s: s.span.lo):
-            if sp.span.lo < cursor:
-                continue
-            out.append(text[cursor : sp.span.lo])
-            out.append(sp.placeholder)
-            cursor = sp.span.hi
-        out.append(text[cursor:])
-        return "".join(out)
-    except Exception:
-        # Lightweight stdlib fallback when doc_translator is not installed
-        import re as _re
-        masked = _re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", text)
-        masked = _re.sub(r"\b[A-Z]{1,2}\d{6}\([0-9A]\)", "[REDACTED_HKID]", masked)
-        masked = _re.sub(r"(?<!\d)(?:\+?852[\s-]?)?[5689]\d{3}[\s-]?\d{4}(?!\d)", "[REDACTED_PHONE]", masked)
-        return masked
+        from opendeaf_doc_translator.ingest.pii import index_pii_spans
+    except ImportError:
+        # Without the indexer the bridge cannot safely prepare a remote prompt.
+        return "[REDACTED]"
+    parts: list[str] = []
+    cursor = 0
+    for pii in index_pii_spans(text):
+        parts.extend((text[cursor:pii.span.lo], pii.placeholder))
+        cursor = pii.span.hi
+    parts.append(text[cursor:])
+    # Also cover unlabelled mobile numbers, which the document indexer
+    # deliberately leaves alone to distinguish eight-digit quantities.
+    return re.sub(r"(?<!\d)(?:\+?852[\s-]?)?[5689]\d{3}[\s-]?\d{4}(?!\d)", "[HK_PHONE]", "".join(parts))
 
 
 @app.post("/api/plan-sign", response_model=PlanResponse)

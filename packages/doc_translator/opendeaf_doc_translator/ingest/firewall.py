@@ -47,6 +47,12 @@ ALLOWED_BACKENDS: dict[str, str] = {
     "html_stdlib": "PSF-2.0",
     "txt_stdlib": "PSF-2.0",
     "asr_stream": "Apache-2.0",
+    "pypdfium2": "Apache-2.0/BSD-3-Clause",
+    "tesseract": "Apache-2.0",
+    "vlm": "Apache-2.0 HTTP adapter",
+    "asr_endpoint": "Apache-2.0 HTTP adapter",
+    "faster_whisper": "MIT",
+    "whisper": "MIT",
 }
 
 
