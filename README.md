@@ -37,7 +37,7 @@ OpenDeaf is an open-weights attempt to build practical infrastructure for that g
 ### Two Ways to Run
 
 - **Offline Local Edge (`OpenDeaf1-0.8B`)** — Runs **100% offline** on iPhone and Apple Silicon Macs in a **588 MB** bundle (~85 ms end-to-end, MLX 4-bit planner + CoreML 3D motion). Everyday conversations stay private on-device. ([Build the iOS app](apps/ios/README.md))
-- **Streaming & Document Translation Engine (`OpenDeaf1-4B` / `35B-A3B-Pro`)** — Built for apps, broadcasts, hospitals, and public agencies via [hosted API](https://opendeaf.ai/api/) or [air-gapped on-premise deployment](https://opendeaf.ai/enterprise/). `35B-A3B-Pro` combines deterministic PDF/DOCX parsing (`20.6 ms` on a four-page HKSAR government notice) with V1–V6 safety verification (`360/360` Cantonese grammatical status, `356/360` across 60 languages, `0.8059` directed-event F1).
+- **Streaming & Document Translation Engine (`OpenDeaf1-4B` / `35B-A3B-Pro`)** — Built for apps, broadcasts, hospitals, and public agencies via [hosted API](https://opendeaf.ai/api/) or [private on-premise deployment](https://opendeaf.ai/enterprise/). `35B-A3B-Pro` combines deterministic PDF/DOCX parsing (`20.6 ms` on a four-page HKSAR government notice) with V1–V6 safety verification (`360/360` Cantonese grammatical status, `356/360` across 60 languages, `0.8059` directed-event F1).
 
 > **Research preview** · `"human_or_deaf_validation": false`
 >
