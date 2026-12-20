@@ -32,12 +32,12 @@
 
 Written captions are not a first language for many Deaf signers. Sign languages are full 3D visual languages with their own syntax, negation, spatial references, and facial grammar.
 
-OpenDeaf is an open-weights attempt to build practical infrastructure for that gap: decoupling language planning (**60+ input languages**) from continuous 3D kinematic motion (**55-bone `rot6d` + ARKit-52 facial controls**). We start with **Hong Kong Sign Language (HKSL)** and Cantonese because solving one under-resourced, high-nuance language thoroughly is the most honest path toward supporting ASL, CSL, BSL, JSL, LSF, Auslan, and other sign languages with local Deaf communities.
+OpenDeaf is an open-weights attempt to build practical infrastructure for that gap: decoupling language planning (**60+ input languages**) from continuous 3D kinematic motion (**55-bone continuous 3D rotations (`rot6d`) + ARKit-52 facial controls**). We start with **Hong Kong Sign Language (HKSL)** and Cantonese because solving one under-resourced, high-nuance language thoroughly is the most honest path toward supporting ASL, CSL, BSL, JSL, LSF, Auslan, and other sign languages with local Deaf communities.
 
 ### Two Ways to Run
 
 - **Offline Local Edge (`OpenDeaf1-0.8B`)** — Runs **100% offline** on iPhone and Apple Silicon Macs in a **588 MB** bundle (~85 ms end-to-end, MLX 4-bit planner + CoreML 3D motion). Everyday conversations stay private on-device. ([Build the iOS app](apps/ios/README.md))
-- **Streaming & Document Translation Engine (`OpenDeaf1-4B` / `35B-A3B-Pro`)** — Built for apps, broadcasts, hospitals, and public agencies via [hosted API](https://opendeaf.ai/api/) or [private on-premise deployment](https://opendeaf.ai/enterprise/). `35B-A3B-Pro` combines deterministic PDF/DOCX parsing (`20.6 ms` on a four-page HKSAR government notice) with V1–V6 safety verification (`360/360` Cantonese grammatical status, `356/360` across 60 languages, `0.8059` directed-event F1).
+- **Streaming & Document Translation Engine (`OpenDeaf1-4B` / `35B-A3B-Pro`)** — Built for apps, broadcasts, hospitals, and public agencies via [hosted API](https://opendeaf.ai/api/) or [private on-premise deployment](https://opendeaf.ai/enterprise/). `35B-A3B-Pro` combines deterministic PDF/DOCX parsing (`20.6 ms` on a four-page HKSAR government notice) with 6-point deterministic verification (`360/360` Cantonese polarity & aspect, `356/360` across 60 languages, `0.8059` event & polarity F1).
 
 > **Research preview** · `"human_or_deaf_validation": false`
 >
@@ -50,10 +50,10 @@ OpenDeaf is an open-weights attempt to build practical infrastructure for that g
 | Model | Role | Specs & Key Metrics | License | Weights |
 | :--- | :--- | :--- | :--- | :--- |
 | **`OpenDeaf1-0.8B`** | Offline Edge | 588 MB · Apple MLX 4-bit + CoreML Motion · ~85 ms offline | Apache-2.0 | [`OpenDeaf/OpenDeaf1-0.8B`](https://huggingface.co/OpenDeaf/OpenDeaf1-0.8B) |
-| **`OpenDeaf1-4B`** | Streaming API planner | 4.0B · `extra833` F1 `0.7906` · 0 false assertions on `held107` | Apache-2.0 | [`OpenDeaf/OpenDeaf1-4B`](https://huggingface.co/OpenDeaf/OpenDeaf1-4B) |
-| **`OpenDeaf1-35B-A3B-Pro`** | Document API planner | 3B active / 35B MoE · `360/360` Cant. status · `0.8059` F1 | Apache-2.0 | [`OpenDeaf/OpenDeaf1-35B-A3B-Pro`](https://huggingface.co/OpenDeaf/OpenDeaf1-35B-A3B-Pro) |
+| **`OpenDeaf1-4B`** | Streaming API planner | 4.0B · Event & polarity F1 `0.7906` (`extra833`) · 0 false assertions (`held107`) | Apache-2.0 | [`OpenDeaf/OpenDeaf1-4B`](https://huggingface.co/OpenDeaf/OpenDeaf1-4B) |
+| **`OpenDeaf1-35B-A3B-Pro`** | Document API planner | 3B active / 35B MoE · `360/360` Cantonese polarity · `0.8059` event F1 | Apache-2.0 | [`OpenDeaf/OpenDeaf1-35B-A3B-Pro`](https://huggingface.co/OpenDeaf/OpenDeaf1-35B-A3B-Pro) |
 | **`OpenDeaf1-Motion-32M-Fast`** | 4-Step Shortcut CFM DiT 3D Motion | 31.6M params · `17.25 ms` Apple Silicon / `36.5 ms` GPU · `0.0 mm` pen | Research preview | [`OpenDeaf/OpenDeaf1-Motion-32M-Fast`](https://huggingface.co/OpenDeaf/OpenDeaf1-Motion-32M-Fast) |
-| **`OpenDeaf1-VAE-10M`** | 6-Group 3D Kinematic Motion Codec | 9.7M params · 55-Bone `rot6d` + ARKit-52 · `6.17 ms` decode | Research preview | [`OpenDeaf/OpenDeaf1-VAE-10M`](https://huggingface.co/OpenDeaf/OpenDeaf1-VAE-10M) |
+| **`OpenDeaf1-VAE-10M`** | Part-Factorized 3D Motion VAE | 9.7M params · 55-Bone `rot6d` + ARKit-52 · `6.17 ms` decode | Research preview | [`OpenDeaf/OpenDeaf1-VAE-10M`](https://huggingface.co/OpenDeaf/OpenDeaf1-VAE-10M) |
 
 <sub>Source code is Apache-2.0. The v1 motion weights are a research preview with upstream dataset restrictions, including SignVerse-2M (CC BY-NC 4.0). See the [Data & Ethics Charter](https://opendeaf.ai/charter/) and individual model cards.</sub>
 
@@ -68,28 +68,28 @@ OpenDeaf decouples **semantic planning & verification** from **continuous 3D kin
                       │
                       ▼
   ┌──────────────────────────────────────────────────────────┐
-  │ 1. Clean-Room Document Ingestion & SourceLedger          │
-  │    • Span-grounded blocks, tables, PCPD PII indexing     │
+  │ 1. License-Audited Document Parser & Source Traceability          │
+  │    • Span-grounded blocks, tables, Hong Kong PDPO (Cap. 486)-aligned PII redaction     │
   │    • Rational HKSL numeral / currency / date compositor  │
   │    • 8-slot 3D spatial discourse locus tracker           │
   └──────────────────────────┬───────────────────────────────┘
                              │
                              ▼
   ┌──────────────────────────────────────────────────────────┐
-  │ 2. Two-Tier Semantic Planner + V1–V6 Verifier            │
+  │ 2. Two-Tier Semantic Planner + 6-Point Deterministic Verifier            │
   │    • Tier 0/1: Deterministic + OpenDeaf1-0.8B / 4B       │
   │    • Tier 2:   OpenDeaf1-35B-A3B-Pro (MoE)               │
   │    • Bidirectional Verifier (polarity, numerals, loci)   │
-  │    • Fail-closed High-Stakes Abstention Gate             │
+  │    • Human-in-the-Loop Escalation Gate             │
   └──────────────────────────┬───────────────────────────────┘
-                             │  ClausePlanV2 + 128D Discourse State
+                             │  Structured Sign Plan + 128D Discourse State
                              ▼
   ┌──────────────────────────────────────────────────────────┐
   │ 3. OpenSign V3 Continuous 3D Motion Engine               │
   │    • 4-Step Shortcut CFM DiT (32M, CFG-distilled)        │
-  │    • 6-Group Kinematic MotionVAE (10M, 30 Hz, 112D)      │
+  │    • Part-Factorized MotionVAE (10M, 30 Hz, 112D)      │
   │    • 55-Bone rot6d + 52 ARKit NMMs (opensign.vrm55.v1)   │
-  │    • Differentiable FK, SO(3) C¹ seams, 0.0 mm torso SDF │
+  │    • Differentiable FK, SO(3) C¹ seams, zero self-collision (0.0 mm) │
   └──────────────────────────┬───────────────────────────────┘
                              │  opendeaf.motion.v3 (.od3m / 800 B/frame)
                              ▼
@@ -106,11 +106,11 @@ OpenDeaf decouples **semantic planning & verification** from **continuous 3D kin
 
 | Path | Description |
 | :--- | :--- |
-| [`packages/doc_translator/`](packages/doc_translator/) | Clean-room Apache-2.0 document translator (`PDF`, `DOCX`, `HTML`, `Markdown`, `ASR`) -> `SourceLedger`, rational HKSL numeral/currency/date compositor, 8-slot spatial discourse loci, `TwoTierRouter`, and V1–V6 bidirectional verifier + fail-closed abstention gate. |
-| [`packages/pose/`](packages/pose/) | Canonical `opendeaf.motion.v3` binary wire codec (`.od3m`, 800 bytes/frame), `opensign.vrm55.v1` 55-bone rig contract, golden test vectors, and pose filters. |
+| [`packages/doc_translator/`](packages/doc_translator/) | License-audited Apache-2.0 document translator (`PDF`, `DOCX`, `HTML`, `Markdown`, `ASR`) -> `SourceLedger`, rational HKSL numeral/currency/date compositor, 8-slot spatial discourse loci, `TwoTierRouter`, and 6-point deterministic verifier + human-in-the-loop escalation. |
+| [`packages/pose/`](packages/pose/) | Canonical `opendeaf.motion.v3` compact binary motion format (`.od3m`, 800 bytes/frame), `opensign.vrm55.v1` 55-bone rig contract, golden test vectors, and pose filters. |
 | [`packages/safety-lexicon/`](packages/safety-lexicon/) | High-stakes safety lexicon and everyday-safe vocabulary manifests shared by the FastAPI bridge and iOS app. |
 | [`models/opensign-v3/`](models/opensign-v3/) | Differentiable 55-bone forward kinematics, SO(3) Lie operators & C¹ seam blending, physics/contact/ROM losses, continuous 6-group MotionVAE, duration-conditioned Chunk Flow Matching DiT, DiT-LoRA, and 4-step Shortcut CFM sampling. |
-| [`scripts/data_engine/`](scripts/data_engine/) | Clean-room Tier-A/B/C/D licensing firewall (`LicenseFirewall`), HKSAR civic open-data harvester (`info.gov.hk`, `data.gov.hk`, LegCo Hansard), Cantonese rescue Re-LID + CJK MinHash deduplication, counterfactual negation/scope/passive/numeral generator, Sze (2022) HKSL NMM motion augmentation, and 3D pose QC gate. |
+| [`scripts/data_engine/`](scripts/data_engine/) | License-audited Tier-A/B/C/D data firewall (`LicenseFirewall`), HKSAR civic open-data harvester (`info.gov.hk`, `data.gov.hk`, LegCo Hansard), Cantonese rescue Re-LID + CJK MinHash deduplication, counterfactual negation/scope/passive/numeral generator, Sze (2022) HKSL NMM motion augmentation, and 3D pose QC gate. |
 | [`scripts/`](scripts/) | Standalone release & training utilities: Shortcut CFM distiller (`distill_shortcut_cfm.py`), Swift FP16 lexicon exporter (`export_swift_lexicon_bank.py`), 6-way Cantonese status prelabeler (`pillar_a_status_prelabel.py`), and SHA-256 Hugging Face release stager (`stage_hf_release.py`). |
 | [`services/bridge/`](services/bridge/) | Optional local/on-premise FastAPI bridge serving `/api/v3/doc/*`, `/api/v3/motion/*`, and optional `OpenDeaf1-35B-A3B-Pro` vLLM status scoring (`pro35_server.py`). |
 | [`apps/ios/`](apps/ios/) | Native SwiftUI + RealityKit + CoreML iOS application with offline 0.8B bundle support, VRM 0.x/1.0 3D avatar stage, personal sign bank, document translator sheet, and optional LAN bridge client. |
@@ -153,7 +153,7 @@ result = router.translate(doc)
 print(result.verification.passed, len(result.plan.clauses), len(result.ledger.quantities))
 ```
 
-### 2. Clean-Room Data Engine (`scripts/data_engine`)
+### 2. License-Audited Data Engine (`scripts/data_engine`)
 
 ```sh
 PYTHONPATH=.:packages/pose/python:models/opensign-v3 \
@@ -192,7 +192,7 @@ See [`apps/ios/README.md`](apps/ios/README.md) for instructions on adding a VRM 
 
 ## Data Provenance & Ethics Charter
 
-OpenDeaf enforces a fail-closed, four-tier clean-room licensing firewall in code ([`scripts/data_engine/license_guard.py`](scripts/data_engine/license_guard.py)):
+OpenDeaf enforces a strict four-tier license-audited firewall in code ([`scripts/data_engine/license_guard.py`](scripts/data_engine/license_guard.py)):
 
 - **Tier A (`OPEN_WEIGHTS_COMMERCIAL`)**: Permissive open data (`CC0`, `CC-BY`, `MIT`, `Apache-2.0`, HKSAR Open Data Terms) with commercial-safe 3D rigs (`opensign.vrm55.v1`, Meta MHR, NAVER Anny, VRM 1.0).
 - **Tier B (`OPEN_WEIGHTS_SHAREALIKE`)**: Share-alike open corpora (`CC-BY-SA`), excluded from Apache-2.0 commercial builds.
