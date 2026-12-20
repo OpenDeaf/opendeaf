@@ -1,0 +1,34 @@
+[
+  {
+    "assetSHA256": "f4c60efc02b0bd094f077b330ca77ea6f6f5c5d7b1e128749dbcad0cabe916a4",
+    "jawDriverMode": "articulated_55",
+    "destinationJawGainRad": 0.25,
+    "calibrationVersion": "openDeaf-rig-v2.0",
+    "tongueOut": true,
+    "eyeLookMorphsAreResidual": true
+  },
+  {
+    "assetSHA256": "d17b9bb03453e2727ae97d8d4ce01b20a33436eac7af3cc28a8c18ae1b216a71",
+    "jawDriverMode": "articulated_55",
+    "destinationJawGainRad": 0.25,
+    "calibrationVersion": "openDeaf-rig-v2.0",
+    "tongueOut": true,
+    "eyeLookMorphsAreResidual": true
+  },
+  {
+    "assetSHA256": "9659036accf57226d87f4d6e16e93387d84fe3962944841b04ec817b96df6fa5",
+    "jawDriverMode": "articulated_55",
+    "destinationJawGainRad": 0.25,
+    "calibrationVersion": "openDeaf-valid-1.0",
+    "tongueOut": true,
+    "eyeLookMorphsAreResidual": true
+  },
+  {
+    "assetSHA256": "92a766d599c2dd667de465496da5655452c271878b0f32ac3dbf4d991402a07d",
+    "jawDriverMode": "articulated_55",
+    "destinationJawGainRad": 0.25,
+    "calibrationVersion": "openDeaf-valid-1.0",
+    "tongueOut": true,
+    "eyeLookMorphsAreResidual": true
+  }
+]

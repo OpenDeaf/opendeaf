@@ -2,11 +2,134 @@ import Combine
 import CryptoKit
 import RealityKit
 import SwiftUI
+import UIKit
 import VRMKit
 import VRMRealityKit
 import simd
 
+enum SignerAvatar: String, CaseIterable, Identifiable {
+  case sam, amy
+
+  static let defaultsKey = "opendeaf_signer_avatar"
+  var id: String { rawValue }
+  var shortName: String { rawValue.capitalized }
+  var displayName: String {
+    switch self {
+    case .sam: "Sam"
+    case .amy: "Amy"
+    }
+  }
+  var resourceName: String { "OpenDeaf_\(shortName)" }
+  var next: Self {
+    let cases = Self.allCases
+    guard let index = cases.firstIndex(of: self) else { return .sam }
+    return cases[(index + 1) % cases.count]
+  }
+  var modelURL: URL? {
+    Bundle.main.url(forResource: resourceName, withExtension: "vrm")
+      ?? Bundle.main.url(forResource: "OpenDeafHuman", withExtension: "vrm")
+  }
+}
+
+/// The renderer owns the frame clock. Only the rounded readout needs SwiftUI updates.
+@MainActor @Observable
+public final class SignerOrbit {
+  struct Readout: Equatable {
+    var degrees = 0
+    var pitch = 0
+    var zoomPercent = 100
+    var showsReset = false
+
+    var detail: String {
+      if abs(degrees) > 6 { return String(format: "%+d°", degrees) }
+      if zoomPercent != 100 { return String(format: "%.2f×", Double(zoomPercent) / 100) }
+      return String(format: "%+d°", pitch == 0 ? degrees : pitch)
+    }
+  }
+
+  private(set) var readout = Readout()
+  // Yaw and pitch in degrees, then magnification.
+  @ObservationIgnored private(set) var pose: SIMD3<Float>
+  @ObservationIgnored private var target: SIMD3<Float>
+  @ObservationIgnored private var velocity = SIMD3<Float>.zero
+
+  init(yaw: Float = 0) {
+    pose = Self.limited([yaw, 0, 1])
+    target = pose
+    updateReadout()
+  }
+
+  private static func limited(_ value: SIMD3<Float>) -> SIMD3<Float> {
+    simd_clamp(value, [-85, -16, 0.82], [85, 20, 1.45])
+  }
+
+  func present(yaw: Float = 0) {
+    target = Self.limited([yaw, 0, 1])
+    velocity = .zero
+  }
+
+  func togglePreset() {
+    present(yaw: abs(target.x) < 1 ? 45 : 0)
+  }
+
+  func drag(yaw: Float = 0, pitch: Float = 0, scale: Float = 1) {
+    pose = Self.limited([pose.x + yaw, pose.y + pitch, pose.z * scale])
+    target = pose
+    velocity = .zero
+    updateReadout()
+  }
+
+  func release(yaw: Float = 0, pitch: Float = 0, zoom: Float = 0) {
+    // Limit the distance a fast flick can carry the camera beyond the finger.
+    let travel = simd_clamp(SIMD3(yaw, pitch, zoom) / 18, [-18, -5, -0.09], [18, 5, 0.09])
+    target = Self.limited(pose + travel)
+    velocity = (target - pose) * 18
+  }
+
+  func advance(dt: TimeInterval) {
+    guard dt > 0, pose != target || velocity != .zero else { return }
+    // Closed-form critically damped spring, independent of display refresh rate.
+    let t = Float(dt)
+    let decay = exp(-18 * t)
+    let offset = pose - target
+    let tangent = velocity + 18 * offset
+    pose = Self.limited(target + (offset + t * tangent) * decay)
+    velocity = (velocity - 18 * t * tangent) * decay
+    if simd_length_squared(pose - target) < 1e-7 {
+      pose = target
+      velocity = .zero
+    }
+    updateReadout()
+  }
+
+  private func updateReadout() {
+    let value = Readout(
+      degrees: Int(pose.x.rounded()), pitch: Int(pose.y.rounded()), zoomPercent: Int((pose.z * 100).rounded()),
+      showsReset: abs(pose.x) > 6 || abs(pose.y) > 5 || abs(pose.z - 1) >= 0.005)
+    if readout != value { readout = value }
+  }
+}
+
 struct RigCapabilityManifest: Decodable {
+  static let wireBones: [HumanoidBone] = [
+    .hips, .spine, .chest, .upperChest, .neck, .head,
+    .leftShoulder, .leftUpperArm, .leftLowerArm, .leftHand,
+    .rightShoulder, .rightUpperArm, .rightLowerArm, .rightHand,
+    .leftUpperLeg, .leftLowerLeg, .leftFoot, .leftToes,
+    .rightUpperLeg, .rightLowerLeg, .rightFoot, .rightToes,
+    .leftEye, .rightEye, .jaw,
+    .leftThumbMetacarpal, .leftThumbProximal, .leftThumbDistal,
+    .leftIndexProximal, .leftIndexIntermediate, .leftIndexDistal,
+    .leftMiddleProximal, .leftMiddleIntermediate, .leftMiddleDistal,
+    .leftRingProximal, .leftRingIntermediate, .leftRingDistal,
+    .leftLittleProximal, .leftLittleIntermediate, .leftLittleDistal,
+    .rightThumbMetacarpal, .rightThumbProximal, .rightThumbDistal,
+    .rightIndexProximal, .rightIndexIntermediate, .rightIndexDistal,
+    .rightMiddleProximal, .rightMiddleIntermediate, .rightMiddleDistal,
+    .rightRingProximal, .rightRingIntermediate, .rightRingDistal,
+    .rightLittleProximal, .rightLittleIntermediate, .rightLittleDistal,
+  ]
+
   enum JawDriverMode: String, Decodable {
     case legacyWeldedTeeth = "legacy_54_welded_teeth"
     case morphTeethSynced = "morph_54_teeth_synced"
@@ -21,11 +144,13 @@ struct RigCapabilityManifest: Decodable {
   let eyeLookMorphsAreResidual: Bool?
   let pinchCalibrations: [MotionWireV3.PinchCalibration]?
 
-  static let rigV2 = Self(
-    assetSHA256: "4fea45ab475cf2406e0f89452c6cfe1a6a72c0c656d00a409bff3fcba758ef73",
-    jawDriverMode: .articulated, destinationJawGainRad: 0.25,
-    calibrationVersion: "openDeaf-rig-v2.0", tongueOut: true,
-    eyeLookMorphsAreResidual: true, pinchCalibrations: nil)
+  private static func articulated(_ digest: String) -> Self {
+    Self(assetSHA256: digest, jawDriverMode: .articulated, destinationJawGainRad: 0.25,
+         calibrationVersion: "openDeaf-rig-v2.0", tongueOut: true,
+         eyeLookMorphsAreResidual: true, pinchCalibrations: nil)
+  }
+
+  static let rigV2 = articulated("4fea45ab475cf2406e0f89452c6cfe1a6a72c0c656d00a409bff3fcba758ef73")
 
   static let bundled = Self(
     assetSHA256: "c78e995bff78e573c4b7677d893afa8d2b69138257541e72dd8f431e2d541448",
@@ -33,8 +158,16 @@ struct RigCapabilityManifest: Decodable {
     calibrationVersion: "legacy_valid_v1", tongueOut: false,
     eyeLookMorphsAreResidual: false, pinchCalibrations: nil)
 
+  // Keep the two optional signer digests available when the optional JSON registry
+  // isn't copied into the application. Future rigs can use the registry directly.
+  static let builtIn = [
+    rigV2, bundled,
+    articulated("9659036accf57226d87f4d6e16e93387d84fe3962944841b04ec817b96df6fa5"),
+    articulated("92a766d599c2dd667de465496da5655452c271878b0f32ac3dbf4d991402a07d"),
+  ]
+
   static func verified(digest: String, boundCount: Int, hasJaw: Bool,
-                       manifests: [Self] = [rigV2, bundled]) -> Self? {
+                       manifests: [Self] = builtIn) -> Self? {
     guard let manifest = manifests.first(where: { $0.assetSHA256 == digest }),
           manifest.destinationJawGainRad.isFinite, manifest.destinationJawGainRad > 0
     else { return nil }
@@ -170,11 +303,80 @@ public enum StudioMicroMotion {
   }
 }
 
+/// RealityKit is the only writer of clip time. A UI progress sample is never a seek command.
+struct StagePlaybackClock {
+  private(set) var token: UUID?
+  private(set) var time: TimeInterval = 0
+  private(set) var isOccluded = false
+  private(set) var completed = false
+  private(set) var restTime: TimeInterval = 0
+  private var firstTick = true
+
+  @discardableResult
+  mutating func bind(_ token: UUID?) -> Bool {
+    guard self.token != token else { return false }
+    self.token = token
+    time = 0
+    restTime = 0
+    completed = false
+    firstTick = true
+    return true
+  }
+
+  mutating func setOccluded(_ hidden: Bool) {
+    if hidden != isOccluded { firstTick = true }
+    isOccluded = hidden
+  }
+
+  /// Discard suspended time, display frame zero, and hold incomplete streams at their last valid frame.
+  mutating func advance(dt: TimeInterval, speed: Double, duration: Double, playing: Bool,
+                        final: Bool = true, frameInterval: Double = 0, loop: Bool = false) {
+    guard !isOccluded, duration > 0 else { return }
+    let delta = dt.isFinite ? min(1.0 / 20, max(0, dt)) : 0
+    if completed { restTime += delta; return }
+    guard playing else { firstTick = true; return }
+    if firstTick { firstTick = false; return }
+    let next = time + delta * speed
+    if !final {
+      time = min(next, max(0, duration - frameInterval))
+    } else if loop {
+      time = next.truncatingRemainder(dividingBy: duration)
+    } else {
+      time = min(next, duration)
+      completed = time >= duration
+    }
+  }
+
+  var relaxation: Double {
+    let u = min(1, restTime / 0.24)
+    return u * u * (3 - 2 * u)
+  }
+}
+
+/// A host can provide a local signer with its own trusted calibration.
+struct StageRig {
+  let url: URL
+  let manifest: RigCapabilityManifest
+}
+
+private struct StageRigKey: EnvironmentKey {
+  static let defaultValue: StageRig? = nil
+}
+
+extension EnvironmentValues {
+  var stageRig: StageRig? {
+    get { self[StageRigKey.self] }
+    set { self[StageRigKey.self] = newValue }
+  }
+}
+
 /// RealityKit stage for canonical pose clips and revision-tagged v3 playback.
 @available(iOS 18.0, *)
 public struct VRMAvatarStageView: View {
   let clip: CanonicalClip?
   let motion: MotionPlayback?
+  let playbackToken: UUID?
+  let isStageOccluded: Bool
   let onReady: @MainActor (UUID) -> Void
   let onFinish: @MainActor (UUID, PlaybackFinishReason) -> Void
   let speed: PlaybackSpeed
@@ -186,25 +388,34 @@ public struct VRMAvatarStageView: View {
   @Binding var isPlaying: Bool
   @Binding var progress: Double
 
-  @StateObject private var controller = VRMStageController()
+  @AppStorage(SignerAvatar.defaultsKey) private var selectedAvatar: SignerAvatar = .sam
+  @Environment(\.odLang) private var language
+  @Environment(\.stageRig) private var stageRig
+  @StateObject private var controller: VRMStageController
   @Environment(\.odTheme) private var theme
 
   public init(
     clip: CanonicalClip?,
     motion: MotionPlayback? = nil,
+    playbackToken: UUID? = nil,
+    isStageOccluded: Bool = false,
     isPlaying: Binding<Bool>,
     speed: PlaybackSpeed,
     progress: Binding<Double>,
     isLightSurface: Bool = false,
     customVrmURL: URL? = nil,
     cameraYawDegrees: Float = 0,
+    orbit: SignerOrbit? = nil,
     loopMotionV3: Bool = true,
     exportBridge: SignStageExportBridge? = nil,
     onReady: @escaping @MainActor (UUID) -> Void = { _ in },
     onFinish: @escaping @MainActor (UUID, PlaybackFinishReason) -> Void = { _, _ in }
   ) {
+    _controller = StateObject(wrappedValue: VRMStageController(orbit: orbit, yaw: cameraYawDegrees))
     self.clip = clip
     self.motion = motion
+    self.playbackToken = motion?.generation ?? playbackToken
+    self.isStageOccluded = isStageOccluded
     self.onReady = onReady
     self.onFinish = onFinish
     self._isPlaying = isPlaying
@@ -224,14 +435,14 @@ public struct VRMAvatarStageView: View {
           Image(systemName: "person.crop.circle.badge.exclamationmark")
             .font(.system(size: 36))
             .foregroundStyle(theme.textSecondary)
-          Text("Unable to load 3D Human VRM")
+          Text(L10n(language).t("未能載入手語員", "无法加载手语员", "Couldn’t load signer"))
             .font(OpenDeafType.monoSmall)
             .foregroundStyle(theme.textSecondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         #if os(iOS)
-        VRMRealityCanvasView(controller: controller) {
+        VRMRealityCanvasView(controller: controller, isStageOccluded: isStageOccluded) {
           syncControllerInput()
         }
         #else
@@ -248,7 +459,7 @@ public struct VRMAvatarStageView: View {
         VStack(spacing: 10) {
           ProgressView()
             .tint(theme.neural)
-          Text("Loading digital signer…")
+          Text(L10n(language).t("載入手語員中…", "正在加载手语员…", "Loading signer…"))
             .font(OpenDeafType.monoSmall)
             .foregroundStyle(theme.textSecondary)
         }
@@ -257,17 +468,22 @@ public struct VRMAvatarStageView: View {
         .background(.ultraThinMaterial, in: Capsule())
       }
     }
-    .task(id: customVrmURL?.path ?? "bundled-default") {
+    .task(id: stageRig?.manifest.assetSHA256 ?? customVrmURL?.absoluteString ?? selectedAvatar.rawValue) {
       syncControllerInput()
-      await controller.loadAvatar(customURL: customVrmURL)
+      await controller.loadAvatar(customURL: customVrmURL, avatar: selectedAvatar, stageRig: stageRig)
     }
     .onChange(of: clip?.id) { _, _ in syncControllerInput() }
     .onChange(of: motion) { _, _ in syncControllerInput() }
     .onChange(of: speed) { _, _ in syncControllerInput() }
-    .onChange(of: cameraYawDegrees) { _, _ in syncControllerInput() }
+    .onChange(of: cameraYawDegrees) { _, yaw in controller.orbit.present(yaw: yaw) }
     .onChange(of: isLightSurface) { _, _ in syncControllerInput() }
     .onChange(of: isPlaying) { _, _ in syncControllerInput() }
-    .onChange(of: progress) { _, _ in syncControllerInput() }
+    .onChange(of: playbackToken) { _, _ in syncControllerInput() }
+    .task(id: controller.loadFailed ? playbackToken : nil) {
+      if controller.loadFailed, let playbackToken {
+        onFinish(playbackToken, .vrmFailure)
+      }
+    }
   }
 
   static func averageSmile(left: Float?, right: Float?) -> Float {
@@ -279,9 +495,9 @@ public struct VRMAvatarStageView: View {
       exportBridge.handler = controller
     }
     controller.syncInput(
-      clip: clip, motion: motion, speed: speed,
+      clip: clip, motion: motion, playbackToken: playbackToken, speed: speed,
       isLightSurface: isLightSurface,
-      cameraYawDegrees: cameraYawDegrees, loopMotionV3: loopMotionV3,
+      loopMotionV3: loopMotionV3,
       isPlaying: $isPlaying, progress: $progress, onReady: onReady, onFinish: onFinish)
   }
 }
@@ -290,10 +506,87 @@ public struct VRMAvatarStageView: View {
 @available(iOS 18.0, *)
 private struct VRMRealityCanvasView: UIViewRepresentable {
   let controller: VRMStageController
+  let isStageOccluded: Bool
   let onUpdate: () -> Void
 
-  final class Coordinator {
+  @MainActor
+  final class Coordinator: NSObject {
     weak var controller: VRMStageController?
+    var canvas: ARView?
+    var still: UIView?
+
+    // A non-AR view has no AR session to pause. Keep the loaded rig but take
+    // its Metal surface out of the window and unsubscribe from scene updates.
+    func setOccluded(_ hidden: Bool, in host: UIView) {
+      guard let canvas, hidden == (canvas.superview != nil) else { return }
+      if hidden {
+        controller?.suspendScene()
+        if let snapshot = canvas.snapshotView(afterScreenUpdates: false) {
+          snapshot.frame = host.bounds
+          snapshot.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+          host.addSubview(snapshot)
+          still = snapshot
+        }
+        canvas.removeFromSuperview()
+      } else {
+        canvas.frame = host.bounds
+        host.addSubview(canvas)
+        controller?.installScene(into: canvas)
+        still?.removeFromSuperview()
+        still = nil
+      }
+    }
+
+    private var previousTranslation = CGPoint.zero
+    private var previousScale: CGFloat = 1
+
+    func installGestures(on view: ARView) {
+      let pan = UIPanGestureRecognizer(target: self, action: #selector(panStage))
+      pan.maximumNumberOfTouches = 1
+      let pinch = UIPinchGestureRecognizer(target: self, action: #selector(zoomStage))
+      let reset = UITapGestureRecognizer(target: self, action: #selector(resetStage))
+      reset.numberOfTapsRequired = 2
+      view.addGestureRecognizer(pan)
+      view.addGestureRecognizer(pinch)
+      view.addGestureRecognizer(reset)
+    }
+
+    @objc private func panStage(_ gesture: UIPanGestureRecognizer) {
+      guard let orbit = controller?.orbit, let view = gesture.view else { return }
+      let horizontal = -150 / max(1, view.bounds.width)
+      let vertical = 55 / max(1, view.bounds.height)
+      switch gesture.state {
+      case .began, .changed:
+        // Keep UIKit's velocity history intact for the release.
+        if gesture.state == .began { previousTranslation = .zero }
+        let current = gesture.translation(in: view)
+        orbit.drag(yaw: Float((current.x - previousTranslation.x) * horizontal),
+                   pitch: Float((current.y - previousTranslation.y) * vertical))
+        previousTranslation = current
+      case .ended:
+        let speed = gesture.velocity(in: view)
+        orbit.release(yaw: Float(speed.x * horizontal), pitch: Float(speed.y * vertical))
+      default: break
+      }
+    }
+
+    @objc private func zoomStage(_ gesture: UIPinchGestureRecognizer) {
+      guard let orbit = controller?.orbit else { return }
+      switch gesture.state {
+      case .began, .changed:
+        if gesture.state == .began { previousScale = 1 }
+        let current = max(0.001, gesture.scale)
+        orbit.drag(scale: Float(current / previousScale))
+        previousScale = current
+      case .ended:
+        orbit.release(zoom: Float(gesture.velocity / previousScale) * orbit.pose.z)
+      default: break
+      }
+    }
+
+    @objc private func resetStage() {
+      controller?.orbit.present()
+    }
   }
 
   func makeCoordinator() -> Coordinator {
@@ -302,25 +595,31 @@ private struct VRMRealityCanvasView: UIViewRepresentable {
     return coordinator
   }
 
-  func makeUIView(context: Context) -> ARView {
+  func makeUIView(context: Context) -> UIView {
+    let host = UIView()
     let view = ARView(frame: .zero, cameraMode: .nonAR, automaticallyConfigureSession: false)
     view.isOpaque = false
     view.backgroundColor = .clear
     view.environment.background = .color(.clear)
     view.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain]
     context.coordinator.controller = controller
-    controller.installScene(into: view)
+    if controller.isInteractive { context.coordinator.installGestures(on: view) }
+    view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    context.coordinator.canvas = view
+    context.coordinator.setOccluded(isStageOccluded, in: host)
     onUpdate()
-    return view
+    return host
   }
 
-  func updateUIView(_ uiView: ARView, context: Context) {
+  func updateUIView(_ uiView: UIView, context: Context) {
     context.coordinator.controller = controller
+    context.coordinator.setOccluded(isStageOccluded, in: uiView)
     onUpdate()
   }
 
-  static func dismantleUIView(_ uiView: ARView, coordinator: Coordinator) {
-    coordinator.controller?.uninstallScene(from: uiView)
+  static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+    if let canvas = coordinator.canvas { coordinator.controller?.uninstallScene(from: canvas) }
+    coordinator.canvas = nil
   }
 }
 #endif
@@ -358,6 +657,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   private var onReady: @MainActor (UUID) -> Void = { _ in }
   private var onFinish: @MainActor (UUID, PlaybackFinishReason) -> Void = { _, _ in }
   private var requestedLoadID: UUID?
+  private var installedBundleURL: URL?
   private var installedManifest: RigCapabilityManifest?
   private var ownedExpressions = Set<ExpressionKey>()
   private var stageOwnsEyeOrientation = false
@@ -368,9 +668,10 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   private var poseWindow: (firstIndex: Int, first: MotionWireV3.Frame, lastIndex: Int, last: MotionWireV3.Frame)?
   private var rootSupport: [Bool] = [false, false, false]
   private var speed: PlaybackSpeed = .normal
-  private var cameraYawDegrees: Float = 0
-  private var currentCameraYawDegrees: Float = 0
-  private var appliedCameraYawDegrees: Float = .nan
+  let orbit: SignerOrbit
+  let isInteractive: Bool
+  private var appliedPose: SIMD3<Float>?
+  private let lightRig = Entity()
   private var loopMotionV3 = true
   private var isPlayingBinding: Binding<Bool>?
   private var progressBinding: Binding<Double>?
@@ -378,10 +679,11 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   private var elapsed: TimeInterval = 0
   private var idleBreathBlend: Float = 0
   private var activeDriver: DriverMode = .v1
-  private var v3PlaybackTime: TimeInterval = 0
-  private var v3LastSyncedProgress: Double = -1
-  private var v3LastProgressSyncTime: TimeInterval = 0
+  private var clock = StagePlaybackClock()
   private var v3RootRef: SIMD3<Float>?
+  private var transitionFromRotations = [Int: simd_quatf]()
+  private var transitionElapsed: TimeInterval = 0
+  private let transitionDuration: TimeInterval = 0.18
   private var lastRenderedProgress: Double = -1
   private var lastRenderedClipID: String?
   private let cameraRadius: Float = 4.28
@@ -390,24 +692,6 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
 
   private enum DriverMode { case v1, v3 }
 
-  private static let vrm55HumanoidBone: [HumanoidBone] = [
-    .hips, .spine, .chest, .upperChest, .neck, .head,
-    .leftShoulder, .leftUpperArm, .leftLowerArm, .leftHand,
-    .rightShoulder, .rightUpperArm, .rightLowerArm, .rightHand,
-    .leftUpperLeg, .leftLowerLeg, .leftFoot, .leftToes,
-    .rightUpperLeg, .rightLowerLeg, .rightFoot, .rightToes,
-    .leftEye, .rightEye, .jaw,
-    .leftThumbMetacarpal, .leftThumbProximal, .leftThumbDistal,
-    .leftIndexProximal, .leftIndexIntermediate, .leftIndexDistal,
-    .leftMiddleProximal, .leftMiddleIntermediate, .leftMiddleDistal,
-    .leftRingProximal, .leftRingIntermediate, .leftRingDistal,
-    .leftLittleProximal, .leftLittleIntermediate, .leftLittleDistal,
-    .rightThumbMetacarpal, .rightThumbProximal, .rightThumbDistal,
-    .rightIndexProximal, .rightIndexIntermediate, .rightIndexDistal,
-    .rightMiddleProximal, .rightMiddleIntermediate, .rightMiddleDistal,
-    .rightRingProximal, .rightRingIntermediate, .rightRingDistal,
-    .rightLittleProximal, .rightLittleIntermediate, .rightLittleDistal,
-  ]
 
   private struct BoneRest {
     let entity: Entity
@@ -457,7 +741,9 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     let hipsRootScale: Float
   }
 
-  init() {
+  init(orbit: SignerOrbit?, yaw: Float) {
+    self.orbit = orbit ?? SignerOrbit(yaw: yaw)
+    isInteractive = orbit != nil
     stageAnchor.addChild(avatarRoot)
     worldAnchor.addChild(stageAnchor)
   }
@@ -469,7 +755,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       camera.camera.fieldOfViewInDegrees = 35.5
       cameraEntity = camera
       stageAnchor.addChild(camera)
-      currentCameraYawDegrees = cameraYawDegrees
+      stageAnchor.addChild(lightRig)
       updateCameraTransform(force: true)
 
       // Studio 3-point + counter-rim + subtle eye catchlight rig calibrated for Deaf sign legibility.
@@ -488,7 +774,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       appliedLightSurface = nil
 
       for light in [key, fill, rim, counterRim, catchlight] {
-        stageAnchor.addChild(light)
+        lightRig.addChild(light)
       }
       applyStudioLighting(isLight: isLightSurface, force: true)
     }
@@ -512,32 +798,32 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     if let key = keyLightEntity {
       key.light.color = uiColor(profile.keyColor)
       key.light.intensity = profile.keyIntensity
-      key.look(at: cameraTarget, from: profile.keyDirection, relativeTo: nil)
+      key.look(at: cameraTarget, from: profile.keyDirection, relativeTo: lightRig)
     }
     if let fill = fillLightEntity {
       fill.light.color = uiColor(profile.fillColor)
       fill.light.intensity = profile.fillIntensity
-      fill.look(at: cameraTarget, from: profile.fillPosition, relativeTo: nil)
+      fill.look(at: cameraTarget, from: profile.fillPosition, relativeTo: lightRig)
     }
     if let rim = rimLightEntity {
       rim.light.color = uiColor(profile.rimColor)
       rim.light.intensity = profile.rimIntensity
-      rim.look(at: cameraTarget, from: profile.rimPosition, relativeTo: nil)
+      rim.look(at: cameraTarget, from: profile.rimPosition, relativeTo: lightRig)
     }
     if let counterRim = counterRimLightEntity {
       counterRim.light.color = uiColor(profile.counterRimColor)
       counterRim.light.intensity = profile.counterRimIntensity
-      counterRim.look(at: cameraTarget, from: profile.counterRimPosition, relativeTo: nil)
+      counterRim.look(at: cameraTarget, from: profile.counterRimPosition, relativeTo: lightRig)
     }
     if let catchlight = catchlightEntity {
       catchlight.light.color = uiColor(profile.catchlightColor)
       catchlight.light.intensity = profile.catchlightIntensity
-      catchlight.look(at: cameraTarget, from: profile.catchlightPosition, relativeTo: nil)
+      catchlight.look(at: cameraTarget, from: profile.catchlightPosition, relativeTo: lightRig)
     }
 
     if let entity = vrmEntity {
       entity.setMToonLighting(
-        direction: simd_normalize(profile.keyDirection),
+        direction: lightRig.orientation.act(profile.keyDirection),
         color: profile.keyColor,
         ambient: profile.mtoonAmbient
       )
@@ -594,7 +880,14 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   }
 
   #if os(iOS)
+  func suspendScene() {
+    clock.setOccluded(true)
+    updateSub?.cancel()
+    updateSub = nil
+  }
+
   func installScene(into arView: ARView) {
+    clock.setOccluded(false)
     self.arView = arView
     ensureCameraAndLights()
     if worldAnchor.scene !== arView.scene {
@@ -643,6 +936,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     contentUpdateSub = nil
     worldAnchor.removeFromParent()
     // Keep the installed rig in the controller so a transient view removal can reuse it.
+    for light in Array(lightRig.children) { light.removeFromParent() }
     cameraEntity = nil
     keyLightEntity = nil
     fillLightEntity = nil
@@ -656,7 +950,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   // MARK: - SignStageExportHandler (GIF & WhatsApp MP4 Capture)
 
   var canExportCurrentSign: Bool {
-    guard !isLoading, vrmEntity != nil, arView != nil else { return false }
+    guard !isLoading, requestedLoadID == nil, vrmEntity != nil, arView != nil else { return false }
     return currentSignDurationSeconds > 0
   }
 
@@ -704,7 +998,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     onProgress: @MainActor @escaping (Double) -> Void
   ) async throws -> SignExportResult {
     #if os(iOS)
-    guard !isLoading, vrmEntity != nil, let arView else {
+    guard !isLoading, requestedLoadID == nil, vrmEntity != nil, let arView else {
       throw SignExportError.stageUnavailable
     }
     let sourceDuration = currentSignDurationSeconds
@@ -722,10 +1016,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     let outputURL = SignMediaExporter.makeExportURL(caption: options.caption, format: options.format)
 
     // Snapshot live state and pause normal stepping during deterministic frame-by-frame capture.
-    let savedPlaying = isPlayingBinding?.wrappedValue ?? false
-    let savedV3Time = v3PlaybackTime
     let savedElapsed = elapsed
-    let savedProgress = progressBinding?.wrappedValue ?? 0
     isExportCapturing = true
     arView.environment.background = .color(
       SignExportCompositor.stageBackgroundColor(isLightSurface: options.isLightSurface)
@@ -734,10 +1025,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
 
     defer {
       arView.environment.background = .color(.clear)
-      v3PlaybackTime = savedV3Time
       elapsed = savedElapsed
-      progressBinding?.wrappedValue = savedProgress
-      isPlayingBinding?.wrappedValue = savedPlaying
       resetForearms()
       isExportCapturing = false
       stepFrame(dt: 0)
@@ -843,33 +1131,36 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
 
   private func updateCameraTransform(force: Bool = false, dt: TimeInterval = 0) {
     guard let cameraEntity else { return }
-    if force || isExportCapturing || dt <= 0 {
-      currentCameraYawDegrees = cameraYawDegrees
-    } else {
-      let alpha = Float(1.0 - exp(-10.0 * min(0.1, max(0, dt))))
-      currentCameraYawDegrees += (cameraYawDegrees - currentCameraYawDegrees) * alpha
-      if abs(cameraYawDegrees - currentCameraYawDegrees) < 0.05 {
-        currentCameraYawDegrees = cameraYawDegrees
-      }
+    orbit.advance(dt: dt)
+    let pose = orbit.pose
+    guard force || appliedPose != pose else { return }
+    let yawChanged = force || appliedPose?.x != pose.x
+    appliedPose = pose
+    let radians = pose.x * .pi / 180
+    let yaw = simd_quatf(angle: radians, axis: [0, 1, 0])
+    let pitch = pose.y * .pi / 180
+    // The hands span the most screen width at three-quarter angles. Ease out
+    // slightly there and track the signing space ahead of the chest at profile.
+    let spread = sin(2 * radians)
+    let radius = cameraRadius * (1 + 0.18 * spread * spread) / pose.z
+    let focus = cameraTarget + yaw.act([-0.66 * sin(radians), -0.45 * max(0, pose.z - 1), 0])
+    activeCameraPosition = focus + yaw.act([0, radius * sin(pitch) + 0.04, radius * cos(pitch)])
+    cameraEntity.look(at: focus, from: activeCameraPosition, relativeTo: stageAnchor)
+
+    // Keep the key, fill and edge lights camera-relative at both profiles.
+    if yawChanged {
+      lightRig.orientation = yaw
+      let profile = StudioLightingProfile.profile(isLightSurface: isLightSurface)
+      vrmEntity?.setMToonLightDirection(yaw.act(profile.keyDirection))
     }
-    guard force || abs(appliedCameraYawDegrees - currentCameraYawDegrees) > 1e-3 else { return }
-    appliedCameraYawDegrees = currentCameraYawDegrees
-    let rad = currentCameraYawDegrees * .pi / 180
-    let pos = SIMD3<Float>(
-      sin(rad) * cameraRadius,
-      cameraTarget.y + 0.04,
-      cos(rad) * cameraRadius
-    )
-    activeCameraPosition = pos
-    cameraEntity.look(at: cameraTarget, from: pos, relativeTo: nil)
   }
 
   func syncInput(
     clip: CanonicalClip?,
     motion: MotionPlayback?,
+    playbackToken: UUID?,
     speed: PlaybackSpeed,
     isLightSurface: Bool,
-    cameraYawDegrees: Float,
     loopMotionV3: Bool,
     isPlaying: Binding<Bool>,
     progress: Binding<Double>,
@@ -879,72 +1170,90 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     self.clip = clip
     self.speed = speed
     self.isLightSurface = isLightSurface
-    self.cameraYawDegrees = cameraYawDegrees
     self.loopMotionV3 = loopMotionV3
     self.isPlayingBinding = isPlaying
     self.progressBinding = progress
     applyStudioLighting(isLight: isLightSurface)
-    if isExportCapturing {
-      updateCameraTransform(force: true)
-    }
 
     self.onReady = onReady
     self.onFinish = onFinish
-    let boundProgress = min(1, max(0, progress.wrappedValue))
-    let duration = Double(motion?.frameCount ?? 0) / Double(MotionWireV3.fps)
-    if motion?.generation != self.motion?.generation {
+    if clock.bind(playbackToken) {
       readyGeneration = nil
       finishedGeneration = nil
-      v3PlaybackTime = boundProgress * duration
-      v3LastSyncedProgress = boundProgress
-      resetV3BonesToBind()
+      v3RootRef = nil
+      // Smoothly crossfade from the avatar's current live pose into the incoming 3D sign clip
+      // instead of resetting bones to T-pose (zero jarring flash during chained playback).
+      if motion != nil, let v3Rig, !isExportCapturing, !UIAccessibility.isReduceMotionEnabled {
+        var snapshot = [Int: simd_quatf]()
+        snapshot.reserveCapacity(v3Rig.bound.count)
+        for bone in v3Rig.bound where bone.wireIndex != 22 && bone.wireIndex != 23 {
+          snapshot[bone.wireIndex] = bone.entity.transform.rotation
+        }
+        transitionFromRotations = snapshot
+        transitionElapsed = 0
+      } else {
+        transitionFromRotations.removeAll(keepingCapacity: true)
+        transitionElapsed = transitionDuration
+        // applyCurrentPose resets the rig and applies the next pose in the same frame.
+      }
       resetForearms()
       poseWindow = nil
-    } else if motion != nil, boundProgress != v3LastSyncedProgress {
-      v3PlaybackTime = boundProgress * duration
-      v3LastSyncedProgress = boundProgress
-      resetForearms()
     }
     self.motion = motion
   }
 
-  func loadAvatar(customURL: URL?) async {
+  func loadAvatar(customURL: URL?, avatar: SignerAvatar, stageRig: StageRig?) async {
     let requestID = UUID()
     requestedLoadID = requestID
-    isLoading = true
-
-    guard let url = customURL ?? Bundle.main.url(forResource: "OpenDeafHuman", withExtension: "vrm") else {
+    defer {
+      if requestedLoadID == requestID { requestedLoadID = nil }
+    }
+    // Keep the current rig signing throughout I/O, parsing and GPU resource creation.
+    isLoading = vrmEntity == nil
+    guard let url = stageRig?.url ?? customURL ?? avatar.modelURL else {
       settleLoadFailure(requestID)
       return
     }
+    guard stageRig != nil || customURL != nil || installedBundleURL != url else { return }
 
     do {
-      let bytes = try Data(contentsOf: url)
-      let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-      if installedManifest?.assetSHA256 == digest && vrmEntity != nil {
-        isLoading = false
-        loadFailed = false
-        return
-      }
-      let loader = try VRMEntityLoader(withData: bytes, rootDirectory: url.deletingLastPathComponent(),
-                                      maxTextureDimension: 1024)
+      let (vrm, digest) = try await Self.readModel(at: url)
+      guard requestedLoadID == requestID, !Task.isCancelled else { return }
+      let loader = VRMEntityLoader(vrm: vrm, maxTextureDimension: 1024)
       let entity = try await loader.loadEntity()
       guard requestedLoadID == requestID, !Task.isCancelled else { return }
-      // Verify the admitted profile before replacing the last working asset.
       let anatomy = entity.humanoid
-      let count = Self.vrm55HumanoidBone.filter { anatomy.node(for: $0) != nil }.count
-      var manifests = [RigCapabilityManifest.rigV2, RigCapabilityManifest.bundled]
+      let count = RigCapabilityManifest.wireBones.filter { anatomy.node(for: $0) != nil }.count
+      let hasJaw = anatomy.node(for: .jaw) != nil
+      var manifests = RigCapabilityManifest.builtIn
       if let registryURL = Bundle.main.url(forResource: "OpenDeafRigCapabilities", withExtension: "json"),
          let registry = try? JSONDecoder().decode([RigCapabilityManifest].self, from: Data(contentsOf: registryURL)) {
-        manifests += registry
+        manifests = registry + manifests
       }
+      if let stageRig { manifests = [stageRig.manifest] }
       guard let manifest = RigCapabilityManifest.verified(
-        digest: digest, boundCount: count, hasJaw: anatomy.node(for: .jaw) != nil, manifests: manifests)
+        digest: digest, boundCount: count, hasJaw: hasJaw, manifests: manifests)
       else {
         settleLoadFailure(requestID)
         return
       }
 
+      entity.isAutomaticUpdateEnabled = false
+      calibrateStudioMaterials(on: entity)
+      if vrmEntity != nil, let arView, !clock.isOccluded, !UIAccessibility.isReduceMotionEnabled,
+         let snapshot = try? await captureARSnapshot(from: arView) {
+        guard requestedLoadID == requestID, !Task.isCancelled else { return }
+        // Fade a single rendered frame, so the outgoing skeleton can be released immediately.
+        let cover = UIImageView(image: UIImage(cgImage: snapshot))
+        cover.frame = arView.bounds
+        cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        arView.addSubview(cover)
+        UIView.animate(withDuration: 0.18, animations: { cover.alpha = 0 }) { _ in
+          cover.removeFromSuperview()
+        }
+      }
+      guard requestedLoadID == requestID, !Task.isCancelled else { return }
+      installedBundleURL = customURL == nil && stageRig == nil ? url : nil
       vrmEntity?.removeFromParent()
       ownedExpressions.removeAll()
       installedManifest = manifest
@@ -968,11 +1277,9 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
         avatarRoot.position = -mid
       }
 
-      entity.isAutomaticUpdateEnabled = false
-      calibrateStudioMaterials(on: entity)
       let profile = StudioLightingProfile.profile(isLightSurface: isLightSurface)
       entity.setMToonLighting(
-        direction: simd_normalize(profile.keyDirection),
+        direction: lightRig.orientation.act(profile.keyDirection),
         color: profile.keyColor,
         ambient: profile.mtoonAmbient)
       entity.lookAtTarget = nil
@@ -982,20 +1289,31 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       // Capture both v3 bind-frame rig and legacy v1 rig cleanly in untouched bind T-pose.
       v3Rig = captureV3Rig(from: entity)
       rig = captureRig(from: entity)
+      // Forearm twist history, cached source frames, clocks and generation IDs
+      // belong to the motion stream. Only the destination rig has changed.
       v3RootRef = nil
-      resetForearms()
-      poseWindow = nil
-      readyGeneration = nil
+      stageOwnsEyeOrientation = false
       lastRenderedClipID = nil
       lastRenderedProgress = -1
       entity.lookAtTarget = .position(activeCameraPosition)
       isLoading = false
       loadFailed = false
+      // Snapshots belong to the previous rig. Give a newly loaded signer a natural
+      // resting pose even when the stream has started but its first frames are pending.
+      transitionFromRotations.removeAll(keepingCapacity: true)
+      if motion?.frameCount == 0 { applyCurrentPose(dt: 0) }
       stepFrame(dt: 0)
     } catch {
       guard !Task.isCancelled else { return }
       settleLoadFailure(requestID)
     }
+  }
+
+  nonisolated private static func readModel(at url: URL) async throws -> (VRM, String) {
+    let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+    let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    try Task.checkCancellation()
+    return (try VRM(data: bytes, rootDirectory: url.deletingLastPathComponent()), digest)
   }
 
   private func settleLoadFailure(_ requestID: UUID) {
@@ -1020,7 +1338,7 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
 
     var present = [Int: Entity]()
     for i in 0..<55 {
-      if let node = h.node(for: Self.vrm55HumanoidBone[i]) {
+      if let node = h.node(for: RigCapabilityManifest.wireBones[i]) {
         present[i] = node
       }
     }
@@ -1237,7 +1555,9 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       allPosedEntities: posed)
   }
 
-  private func stepFrame(dt: TimeInterval) {
+  private func stepFrame(dt rawDelta: TimeInterval) {
+    guard !clock.isOccluded else { return }
+    let dt = rawDelta.isFinite ? min(0.05, max(0, rawDelta)) : 0
     if let cont = nextRenderContinuation {
       nextRenderContinuation = nil
       cont.resume()
@@ -1258,56 +1578,59 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     let blendRate = Float(1.0 - exp(-12.0 * min(0.1, max(0, dt))))
     idleBreathBlend += (targetIdleBlend - idleBreathBlend) * (dt > 0 ? blendRate : 1.0)
     if let motion {
-      guard motion.frameCount > 0 else { return }
-      let generation = motion.generation
-      let firstDisplay = readyGeneration != generation
-      if firstDisplay {
-        readyGeneration = generation
-        onReady(generation)
+      guard motion.frameCount > 0 else {
+        // Hold current natural pose gently while waiting for the first streamed chunk (never flash T-pose).
+        vrmEntity?.update(deltaTime: dt)
+        return
       }
       let fps = Double(motion.ledger.start.fps)
       let duration = Double(motion.frameCount) / fps
-      var finished = false
-      if isPlayingBinding?.wrappedValue == true, !firstDisplay {
-        let next = v3PlaybackTime + max(0, dt) * speed.rawValue
-        if !motion.final {
-          v3PlaybackTime = min(next, duration - 1 / fps)
-        } else if loopMotionV3 {
-          v3PlaybackTime = next.truncatingRemainder(dividingBy: duration)
-          if next >= duration { resetForearms() }
-        } else {
-          v3PlaybackTime = min(next, duration)
-          finished = next >= duration
-        }
-        if elapsed - v3LastProgressSyncTime >= 0.05 || finished {
-          v3LastProgressSyncTime = elapsed
-          v3LastSyncedProgress = v3PlaybackTime / duration
-          progressBinding?.wrappedValue = v3LastSyncedProgress
-        }
-      }
-      guard applyMotionV3Pose(motion: motion, framePosition: v3PlaybackTime * fps, dt: dt) else {
-        if finishedGeneration != generation {
-          finishedGeneration = generation
-          onFinish(generation, .initialEntityUnavailable)
+      let previous = clock.time
+      clock.advance(dt: dt, speed: speed.rawValue, duration: duration, playing: isActivelySigning,
+                    final: motion.final, frameInterval: 1 / fps, loop: loopMotionV3)
+      if clock.time < previous { resetForearms() }
+      guard applyMotionV3Pose(motion: motion, framePosition: clock.time * fps, dt: dt) else {
+        if finishedGeneration != motion.generation {
+          finishedGeneration = motion.generation
+          onFinish(motion.generation, .initialEntityUnavailable)
         }
         return
       }
-      if finished, finishedGeneration != generation {
-        finishedGeneration = generation
-        onFinish(generation, .displayedEnd)
-      }
+      reportDisplay(generation: motion.generation, duration: duration, previous: previous)
       return
     }
 
-    if let clip, clip.durationSeconds > 0, isPlayingBinding?.wrappedValue == true {
+    if let clip, clip.durationSeconds > 0, let token = clock.token {
+      let previous = clock.time
+      clock.advance(dt: dt, speed: speed.rawValue, duration: clip.durationSeconds, playing: isActivelySigning)
+      applyCurrentPose(dt: dt, overrideProgress: clock.time / clip.durationSeconds)
+      reportDisplay(generation: token, duration: clip.durationSeconds, previous: previous)
+      return
+    }
+    // Standalone studio previews have a user-controlled scrubber and no queue session.
+    if let clip, clip.durationSeconds > 0, isActivelySigning {
       let current = progressBinding?.wrappedValue ?? 0
       let next = min(1, current + dt * speed.rawValue / clip.durationSeconds)
       progressBinding?.wrappedValue = next
-      applyCurrentPose(dt: dt)
+      applyCurrentPose(dt: dt, overrideProgress: next)
       if next >= 1 { isPlayingBinding?.wrappedValue = false }
       return
     }
     applyCurrentPose(dt: dt)
+  }
+
+  private func reportDisplay(generation: UUID, duration: Double, previous: Double) {
+    guard finishedGeneration != generation else { return }
+    if readyGeneration != generation {
+      readyGeneration = generation
+      onReady(generation)
+    }
+    if clock.completed {
+      finishedGeneration = generation
+      onFinish(generation, .displayedEnd)
+    } else if clock.time != previous {
+      progressBinding?.wrappedValue = clock.time / duration
+    }
   }
 
   private func committedFrame(_ index: Int, ledger: MotionStreamLedger) -> MotionWireV3.Frame? {
@@ -1349,7 +1672,9 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
     guard let entity = vrmEntity, let v3Rig, let rig, let manifest = installedManifest else { return false }
     if activeDriver != .v3 {
       activeDriver = .v3
-      resetV3BonesToBind()
+      if transitionFromRotations.isEmpty {
+        resetV3BonesToBind()
+      }
     }
     let ledger = motion.ledger
     let exactPos = min(Double(motion.frameCount - 1), max(0, framePosition))
@@ -1431,6 +1756,10 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       D[24] = simd_quatf(angle: scalar * manifest.destinationJawGainRad, axis: SIMD3(1, 0, 0))
     }
 
+    if clock.completed, !isExportCapturing {
+      D[24] = simd_slerp(D[24], ident, Float(clock.relaxation))
+    }
+
     // Subtle idle chest breathing micro-motion ONLY when paused/resting (strictly 0 during active signing/export).
     if !isExportCapturing {
       let idlePitch = StudioMicroMotion.idleBreathingPitchRad(at: elapsed, idleBlend: idleBreathBlend)
@@ -1439,10 +1768,32 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
       }
     }
 
+    let isCrossfading =
+      !isExportCapturing && !transitionFromRotations.isEmpty && transitionElapsed < transitionDuration
+    let crossfadeAlpha: Float
+    if isCrossfading {
+      let u = Float(min(1.0, max(0.0, transitionElapsed / transitionDuration)))
+      crossfadeAlpha = u * u * (3 - 2 * u)
+    } else {
+      crossfadeAlpha = 1
+    }
+
     for bone in v3Rig.bound where bone.wireIndex != 22 && bone.wireIndex != 23 {
       var delta = ident
       for ancestor in bone.missingAncestors { delta *= D[ancestor] }
-      bone.entity.transform.rotation = simd_normalize(bone.preQuat * delta * D[bone.wireIndex] * bone.postQuat)
+      let target = simd_normalize(bone.preQuat * delta * D[bone.wireIndex] * bone.postQuat)
+      if isCrossfading, let prev = transitionFromRotations[bone.wireIndex] {
+        bone.entity.transform.rotation = simd_normalize(simd_slerp(prev, target, crossfadeAlpha))
+      } else {
+        bone.entity.transform.rotation = target
+      }
+    }
+
+    if isCrossfading {
+      transitionElapsed += max(1.0 / 120.0, dt)
+      if transitionElapsed >= transitionDuration {
+        transitionFromRotations.removeAll(keepingCapacity: true)
+      }
     }
 
     if stageOwnsEyes {
@@ -1595,8 +1946,25 @@ private final class VRMStageController: ObservableObject, SignStageExportHandler
   }
 
   private func applyOwnedWeights(_ weights: [ExpressionKey: CGFloat], to entity: VRMEntity) {
-    let current = Set(weights.keys)
     var update = weights
+    // Ease the *displayed* expression back to idle. Never edit the ledger or
+    // soften a deliberate blink in a paused sign or an exported frame.
+    if clock.completed, !isExportCapturing {
+      let mix = CGFloat(clock.relaxation)
+      let blink = CGFloat(StudioMicroMotion.naturalBlinkWeight(at: clock.restTime))
+      for (key, weight) in weights {
+        let target: CGFloat
+        switch key {
+        case .custom("eyeBlinkLeft"), .custom("eyeBlinkRight"), .preset(.blink), .preset(.blinkLeft), .preset(.blinkRight):
+          target = blink
+        case .custom("mouthSmileLeft"), .custom("mouthSmileRight"), .preset(.happy):
+          target = 0.08
+        default: target = 0
+        }
+        update[key] = weight + (target - weight) * mix
+      }
+    }
+    let current = Set(update.keys)
     for key in ownedExpressions.subtracting(current) { update[key] = 0 }
     if !update.isEmpty { entity.setExpressions(update) }
     ownedExpressions = current

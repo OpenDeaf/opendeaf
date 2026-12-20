@@ -269,6 +269,8 @@ public struct OfflineBundleVerificationResult: Equatable, Sendable {
   public let manifest: OfflineBundleManifest
   public let verifiedFileCount: Int
   public let sha256ByRelativePath: [String: String]
+  public let manifestSHA256: String
+  public let usedReceipt: Bool
 
   public var isWithinBudget: Bool {
     manifest.diskBudget.isWithinBudget
@@ -287,6 +289,8 @@ public struct InstalledOfflineBundle: Identifiable, Equatable, Sendable {
   public let hasCoreMLCFM: Bool
   public let hasCoreMLVAE: Bool
   public let hasMLXPlanner: Bool
+  public let manifestSHA256: String?
+  let mlxDirectory: URL?
 
   public init(
     id: String,
@@ -299,7 +303,9 @@ public struct InstalledOfflineBundle: Identifiable, Equatable, Sendable {
     verificationError: String?,
     hasCoreMLCFM: Bool,
     hasCoreMLVAE: Bool,
-    hasMLXPlanner: Bool = false
+    hasMLXPlanner: Bool = false,
+    manifestSHA256: String? = nil,
+    mlxDirectory: URL? = nil
   ) {
     self.id = id
     self.name = name
@@ -312,6 +318,8 @@ public struct InstalledOfflineBundle: Identifiable, Equatable, Sendable {
     self.hasCoreMLCFM = hasCoreMLCFM
     self.hasCoreMLVAE = hasCoreMLVAE
     self.hasMLXPlanner = hasMLXPlanner
+    self.manifestSHA256 = manifestSHA256
+    self.mlxDirectory = mlxDirectory
   }
 
   public var totalBundleMb: Double? {
@@ -349,14 +357,14 @@ public enum CoreMLRuntimeState: Equatable, Sendable {
   case unavailable(reason: String)
 
   public var isReady: Bool {
-    if case .ready(let cfm, let vae, _) = self {
-      return cfm || vae
+    if case .ready(_, let vae, _) = self {
+      return vae
     }
     return false
   }
 }
 
-/// Holds loaded CoreML models configured for Apple Neural Engine + GPU (`.all`).
+/// Immutable Core ML handles shared between the loader and the synthesis actor.
 public final class LoadedOfflineCoreMLModels: @unchecked Sendable {
   public let cfmModel: MLModel?
   public let vaeModel: MLModel?
@@ -386,7 +394,7 @@ public final class LoadedOfflineCoreMLModels: @unchecked Sendable {
 /// Discovers installed `.opendeaf` bundles in `Application Support/OpenDeaf/Bundles/` (and app resources),
 /// verifies every file's SHA-256 digest against `MANIFEST.sha256` with Apple `CryptoKit`, reports exact
 /// `<590 MB` disk budgets from `bundle_manifest.json`, and compiles/loads CoreML FP16 MotionCFM & MotionVAE
-/// models targeting Apple Neural Engine + GPU (`.all`).
+/// models with compute units selected per component.
 @MainActor
 public final class OfflineBundleManager: ObservableObject {
   public static let offlineModeDefaultsKey = "OpenDeaf.offlineModeEnabled"
@@ -394,13 +402,22 @@ public final class OfflineBundleManager: ObservableObject {
   @Published public var offlineModeEnabled: Bool {
     didSet {
       userDefaults.set(offlineModeEnabled, forKey: Self.offlineModeDefaultsKey)
+      if offlineModeEnabled { preloadIfNeeded() }
     }
   }
   @Published public private(set) var installedBundles: [InstalledOfflineBundle] = []
   @Published public private(set) var activeBundle: InstalledOfflineBundle?
   @Published public private(set) var verificationState: OfflineBundleStatus = .notInstalled
   @Published public private(set) var coreMLState: CoreMLRuntimeState = .notLoaded
-  @Published public private(set) var isBusy = false
+  public var isBusy: Bool { verificationState == .scanning || coreMLState == .loading }
+  public private(set) var loadDurationMs: Double = 0
+
+  private var scanTask: Task<Void, Never>?
+  private var loadTask: Task<Void, Never>?
+  private var warmCFMTask: Task<Void, Never>?
+  private var loadID = UUID()
+  private var planner = MLXSwiftPlannerAdapter()
+  private var startedAt: TimeInterval = 0
 
   public private(set) var loadedCoreML: LoadedOfflineCoreMLModels?
   public private(set) var activeSynthesizer: OfflineMotionSynthesizer?
@@ -464,14 +481,46 @@ public final class OfflineBundleManager: ObservableObject {
   /// Creates an `MLXSwiftPlannerAdapter` pointed at the active verified bundle's `planner/mlx_int4/`
   /// directory (falling back seamlessly to `DeterministicOfflineHKSLPlanner` if MLXLLM isn't linked).
   public func makeActivePlanner() -> MLXSwiftPlannerAdapter {
-    let mlxDir = activeBundle.flatMap { Self.discoverMLXPlannerDirectory(in: $0.url, manifest: $0.manifest) }
-    return MLXSwiftPlannerAdapter(mlxModelDirectory: mlxDir)
+    planner
   }
 
-  /// Scans `Application Support/OpenDeaf/Bundles/` and app bundle resources for `.opendeaf` bundles
-  /// and verifies each bundle's `bundle_manifest.json` + `MANIFEST.sha256`.
-  public func scanInstalledBundles() {
+  public func preloadIfNeeded() {
+    guard !isBusy, activeSynthesizer == nil else { return }
+    scanInstalledBundles()
+  }
+
+  func waitForScan() async {
+    await scanTask?.value
+  }
+
+  public func scanInstalledBundles(forceVerification: Bool = false) {
+    guard scanTask == nil else { return }
+    unloadCoreMLModels()
+    startedAt = ProcessInfo.processInfo.systemUptime
     verificationState = .scanning
+    let roots = searchDirectories
+    let resources = appBundle.resourceURL?.standardizedFileURL.path
+    scanTask = Task { [weak self] in
+      do {
+        let scanned = try await Self.withDeadline {
+          Self.discover(in: roots, resources: resources, forceVerification: forceVerification)
+        }
+        guard let self else { return }
+        self.scanTask = nil
+        self.install(scanned)
+        if self.canSynthesizeOffline { self.startLoading(includingScan: true) }
+      } catch {
+        guard let self else { return }
+        self.scanTask = nil
+        self.install([])
+        self.verificationState = .invalid(reason: error.localizedDescription)
+      }
+    }
+  }
+
+  private nonisolated static func discover(
+    in searchDirectories: [URL], resources resourceRootPath: String?, forceVerification: Bool
+  ) -> [InstalledOfflineBundle] {
     let fm = FileManager.default
     var discoveredURLs = [URL]()
     var seenPaths = Set<String>()
@@ -506,15 +555,15 @@ public final class OfflineBundleManager: ObservableObject {
       }
     }
 
-    let resourceRootPath = appBundle.resourceURL?.standardizedFileURL.path
     var scanned = [InstalledOfflineBundle]()
 
     for url in discoveredURLs {
+      if Task.isCancelled { break }
       let isAppBundled = resourceRootPath.map { url.standardizedFileURL.path.hasPrefix($0) } ?? false
       do {
-        let verified = try Self.verifyBundle(at: url)
+        let verified = try Self.verifyBundle(at: url, forceVerification: forceVerification)
         let coreML = Self.discoverCoreMLArtifacts(in: url, manifest: verified.manifest)
-        let hasMLX = Self.discoverMLXPlannerDirectory(in: url, manifest: verified.manifest) != nil
+        let mlx = Self.discoverMLXPlannerDirectory(in: url, manifest: verified.manifest)
         scanned.append(
           InstalledOfflineBundle(
             id: url.standardizedFileURL.path,
@@ -527,7 +576,9 @@ public final class OfflineBundleManager: ObservableObject {
             verificationError: nil,
             hasCoreMLCFM: coreML.cfmURL != nil,
             hasCoreMLVAE: coreML.vaeURL != nil,
-            hasMLXPlanner: hasMLX
+            hasMLXPlanner: mlx != nil,
+            manifestSHA256: verified.manifestSHA256,
+            mlxDirectory: mlx
           )
         )
       } catch {
@@ -552,8 +603,13 @@ public final class OfflineBundleManager: ObservableObject {
       }
     }
 
+    return scanned
+  }
+
+  private func install(_ scanned: [InstalledOfflineBundle]) {
     installedBundles = scanned
-    if let best = scanned.first(where: \.isVerified) ?? scanned.first {
+    if let best = scanned.first(where: \.canSynthesizeCoreML) ?? scanned.first(where: \.isVerified) ?? scanned.first {
+      planner = MLXSwiftPlannerAdapter(mlxModelDirectory: best.mlxDirectory)
       activeBundle = best
       if best.isVerified, let manifest = best.manifest {
         verificationState = .verified(
@@ -566,72 +622,113 @@ public final class OfflineBundleManager: ObservableObject {
         verificationState = .invalid(reason: best.verificationError ?? "Bundle verification failed")
       }
     } else {
+      planner = MLXSwiftPlannerAdapter()
       activeBundle = nil
       verificationState = .notInstalled
     }
   }
 
-  /// Loads compiled (or compiles on-demand) CoreML FP16 `MotionCFM` and `MotionVAE` models
-  /// from the active verified `.opendeaf` bundle using `.all` compute units (ANE + GPU + CPU).
-  @discardableResult
-  public func loadActiveBundleCoreMLModels() async -> CoreMLRuntimeState {
-    guard let bundle = activeBundle, bundle.isVerified else {
-      let state: CoreMLRuntimeState = .unavailable(reason: "尚未安裝已通過 SHA-256 驗證的 .opendeaf 離線模型包")
-      coreMLState = state
-      activeSynthesizer = nil
-      return state
+  /// A Core ML compile may ignore cancellation. Do not wait for it at a task-group
+  /// scope boundary. Closing this one-shot stream also discards any late result.
+  nonisolated static func withDeadline<T: Sendable>(
+    timeout: Duration = .seconds(45), operation: @escaping @Sendable () async throws -> T
+  ) async throws -> T {
+    let (stream, continuation) = AsyncThrowingStream<T, Error>.makeStream()
+    let worker = Task.detached(priority: .userInitiated) {
+      do {
+        continuation.yield(try await operation())
+        continuation.finish()
+      } catch { continuation.finish(throwing: error) }
     }
+    let timer = Task.detached {
+      do { try await Task.sleep(for: timeout) } catch { return }
+      continuation.finish(throwing: URLError(.timedOut))
+    }
+    defer { timer.cancel(); worker.cancel() }
+    for try await result in stream { return result }
+    throw CancellationError()
+  }
 
-    isBusy = true
+  private func startLoading(includingScan: Bool = false) {
+    guard loadTask == nil, let bundle = activeBundle, bundle.canSynthesizeCoreML,
+          let digest = bundle.manifestSHA256 else { return }
+    if !includingScan { startedAt = ProcessInfo.processInfo.systemUptime }
+    let id = UUID()
+    loadID = id
     coreMLState = .loading
-    defer { isBusy = false }
-
-    do {
-      let loaded = try await Self.loadCoreMLModels(from: bundle.url, manifest: bundle.manifest)
-      loadedCoreML = loaded
-      if loaded.cfmModel != nil && loaded.vaeModel != nil {
-        activeSynthesizer = try OfflineMotionSynthesizer(
-          loadedModels: loaded,
-          manifest: bundle.manifest,
-          bundleURL: bundle.url
-        )
-      } else {
-        activeSynthesizer = nil
+    let cfm = Task {
+      try await Self.withDeadline {
+        try await Self.loadComponent(.cfm, from: bundle.url, manifest: bundle.manifest, digest: digest)
       }
-      let state: CoreMLRuntimeState = .ready(
-        cfmLoaded: loaded.cfmModel != nil,
-        vaeLoaded: loaded.vaeModel != nil,
-        computeUnitsLabel: "ANE + GPU (.all)"
-      )
-      coreMLState = state
-      return state
-    } catch {
-      loadedCoreML = nil
-      activeSynthesizer = nil
-      let state: CoreMLRuntimeState = .unavailable(reason: error.localizedDescription)
-      coreMLState = state
-      return state
+    }
+    loadTask = Task { [weak self] in
+      do {
+        let (models, synthesizer) = try await Self.withDeadline {
+          async let decoder = Self.loadComponent(.vae, from: bundle.url, manifest: bundle.manifest, digest: digest)
+          async let bank = OfflineLexiconBank.openIfPresent(fromBundleAt: bundle.url)
+          let (vae, lexicon) = try await (decoder, bank)
+          // Real lexicon clips go straight to the decoder. Only the fallback path needs CFM.
+          let velocity = lexicon == nil ? try await cfm.value : nil
+          let models = Self.models(cfm: velocity, vae: vae)
+          let synth = try OfflineMotionSynthesizer(loadedModels: models, manifest: bundle.manifest,
+                                                   bundleURL: bundle.url, lexiconBank: lexicon)
+          return (models, synth)
+        }
+        guard let self, self.loadID == id else { cfm.cancel(); return }
+        self.loadedCoreML = models
+        self.activeSynthesizer = synthesizer
+        self.loadDurationMs = (ProcessInfo.processInfo.systemUptime - self.startedAt) * 1000
+        self.coreMLState = .ready(cfmLoaded: models.cfmModel != nil, vaeLoaded: true,
+                                  computeUnitsLabel: Self.unitsLabel(bundle.manifest))
+        if models.cfmModel == nil {
+          self.warmCFMTask = Task { [weak self] in
+            guard let velocity = try? await cfm.value, let self, self.loadID == id else { return }
+            self.loadedCoreML = LoadedOfflineCoreMLModels(cfmModel: velocity.model, vaeModel: models.vaeModel,
+                                                         cfmURL: velocity.url, vaeURL: models.vaeURL)
+            self.coreMLState = .ready(cfmLoaded: true, vaeLoaded: true,
+                                      computeUnitsLabel: Self.unitsLabel(bundle.manifest))
+          }
+        }
+        self.loadTask = nil
+      } catch {
+        cfm.cancel()
+        guard let self, self.loadID == id else { return }
+        self.coreMLState = .unavailable(reason: error.localizedDescription)
+        self.loadTask = nil
+      }
     }
   }
 
-  /// Lazily compiles/loads CoreML models for the active verified bundle and returns the ready synthesizer.
+  @discardableResult
+  public func loadActiveBundleCoreMLModels(reload: Bool = false) async -> CoreMLRuntimeState {
+    if reload && !isBusy { scanInstalledBundles() }
+    await waitForScan()
+    guard canSynthesizeOffline else {
+      coreMLState = .unavailable(reason: "MotionCFMStep + MotionVAEDecode")
+      return coreMLState
+    }
+    if activeSynthesizer == nil && !reload { startLoading() }
+    await loadTask?.value
+    return coreMLState
+  }
+
   public func ensureSynthesizerReady() async throws -> OfflineMotionSynthesizer {
-    if let existing = activeSynthesizer {
-      return existing
-    }
-    let state = await loadActiveBundleCoreMLModels()
-    if let ready = activeSynthesizer {
-      return ready
-    }
-    switch state {
-    case .unavailable(let reason):
+    await waitForScan()
+    if case .notLoaded = coreMLState { startLoading() }
+    await loadTask?.value
+    if let ready = activeSynthesizer { return ready }
+    if case .unavailable(let reason) = coreMLState {
       throw OfflineBundleError.coreMLModelNotFound(component: reason)
-    default:
-      throw OfflineBundleError.coreMLModelNotFound(component: "MotionCFMStep + MotionVAEDecode")
     }
+    throw OfflineBundleError.coreMLModelNotFound(component: "MotionCFMStep + MotionVAEDecode")
   }
 
   public func unloadCoreMLModels() {
+    loadID = UUID()
+    warmCFMTask?.cancel()
+    warmCFMTask = nil
+    loadTask?.cancel()
+    loadTask = nil
     loadedCoreML = nil
     activeSynthesizer = nil
     coreMLState = .notLoaded
@@ -646,6 +743,7 @@ public final class OfflineBundleManager: ObservableObject {
     defer { try? handle.close() }
     var hasher = SHA256()
     while true {
+      try Task.checkCancellation()
       let chunk: Data? = try autoreleasepool {
         try handle.read(upToCount: 1_048_576)
       }
@@ -686,7 +784,7 @@ public final class OfflineBundleManager: ObservableObject {
       let digest = String(line[..<range.lowerBound]).lowercased()
       let relPath = String(line[range.upperBound...])
       guard digest.count == 64,
-            digest.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }),
+            digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
             !relPath.isEmpty
       else {
         throw OfflineBundleError.malformedSHA256Line(lineNumber: idx + 1, line: line)
@@ -696,87 +794,90 @@ public final class OfflineBundleManager: ObservableObject {
     return expected
   }
 
-  /// Full integrity verification matching `scripts/export_edge_offline_bundle.py:verify_edge_bundle_manifest`.
-  ///
-  /// Checks:
-  /// 1. Both `MANIFEST.sha256` and `bundle_manifest.json` exist.
-  /// 2. Every regular file in the bundle (excluding `MANIFEST.sha256`) matches the exact inventory.
-  /// 3. Every file's streaming `CryptoKit.SHA256` matches its digest in `MANIFEST.sha256`.
-  /// 4. `bundle_manifest.json` decodes cleanly with `schema == "opendeaf.edge.bundle.v1"`.
-  public nonisolated static func verifyBundle(at bundleURL: URL) throws -> OfflineBundleVerificationResult {
-    let fm = FileManager.default
-    let root = bundleURL.standardizedFileURL
-    let shaURL = root.appendingPathComponent("MANIFEST.sha256")
-    let manifestURL = root.appendingPathComponent("bundle_manifest.json")
+  private struct FileStamp: Codable, Equatable {
+    let bytes: Int
+    let modified: UInt64
+  }
 
+  private struct Receipt: Codable, Equatable {
+    let bundlePath: String
+    let manifestSHA256: String
+    let files: [String: FileStamp]
+  }
+
+  private nonisolated static func digest(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+
+  /// A receipt only skips hashing unchanged payloads. Always read the checksum
+  /// manifest and compare the complete inventory, including newly added files.
+  public nonisolated static func verifyBundle(
+    at bundleURL: URL, forceVerification: Bool = false
+  ) throws -> OfflineBundleVerificationResult {
+    let fm = FileManager.default
+    let root = bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+    let shaURL = root.appendingPathComponent("MANIFEST.sha256")
     guard fm.fileExists(atPath: shaURL.path) else {
       throw OfflineBundleError.missingManifestSHA256(root.path)
     }
-    guard fm.fileExists(atPath: manifestURL.path) else {
+    guard fm.fileExists(atPath: root.appendingPathComponent("bundle_manifest.json").path) else {
       throw OfflineBundleError.missingManifestJSON(root.path)
     }
-
-    let shaText = try String(contentsOf: shaURL, encoding: .utf8)
-    let expected = try parseManifestSHA256(shaText)
-
-    // Enumerate all regular files relative to root (matching Python Path.rglob("*"), excluding MANIFEST.sha256).
-    let actualFiles = try listRegularFilesRelative(under: root)
+    let bytes = try Data(contentsOf: shaURL)
+    guard let text = String(data: bytes, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
+    let expected = try parseManifestSHA256(text)
+    let hash = digest(bytes)
+    let files = try inventory(under: root)
     let expectedSet = Set(expected.keys)
-    let actualSet = Set(actualFiles)
-    if expectedSet != actualSet {
-      let missing = expectedSet.subtracting(actualSet).sorted()
-      let extra = actualSet.subtracting(expectedSet).sorted()
-      throw OfflineBundleError.inventoryMismatch(missing: missing, extra: extra)
+    let actualSet = Set(files.keys)
+    guard expectedSet == actualSet else {
+      throw OfflineBundleError.inventoryMismatch(missing: expectedSet.subtracting(actualSet).sorted(),
+                                                 extra: actualSet.subtracting(expectedSet).sorted())
     }
-
-    for relPath in expected.keys.sorted() {
-      let fileURL = root.appendingPathComponent(relPath)
-      let got = try sha256Hex(of: fileURL)
-      if got != expected[relPath] {
-        throw OfflineBundleError.checksumMismatch(
-          file: relPath,
-          expected: expected[relPath] ?? "",
-          actual: got
-        )
+    let receipt = Receipt(bundlePath: root.path, manifestSHA256: hash, files: files)
+    let receiptURL = cacheDirectory(hash).appendingPathComponent("verified-\(digest(Data(root.path.utf8))).json")
+    let hit = !forceVerification && (try? JSONDecoder().decode(Receipt.self, from: Data(contentsOf: receiptURL))) == receipt
+    if !hit {
+      try? fm.removeItem(at: receiptURL)
+      for (path, wanted) in expected {
+        let actual = try sha256Hex(of: root.appendingPathComponent(path))
+        guard actual == wanted else {
+          throw OfflineBundleError.checksumMismatch(file: path, expected: wanted, actual: actual)
+        }
+      }
+      guard try inventory(under: root) == files, try Data(contentsOf: shaURL) == bytes else {
+        throw CocoaError(.fileReadCorruptFile)
       }
     }
-
     let manifest = try decodeManifest(at: root)
-    return OfflineBundleVerificationResult(
-      bundleURL: root,
-      manifest: manifest,
-      verifiedFileCount: expected.count,
-      sha256ByRelativePath: expected
-    )
+    if !hit {
+      try? fm.createDirectory(at: receiptURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? JSONEncoder().encode(receipt).write(to: receiptURL, options: .atomic)
+    }
+    return OfflineBundleVerificationResult(bundleURL: root, manifest: manifest, verifiedFileCount: expected.count,
+                                           sha256ByRelativePath: expected, manifestSHA256: hash, usedReceipt: hit)
   }
 
-  private nonisolated static func listRegularFilesRelative(under root: URL) throws -> [String] {
-    let fm = FileManager.default
-    let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
-    let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-
-    guard let enumerator = fm.enumerator(
-      at: root,
-      includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-      options: []
-    ) else {
-      return []
-    }
-
-    var results = [String]()
-    for case let fileURL as URL in enumerator {
-      let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
-      guard values.isRegularFile == true else { continue }
-      if fileURL.lastPathComponent == "MANIFEST.sha256" && fileURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == rootPath {
-        continue
+  private nonisolated static func inventory(under root: URL) throws -> [String: FileStamp] {
+    let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+    var failure: Error?
+    guard let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+      errorHandler: { _, error in failure = error; return false }) else { throw CocoaError(.fileReadUnknown) }
+    var result = [String: FileStamp]()
+    for case let file as URL in entries {
+      let info = try file.resourceValues(forKeys: keys)
+      guard info.isSymbolicLink != true else { throw CocoaError(.fileReadCorruptFile) }
+      guard info.isRegularFile == true else { continue }
+      // FileManager may expand /var or /tmp to /private/... in enumerated URLs.
+      let path = file.pathComponents.suffix(entries.level).joined(separator: "/")
+      if path == "MANIFEST.sha256" { continue }
+      guard let size = info.fileSize, let mtime = info.contentModificationDate else {
+        throw CocoaError(.fileReadUnknown)
       }
-      let resolvedPath = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
-      if resolvedPath.hasPrefix(prefix) {
-        let rel = String(resolvedPath.dropFirst(prefix.count))
-        results.append(rel)
-      }
+      result[path] = FileStamp(bytes: size, modified: mtime.timeIntervalSinceReferenceDate.bitPattern)
     }
-    return results.sorted()
+    if let failure { throw failure }
+    return result
   }
 
   // MARK: - CoreML & MLX Artifact Discovery + ANE+GPU Loading
@@ -852,7 +953,8 @@ public final class OfflineBundleManager: ObservableObject {
     func firstExisting(names: [String]) -> URL? {
       for dir in [coreMLDir, bundleURL] {
         for name in names {
-          let candidate = dir.appendingPathComponent(name)
+          let candidate = dir.appendingPathComponent(name).standardizedFileURL
+          guard candidate.path.hasPrefix(bundleURL.standardizedFileURL.path + "/") else { continue }
           if fm.fileExists(atPath: candidate.path) {
             return candidate
           }
@@ -867,75 +969,97 @@ public final class OfflineBundleManager: ObservableObject {
     )
   }
 
-  /// Persistent cache directory outside the verified `.opendeaf` bundle so compiled `.mlmodelc`
-  /// directories never mutate `MANIFEST.sha256` inventory.
-  private nonisolated static func compiledCoreMLCacheURL(for sourceURL: URL) -> URL? {
-    let fm = FileManager.default
-    let cacheBase = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
-      ?? fm.temporaryDirectory
-    let cacheRoot = cacheBase.appendingPathComponent("OpenDeafCoreMLCache", isDirectory: true)
-    let stem = sourceURL.deletingPathExtension().lastPathComponent
-    let mtime = (try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
-    let fingerprint = SHA256.hash(data: Data("\(sourceURL.standardizedFileURL.path)|\(Int(mtime))".utf8))
-      .prefix(8)
-      .map { String(format: "%02x", $0) }
-      .joined()
-    return cacheRoot.appendingPathComponent("\(stem)-\(fingerprint).mlmodelc", isDirectory: true)
+  private nonisolated static func cacheDirectory(_ digest: String) -> URL {
+    let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+      ?? FileManager.default.temporaryDirectory
+    return base.appendingPathComponent("OpenDeafCoreML", isDirectory: true)
+      .appendingPathComponent(digest, isDirectory: true)
   }
 
-  /// Compiles (if `.mlpackage`, caching compiled `.mlmodelc` in Caches) and loads CoreML models
-  /// using `.all` compute units (Apple Neural Engine + GPU + CPU).
-  public nonisolated static func loadCoreMLModels(
-    from bundleURL: URL,
-    manifest: OfflineBundleManifest? = nil
-  ) async throws -> LoadedOfflineCoreMLModels {
-    let artifacts = discoverCoreMLArtifacts(in: bundleURL, manifest: manifest)
-    guard artifacts.cfmURL != nil || artifacts.vaeURL != nil else {
-      throw OfflineBundleError.coreMLModelNotFound(component: "MotionCFM / MotionVAE")
-    }
+  enum Component: String, Sendable { case cfm = "MotionCFMStep", vae = "MotionVAEDecode" }
 
-    let config = MLModelConfiguration()
-    config.computeUnits = .all
-
-    func compileAndLoad(_ url: URL?) async throws -> (MLModel?, URL?) {
-      guard let url else { return (nil, nil) }
-      let ext = url.pathExtension.lowercased()
-      let compiledURL: URL
-      if ext == "mlmodelc" {
-        compiledURL = url
-      } else if let cached = compiledCoreMLCacheURL(for: url),
-                FileManager.default.fileExists(atPath: cached.path)
-      {
-        compiledURL = cached
-      } else {
-        let tempCompiled = try await MLModel.compileModel(at: url)
-        if let cached = compiledCoreMLCacheURL(for: url) {
-          let fm = FileManager.default
-          try? fm.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
-          try? fm.removeItem(at: cached)
-          do {
-            try fm.moveItem(at: tempCompiled, to: cached)
-            compiledURL = cached
-          } catch {
-            compiledURL = tempCompiled
-          }
-        } else {
-          compiledURL = tempCompiled
-        }
+  /// Publish only complete compiler output via a same-volume rename. An interrupted
+  /// compile can never leave a half-written directory at the cache key.
+  nonisolated static func compiledModel(
+    at source: URL, component: Component, digest: String,
+    compile: (URL) async throws -> URL = { try await MLModel.compileModel(at: $0) }
+  ) async throws -> URL {
+    if source.pathExtension.lowercased() == "mlmodelc" { return source }
+    let fm = FileManager.default
+    let folder = cacheDirectory(digest)
+    let target = folder.appendingPathComponent(component.rawValue + ".mlmodelc", isDirectory: true)
+    if fm.fileExists(atPath: target.path) { return target }
+    let compiled = try await compile(source)
+    do {
+      try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+      try fm.moveItem(at: compiled, to: target)
+      return target
+    } catch {
+      // Another task can win the rename. A read-only/full cache can still run in memory.
+      if fm.fileExists(atPath: target.path) {
+        try? fm.removeItem(at: compiled)
+        return target
       }
-      let model = try MLModel(contentsOf: compiledURL, configuration: config)
-      return (model, compiledURL)
+      return compiled
     }
+  }
 
-    let (cfmModel, cfmCompiledURL) = try await compileAndLoad(artifacts.cfmURL)
-    let (vaeModel, vaeCompiledURL) = try await compileAndLoad(artifacts.vaeURL)
+  private struct ComponentModel: @unchecked Sendable {
+    let model: MLModel
+    let url: URL
+  }
 
-    return LoadedOfflineCoreMLModels(
-      cfmModel: cfmModel,
-      vaeModel: vaeModel,
-      cfmURL: cfmCompiledURL,
-      vaeURL: vaeCompiledURL,
-      computeUnits: .all
-    )
+  private nonisolated static func isFloat32VAE(_ manifest: OfflineBundleManifest?) -> Bool {
+    let format = manifest?.optionalExports?.coremlFp16?.vaePrecision ?? manifest?.components.motionVae.dtype
+    return format?.lowercased().contains("32") ?? true
+  }
+
+  private nonisolated static func unitsLabel(_ manifest: OfflineBundleManifest?) -> String {
+    isFloat32VAE(manifest) ? "VAE CPU + GPU · CFM .all" : ".all"
+  }
+
+  private nonisolated static func loadComponent(
+    _ component: Component, from root: URL, manifest: OfflineBundleManifest?, digest: String?
+  ) async throws -> ComponentModel {
+    let artifacts = discoverCoreMLArtifacts(in: root, manifest: manifest)
+    guard let source = component == .cfm ? artifacts.cfmURL : artifacts.vaeURL else {
+      throw OfflineBundleError.coreMLModelNotFound(component: component.rawValue)
+    }
+    let config = MLModelConfiguration()
+    config.computeUnits = component == .vae && isFloat32VAE(manifest) ? .cpuAndGPU : .all
+    let compiled: URL
+    if let digest {
+      compiled = try await compiledModel(at: source, component: component, digest: digest)
+    } else {
+      // An explicitly unverified development bundle cannot seed the verified cache.
+      compiled = source.pathExtension.lowercased() == "mlmodelc" ? source : try await MLModel.compileModel(at: source)
+    }
+    try Task.checkCancellation()
+    do {
+      return ComponentModel(model: try MLModel(contentsOf: compiled, configuration: config), url: compiled)
+    } catch {
+      // Recover once from a stale compiled format after an OS update. Never
+      // remove a precompiled model supplied in the verified bundle.
+      guard let digest, source.pathExtension.lowercased() != "mlmodelc",
+            compiled.deletingLastPathComponent() == cacheDirectory(digest) else { throw error }
+      try Task.checkCancellation()
+      try FileManager.default.removeItem(at: compiled)
+      let rebuilt = try await compiledModel(at: source, component: component, digest: digest)
+      return ComponentModel(model: try MLModel(contentsOf: rebuilt, configuration: config), url: rebuilt)
+    }
+  }
+
+  private nonisolated static func models(cfm: ComponentModel?, vae: ComponentModel) -> LoadedOfflineCoreMLModels {
+    LoadedOfflineCoreMLModels(cfmModel: cfm?.model, vaeModel: vae.model, cfmURL: cfm?.url, vaeURL: vae.url)
+  }
+
+  public nonisolated static func loadCoreMLModels(
+    from bundleURL: URL, manifest: OfflineBundleManifest? = nil, verifiedDigest hash: String? = nil
+  ) async throws -> LoadedOfflineCoreMLModels {
+    try await withDeadline {
+      async let cfm = loadComponent(.cfm, from: bundleURL, manifest: manifest, digest: hash)
+      async let vae = loadComponent(.vae, from: bundleURL, manifest: manifest, digest: hash)
+      return try await models(cfm: cfm, vae: vae)
+    }
   }
 }

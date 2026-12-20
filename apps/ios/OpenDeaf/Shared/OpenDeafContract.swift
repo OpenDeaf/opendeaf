@@ -37,8 +37,11 @@ public enum SpokenLanguage: String, CaseIterable, Codable, Identifiable, Sendabl
     case zh
     case en
 
+    public static let defaultsKey = "OpenDeaf.spokenLanguage"
+
     public var id: String { rawValue }
 
+    /// Primary locale identifier used by `AVSpeechSynthesizer` and as speech recognition fallback.
     public var localeIdentifier: String {
         switch self {
         case .yue: return "zh-HK"
@@ -47,12 +50,77 @@ public enum SpokenLanguage: String, CaseIterable, Codable, Identifiable, Sendabl
         }
     }
 
+    /// Preferred speech recognition locale identifiers in priority order (Apple `SFSpeechRecognizer`).
+    public var preferredSpeechLocaleIdentifiers: [String] {
+        switch self {
+        case .yue: return ["yue-HK", "zh-HK"]
+        case .zh: return ["zh-CN"]
+        case .en: return ["en-US"]
+        }
+    }
+
+    /// Short BCP-47 locale tag shown clearly in Settings.
+    public var localeTag: String {
+        switch self {
+        case .yue: return "yue-HK"
+        case .zh: return "zh-CN"
+        case .en: return "en-US"
+        }
+    }
+
     public var displayName: String {
         switch self {
-        case .yue: return "廣東話 · Cantonese"
-        case .zh: return "普通話 · Mandarin"
-        case .en: return "English · US"
+        case .yue: return "粵語 (香港) · yue-HK"
+        case .zh: return "普通話 · zh-CN"
+        case .en: return "English · en-US"
         }
+    }
+}
+
+public enum SigningSessionMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    /// One-by-one protected playback: never interrupts active signing; queues incoming requests safely.
+    case normal
+    /// Seamless live conversation: continuous voice utterance chunking + rapid chained 3D signing queue.
+    case continuous
+
+    public static let defaultsKey = "OpenDeaf.sessionMode"
+
+    public var id: String { rawValue }
+}
+
+public enum SignInputSource: String, Codable, Equatable, Sendable {
+    case typed
+    case voice
+    case scan
+    case quickPhrase
+    case document
+}
+
+public struct SignQueueItem: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let sessionID: UInt64
+    public let sequence: Int
+    public let text: String
+    public let signLanguage: SignLanguage
+    public let source: SignInputSource
+    public let nmmTags: [String]
+
+    public init(
+        id: UUID = UUID(),
+        sessionID: UInt64,
+        sequence: Int,
+        text: String,
+        signLanguage: SignLanguage = .hksl,
+        source: SignInputSource = .typed,
+        nmmTags: [String] = []
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.sequence = sequence
+        self.text = text
+        self.signLanguage = signLanguage
+        self.source = source
+        self.nmmTags = nmmTags
     }
 }
 
@@ -102,19 +170,19 @@ public enum PlaybackTier: String, Equatable, Sendable {
 }
 
 public enum PlaybackSpeed: Double, CaseIterable, Identifiable, Sendable {
-    case half = 0.5
-    case slow = 0.75
+    case slow = 0.7
+    case calm = 0.85
     case normal = 1.0
-    case fast = 1.25
+
+    public static let defaultsKey = "OpenDeaf.playbackSpeed"
 
     public var id: Double { rawValue }
 
     public var label: String {
         switch self {
-        case .half: return "0.5×"
-        case .slow: return "0.75×"
-        case .normal: return "1×"
-        case .fast: return "1.25×"
+        case .slow: return "0.7×"
+        case .calm: return "0.85×"
+        case .normal: return "1.0×"
         }
     }
 }

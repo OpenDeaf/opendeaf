@@ -105,6 +105,7 @@ public struct OfflineLatentStats: Equatable, Sendable {
 // MARK: - CoreML Motion Synthesis Result & Errors
 
 public enum OfflineMotionSynthesizerError: LocalizedError, Sendable {
+  case noLexiconMatch
   case missingCFMModel
   case missingVAEModel
   case missingOutputFeature(String)
@@ -114,6 +115,8 @@ public enum OfflineMotionSynthesizerError: LocalizedError, Sendable {
 
   public var errorDescription: String? {
     switch self {
+    case .noLexiconMatch:
+      return "No matching sign in the installed lexicon."
     case .missingCFMModel:
       return "MotionCFMStep CoreML model is not loaded."
     case .missingVAEModel:
@@ -154,6 +157,7 @@ public struct OfflineMotionSynthesisResult: Sendable {
   /// Builds a ready-to-render `MotionStreamLedger` verified against the full `opendeaf.motion.v3` contract.
   @MainActor
   public func makeMotionLedger() throws -> MotionStreamLedger {
+    guard frameCount > 0, chunk.final, chunk.frames.count == frameCount else { throw URLError(.zeroByteResource) }
     let ledger = try MotionStreamLedger(
       start: startMessage,
       maxFrames: max(1, frameCount),
@@ -161,6 +165,7 @@ public struct OfflineMotionSynthesisResult: Sendable {
     )
     try ledger.register(provenance)
     try ledger.commit(rawChunk)
+    guard ledger.isComplete, ledger.contiguousCount == frameCount else { throw URLError(.cannotDecodeContentData) }
     return ledger
   }
 
@@ -179,7 +184,7 @@ public struct OfflineMotionSynthesisResult: Sendable {
 /// Pipeline (100% local, zero network calls):
 /// 1. Validates `.opendeaf` bundle manifest + SHA-256 (`OfflineBundleManager.verifyBundle`).
 /// 2. Loads `MotionCFMStep.mlpackage` (FP16 shortcut CFM velocity network) and
-///    `MotionVAEDecode.mlpackage` (FP32 exact-geometry 55-bone + 52-ARKit decoder) via CoreML `.all`.
+///    `MotionVAEDecode.mlpackage` (FP32 exact-geometry 55-bone + 52-ARKit decoder) via CoreML.
 /// 3. Runs the 4-step Euler shortcut ODE (`step_size = 0.25`, `t = [0.0, 0.25, 0.5, 0.75]`)
 ///    in standardized 112D latent space using zero-initialized, ANE-stride-safe `MLMultiArray` buffers.
 /// 4. Decodes `(1, T, 112)` -> `root_xyz (1, T, 3)`, `rot6d (1, T, 55, 6)`, `face_weights (1, T, 52)`.
@@ -218,7 +223,7 @@ public actor OfflineMotionSynthesizer {
     }
   }
 
-  private let cfmModel: MLModel
+  private let cfmModel: MLModel?
   private let vaeModel: MLModel
   public let manifest: OfflineBundleManifest?
   public let bundleURL: URL?
@@ -253,11 +258,10 @@ public actor OfflineMotionSynthesizer {
     loadedModels: LoadedOfflineCoreMLModels,
     manifest: OfflineBundleManifest? = nil,
     bundleURL: URL? = nil,
-    latentStats: OfflineLatentStats? = nil
+    latentStats: OfflineLatentStats? = nil,
+    lexiconBank: OfflineLexiconBank? = nil
   ) throws {
-    guard let cfm = loadedModels.cfmModel else {
-      throw OfflineMotionSynthesizerError.missingCFMModel
-    }
+    let bank = try lexiconBank ?? bundleURL.flatMap { try OfflineLexiconBank.openIfPresent(fromBundleAt: $0) }
     guard let vae = loadedModels.vaeModel else {
       throw OfflineMotionSynthesizerError.missingVAEModel
     }
@@ -272,33 +276,45 @@ public actor OfflineMotionSynthesizer {
     } else {
       resolvedStats = .identity
     }
-    self.init(
-      cfmModel: cfm,
-      vaeModel: vae,
-      manifest: manifest,
-      bundleURL: bundleURL,
-      latentStats: resolvedStats,
-      vaeUnscalesInternally: true
-    )
+    self.cfmModel = loadedModels.cfmModel
+    self.vaeModel = vae
+    self.manifest = manifest
+    self.bundleURL = bundleURL
+    self.latentStats = resolvedStats
+    self.lexiconBank = bank
+    if let bank {
+      let shape = vae.modelDescription.inputDescriptionsByName["z"]?.multiArrayConstraint?.shape.map(\.intValue)
+      guard let shape, shape.count == 3, shape[1] > 0, shape[2] == bank.latentDim else {
+        throw OfflineMotionSynthesizerError.invalidTensorShape(feature: "z", expectedRank: 3, actual: shape ?? [])
+      }
+      self.spec = ModelSpec(frames: shape[1], latentDim: shape[2])
+    } else if let cfm = loadedModels.cfmModel {
+      self.spec = Self.inspectModelSpec(cfmModel: cfm, manifest: manifest, vaeUnscalesInternally: true)
+    } else {
+      throw OfflineMotionSynthesizerError.missingCFMModel
+    }
   }
 
   /// Verifies an `.opendeaf` bundle (optional SHA-256 verification), reads `bundle_manifest.json`
-  /// & `latent_stats.safetensors`, and compiles/loads both CoreML models on `.all` compute units.
+  /// & `latent_stats.safetensors`, and compiles/loads the Core ML models.
   public static func load(
     fromBundleAt bundleURL: URL,
     verifySHA256: Bool = true
   ) async throws -> OfflineMotionSynthesizer {
     let manifest: OfflineBundleManifest
+    let digest: String?
     if verifySHA256 {
       let verified = try OfflineBundleManager.verifyBundle(at: bundleURL)
       manifest = verified.manifest
+      digest = verified.manifestSHA256
     } else {
+      digest = nil
       manifest = try OfflineBundleManager.decodeManifest(at: bundleURL)
     }
 
     let statsURL = bundleURL.appendingPathComponent(manifest.components.latentStats.weightsFile)
     let stats = (try? OfflineLatentStats.load(from: statsURL)) ?? .identity
-    let loaded = try await OfflineBundleManager.loadCoreMLModels(from: bundleURL, manifest: manifest)
+    let loaded = try await OfflineBundleManager.loadCoreMLModels(from: bundleURL, manifest: manifest, verifiedDigest: digest)
     return try OfflineMotionSynthesizer(
       loadedModels: loaded,
       manifest: manifest,
@@ -330,6 +346,7 @@ public actor OfflineMotionSynthesizer {
       )
     }
 
+    guard let cfmModel else { throw OfflineMotionSynthesizerError.missingCFMModel }
     let T = spec.frames
     let D = spec.latentDim
     let L = spec.condLen
@@ -685,28 +702,8 @@ public actor OfflineMotionSynthesizer {
     let stitchMs = (CFAbsoluteTimeGetCurrent() - stitchT0) * 1000.0
 
     guard let stitched = stitchedOpt, stitched.totalFrames > 0 else {
-      // Zero matched lexicon keys (e.g., pure OOV slang): emit a calm 36-frame neutral rest pose
-      // instead of feeding random noise into CFM.
-      let neutralFrames = (0..<36).map { _ in
-        MotionWireV3.Frame(
-          root: .zero,
-          rotations: [MotionWireV3.Rotation6D](repeating: .identity, count: 55),
-          face: [Double](repeating: 0, count: 52),
-          contactWord: 0,
-          boneMask: Self.fullBoneMask55,
-          faceMask: Self.fullFaceMask52
-        )
-      }
-      return try packageSynthesizedFrames(
-        frames: neutralFrames,
-        plan: plan,
-        matchedControls: plan.controlTags + ["[LEXICON_OOV_REST]"],
-        modelLabel: "OpenDeaf1-0.8B-Offline-Lexicon4235",
-        stage1Ms: stitchMs,
-        vaeMs: 0,
-        totalT0: totalT0,
-        validRotationCount: neutralFrames.count * 55
-      )
+      // A neutral hold would falsely report that the phrase had been signed.
+      throw OfflineMotionSynthesizerError.noLexiconMatch
     }
 
     let totalFrames = stitched.totalFrames
@@ -1046,7 +1043,7 @@ public actor OfflineMotionSynthesizer {
         } else {
           maxStep = 0.42  // finger joints (preserve crisp handshapes)
         }
-        var qPrev = quats[f - 1][b]
+        let qPrev = quats[f - 1][b]
         var qCur = quats[f][b]
         if simd_dot(qPrev.vector, qCur.vector) < 0 {
           qCur = simd_quatd(vector: -qCur.vector)

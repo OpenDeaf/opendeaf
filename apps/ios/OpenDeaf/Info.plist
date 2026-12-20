@@ -30,13 +30,15 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>OpenDeaf connects to your local OpenDeaf bridge or Mac relay server on the local Wi-Fi network for private low-latency neural sign generation.</string>
+	<string>OpenDeaf connects to your Spark GB10 or Mac relay server on the local Wi-Fi network for private low-latency neural sign generation.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>OpenDeaf uses the camera to track your hands and facial expressions for live sign recognition and private on-device recording.</string>
+	<string>影相掃描文字或錄製手語。 / OpenDeaf uses the camera for on-device text scanning, live sign recognition and private recording.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>OpenDeaf uses the microphone when Voice is active to transcribe spoken Cantonese, Mandarin, or English into captions.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>OpenDeaf transcribes spoken speech into clear large captions before generating or matching any signs.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>讀取所選相片喺裝置辨識文字。 / Recognize text in selected photos on this device.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>OpenDeaf saves exported sign language GIFs and looping videos to your Photos library so you can send and keep them in WhatsApp or Messages.</string>
 	<key>LSApplicationQueriesSchemes</key>

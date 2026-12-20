@@ -4,7 +4,7 @@ import UIKit
 // MARK: - Hex Color
 
 extension Color {
-    /// Creates a color from a 24-bit RGB hex literal, e.g. `Color(hex: 0x2DD4BF)`.
+    /// Creates a color from a 24-bit RGB hex literal, e.g. `Color(hex: 0x64E3D0)`.
     public init(hex: UInt32, opacity: Double = 1) {
         self.init(
             .sRGB,
@@ -55,7 +55,7 @@ public struct OpenDeafTheme: Equatable, Sendable {
 
     public init(isLight: Bool) {
         self.isLight = isLight
-        neural = Color(hex: 0x2DD4BF)
+        neural = Color(hex: 0x64E3D0)
         personal = Color(hex: 0x34D399)
         amber = Color(hex: 0xF59E0B)
         crimson = Color(hex: 0xF43F5E)
@@ -68,25 +68,25 @@ public struct OpenDeafTheme: Equatable, Sendable {
             strokeStrong = Color(hex: 0xCBC8BF)
             textPrimary = Color(hex: 0x111318)
             textSecondary = Color(hex: 0x454C5C)
-            textTertiary = Color(hex: 0x767D8D)
+            textTertiary = Color(hex: 0x5C6574)
             inverseText = Color(hex: 0xFFFFFF)
             slate = Color(hex: 0x525B6E)
-            neuralInk = Color(hex: 0x0D9488)
-            personalInk = Color(hex: 0x059669)
+            neuralInk = Color(hex: 0x006E64)
+            personalInk = Color(hex: 0x047653)
             amberInk = Color(hex: 0xB45309)
             crimsonInk = Color(hex: 0xBE123C)
             shadow = Color(hex: 0x111318, opacity: 0.06)
         } else {
-            canvas = Color(hex: 0x0A0B0F)
+            canvas = Color(hex: 0x0B1019)
             canvasDeep = Color(hex: 0x050609)
-            card = Color(hex: 0x13161F)
-            cardRaised = Color(hex: 0x1B1F2B)
-            stroke = Color(hex: 0x222736)
+            card = Color(hex: 0x151E2B)
+            cardRaised = Color(hex: 0x202C3C)
+            stroke = Color(hex: 0x293649)
             strokeStrong = Color(hex: 0x31384B)
             textPrimary = Color(hex: 0xF5F7FB)
-            textSecondary = Color(hex: 0xA4ACB9)
-            textTertiary = Color(hex: 0x6E7688)
-            inverseText = Color(hex: 0x0A0B0F)
+            textSecondary = Color(hex: 0xBBC5D4)
+            textTertiary = Color(hex: 0x929DB2)
+            inverseText = Color(hex: 0x0B1019)
             slate = Color(hex: 0x8B95A9)
             neuralInk = Color(hex: 0x5EEAD4)
             personalInk = Color(hex: 0x6EE7B7)
@@ -95,6 +95,9 @@ public struct OpenDeafTheme: Equatable, Sendable {
             shadow = Color.black.opacity(0.42)
         }
     }
+
+    public var actionFill: Color { isLight ? neuralInk : neural }
+    public var stageGlow: Color { Color(hex: isLight ? 0xD4EBEE : 0x223951) }
 
     public static let obsidian = OpenDeafTheme(isLight: false)
     public static let daylight = OpenDeafTheme(isLight: true)
@@ -202,6 +205,26 @@ public enum OpenDeafHaptics {
         let generator = UISelectionFeedbackGenerator()
         generator.prepare()
         generator.selectionChanged()
+    }
+}
+
+private struct SettingsCard: ViewModifier {
+    @Environment(\.odTheme) private var theme
+    @Environment(\.displayScale) private var scale
+    let cornerRadius: CGFloat
+    let padding: CGFloat
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content.padding(padding)
+            .background(shape.fill(theme.card))
+            .overlay(shape.strokeBorder(theme.stroke, lineWidth: 1 / scale))
+    }
+}
+
+extension View {
+    func settingsCard(cornerRadius: CGFloat = OpenDeafLayout.cardRadius, padding: CGFloat = 16) -> some View {
+        modifier(SettingsCard(cornerRadius: cornerRadius, padding: padding))
     }
 }
 

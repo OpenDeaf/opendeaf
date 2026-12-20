@@ -1,3 +1,5 @@
+import AVFoundation
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -10,11 +12,21 @@ import UniformTypeIdentifiers
 struct DocumentTranslatorSheet: View {
   @EnvironmentObject private var vm: AppViewModel
   @Environment(\.odTheme) private var theme
+  @Environment(\.odLang) private var lang
   @Environment(\.dismiss) private var dismiss
 
+  private var l: L10n { L10n(lang) }
+
   private enum InputMode: String, CaseIterable, Hashable {
-    case paste = "貼上文字"
-    case upload = "上載文件"
+    case paste
+    case upload
+
+    func title(_ l: L10n) -> String {
+      switch self {
+      case .paste: return l.docTabPaste
+      case .upload: return l.docTabUpload
+      }
+    }
   }
 
   @State private var inputMode: InputMode = .paste
@@ -30,7 +42,7 @@ struct DocumentTranslatorSheet: View {
   @State private var docHealth: DocHealthResponse?
   @State private var isTranslating = false
   @State private var result: DocTranslateResponse?
-  @State private var errorMessage: String?
+  @State private var translationError: Error?
   @State private var translateTask: Task<Void, Never>?
 
   private static let allowedDocumentTypes: [UTType] = {
@@ -41,41 +53,59 @@ struct DocumentTranslatorSheet: View {
     return types
   }()
 
-  private static let sampleNotices: [(title: String, domain: DocDomain, strict: Bool, text: String)] = [
+  private var sampleNotices: [(title: String, domain: DocDomain, strict: Bool, text: String)] { [
     (
-      "長者津貼通告",
+      l.t("津貼通告", "津贴通知", "Allowance notice"),
       .civic,
       true,
-      "# 香港特區政府長者津貼通告\n\n本計劃不斷進步，每名合資格長者可獲 HK$12,500 津貼。\n現時仲未截止，長者唔使親身排隊，查詢請致電 1823。"
+      l.t("每名合資格長者可獲 HK$12,500 津貼。申請尚未截止，毋須親身排隊。", "每名合资格长者可获 HK$12,500 津贴。申请尚未截止，无需亲自排队。", "Eligible seniors can receive HK$12,500. Applications are still open. No in-person queue is required.")
     ),
     (
-      "醫院轉介通知",
+      l.t("醫院轉介", "医院转诊", "Hospital referral"),
       .medical,
       true,
-      "病人畀醫生轉介到專科門診覆診，請於 2026年5月15日 上午 9:30 到達。\n覆診前 8 小時不得進食，但唔使停服日常降血壓藥。"
+      l.t("專科覆診時間為 5 月 15 日上午 9:30。請攜帶轉介信。", "专科复诊时间为 5 月 15 日上午 9:30。请携带转诊信。", "Your appointment is on May 15 at 9:30 am. Bring your referral letter.")
     ),
     (
-      "港聞天氣消息",
+      l.t("本地新聞", "本地新闻", "Local news"),
       .news,
       false,
-      "今日天氣幾好，市民可以去公園散步。\n港鐵維持正常班次，車費維持 HK$12，恒指上升 15.5%。"
+      l.t("今日天氣晴朗，港鐵維持正常班次。", "今天天气晴朗，港铁维持正常班次。", "Sunny skies today. Trains are running on schedule.")
     ),
-  ]
+  ] }
 
   var body: some View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
+          HStack(spacing: 10) {
+            ScanPhotoButton { result, allowSpark in
+              vm.submitScan(result, allowSpark: allowSpark)
+              dismiss()
+            }
+            VStack(alignment: .leading, spacing: 2) {
+              Text(l.scanTextTitle)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(theme.textPrimary)
+              Text(l.scanAndSignSubtitle)
+                .font(.system(size: 12))
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+          }
+          .glassCard(cornerRadius: 18, padding: 12)
+          .disabled(isTranslating)
           headerStatusCard
 
           if vm.offlineBundleManager.offlineModeEnabled {
             offlineModeNoticeCard
           }
 
-          inputCard
+          inputCard.disabled(isTranslating)
 
-          if let errorMessage {
-            errorBanner(errorMessage)
+          if let translationError {
+            errorBanner(l.documentError(translationError))
           }
 
           if let result {
@@ -90,16 +120,11 @@ struct DocumentTranslatorSheet: View {
       }
       .background(theme.canvas.ignoresSafeArea())
       .scrollDismissesKeyboard(.interactively)
-      .navigationTitle("文件 / PDF 手語翻譯")
+      .navigationTitle(l.docNavTitle)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .topBarLeading) {
-          if let health = docHealth, health.isHealthy {
-            TagChip("Clean-Room V3", systemImage: "checkmark.seal.fill", tint: theme.personalInk)
-          }
-        }
         ToolbarItem(placement: .topBarTrailing) {
-          Button("完成") {
+          Button(l.done) {
             translateTask?.cancel()
             dismiss()
           }
@@ -108,6 +133,10 @@ struct DocumentTranslatorSheet: View {
         }
       }
     }
+    .onChange(of: pastedText) { _, _ in result = nil }
+    .onChange(of: inputMode) { _, _ in result = nil }
+    .onChange(of: domain) { _, _ in result = nil }
+    .onChange(of: civicStrict) { _, _ in result = nil }
     .fileImporter(
       isPresented: $showFileImporter,
       allowedContentTypes: Self.allowedDocumentTypes,
@@ -135,10 +164,10 @@ struct DocumentTranslatorSheet: View {
           .frame(width: 40, height: 40)
           .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.neural.opacity(0.14)))
         VStack(alignment: .leading, spacing: 2) {
-          Text("香港政府通告 · 醫療單張 · 新聞文件")
+          Text(l.docHeaderTitle)
             .font(.system(size: 15, weight: .bold))
             .foregroundStyle(theme.textPrimary)
-          Text("支援 PDF、DOCX、TXT、MD、HTML · 精確數值 + 六態否定 + V1–V6 雙向核驗")
+          Text(l.docHeaderSubtitle)
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(theme.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -146,7 +175,7 @@ struct DocumentTranslatorSheet: View {
       }
       if let health = docHealth {
         HStack(spacing: 6) {
-          TagChip(health.licenseFirewall, systemImage: "lock.shield", tint: theme.neuralInk)
+          TagChip(health.isHealthy ? l.statusConnected : l.statusOffline, systemImage: "lock.shield", tint: theme.neuralInk)
           TagChip(health.supportedFormats.map { $0.uppercased() }.joined(separator: " · "), tint: theme.textSecondary)
         }
       }
@@ -160,13 +189,13 @@ struct DocumentTranslatorSheet: View {
         .font(.system(size: 18, weight: .bold))
         .foregroundStyle(theme.amberInk)
       VStack(alignment: .leading, spacing: 3) {
-        Text("飛行離線模式已開啟")
+        Text(l.docOfflineTitle)
           .font(.system(size: 13, weight: .bold))
           .foregroundStyle(theme.amberInk)
         Text(
           vm.offlineBundleManager.canSynthesizeOffline
-            ? "整份 PDF/DOCX 雲端核驗需要連接 Bridge 伺服器；您可直接於主舞台輸入或貼上單句，系統將透過本機 CoreML (ANE) 離線合成 3D 香港手語。"
-            : "文件上載與多句 V1–V6 雲端核驗需要連接 Bridge 伺服器；您仍可於設定中暫時關閉離線模式，或安裝已驗證 .opendeaf 模型包於主舞台離線合成。"
+            ? l.docOfflineWithBundle
+            : l.docOfflineNoBundle
         )
           .font(.system(size: 12, weight: .medium))
           .foregroundStyle(theme.textSecondary)
@@ -187,20 +216,20 @@ struct DocumentTranslatorSheet: View {
         items: InputMode.allCases,
         selection: inputMode,
         tint: theme.neural,
-        title: { $0.rawValue },
+        title: { $0.title(l) },
         onSelect: { inputMode = $0 }
       )
 
       if inputMode == .paste {
         VStack(alignment: .leading, spacing: 8) {
           HStack {
-            SectionLabel("文件原文", systemImage: "text.alignleft")
+            SectionLabel(l.docSourceTextLabel, systemImage: "text.alignleft")
             Spacer()
             if !pastedText.isEmpty {
-              Button("清除") {
+              Button(l.clear) {
                 pastedText = ""
                 result = nil
-                errorMessage = nil
+                translationError = nil
               }
               .font(OpenDeafType.monoSmall)
               .foregroundStyle(theme.textTertiary)
@@ -215,7 +244,7 @@ struct DocumentTranslatorSheet: View {
               .frame(minHeight: 132, maxHeight: 220)
               .padding(8)
             if pastedText.isEmpty {
-              Text("貼上政府通告、醫院覆診信、新聞或 Markdown / HTML 文件…")
+              Text(l.docPastePlaceholder)
                 .font(.system(size: 14))
                 .foregroundStyle(theme.textTertiary)
                 .padding(.horizontal, 13)
@@ -226,33 +255,26 @@ struct DocumentTranslatorSheet: View {
           .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.isLight ? theme.canvas : theme.canvasDeep.opacity(0.85)))
           .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(theme.stroke, lineWidth: 1))
 
-          ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-              ForEach(Self.sampleNotices, id: \.title) { sample in
-                Button {
-                  OpenDeafHaptics.selection()
-                  pastedText = sample.text
-                  domain = sample.domain
-                  civicStrict = sample.strict
-                  errorMessage = nil
-                } label: {
-                  Label(sample.title, systemImage: "doc.badge.plus")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.neuralInk)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(theme.neural.opacity(0.12)))
-                    .overlay(Capsule().strokeBorder(theme.neural.opacity(0.35), lineWidth: 1))
-                }
-                .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.94, haptic: nil))
+          Menu {
+            ForEach(sampleNotices, id: \.title) { sample in
+              Button(sample.title) {
+                OpenDeafHaptics.selection()
+                pastedText = sample.text
+                domain = sample.domain
+                civicStrict = sample.strict
+                translationError = nil
               }
             }
+          } label: {
+            Label(l.t("試用範例文字", "试用示例文本", "Try a sample document"), systemImage: "doc.badge.plus")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(theme.neuralInk)
+              .frame(minHeight: 36)
           }
-          .scrollClipDisabled()
         }
       } else {
         VStack(alignment: .leading, spacing: 10) {
-          SectionLabel("選擇檔案（≤ 10 MB）", systemImage: "folder.badge.plus")
+          SectionLabel(l.docChooseFileLabel, systemImage: "folder.badge.plus")
           Button {
             OpenDeafHaptics.impact(.light)
             showFileImporter = true
@@ -264,16 +286,16 @@ struct DocumentTranslatorSheet: View {
                 .frame(width: 44, height: 44)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.neural.opacity(0.14)))
               VStack(alignment: .leading, spacing: 2) {
-                Text(selectedFileName ?? "選擇 PDF / DOCX / TXT / MD / HTML 檔案")
+                Text(selectedFileName ?? l.docChooseFilePlaceholder)
                   .font(.system(size: 14, weight: .semibold))
                   .foregroundStyle(theme.textPrimary)
-                  .lineLimit(1)
+                  .lineLimit(2)
                 if let bytes = selectedFileBytes {
                   Text(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
                     .font(OpenDeafType.monoSmall)
                     .foregroundStyle(theme.neuralInk)
                 } else {
-                  Text("點擊瀏覽「檔案」App · 支援純淨 Apache-2.0 解析")
+                  Text(l.docChooseFileHint)
                     .font(.system(size: 12))
                     .foregroundStyle(theme.textTertiary)
                 }
@@ -295,12 +317,12 @@ struct DocumentTranslatorSheet: View {
       }
 
       VStack(alignment: .leading, spacing: 8) {
-        SectionLabel("文件類別", systemImage: "tag")
+        SectionLabel(l.docDomainLabel, systemImage: "tag")
         PillSegmentedControl(
           items: DocDomain.allCases,
           selection: domain,
           tint: theme.neural,
-          title: { $0.displayTitle },
+          title: { l.docDomainTitle($0) },
           onSelect: { next in
             domain = next
             if next.isHighStakesDefault { civicStrict = true }
@@ -310,10 +332,10 @@ struct DocumentTranslatorSheet: View {
 
       Toggle(isOn: $civicStrict) {
         VStack(alignment: .leading, spacing: 2) {
-          Text("嚴格政務 / 高風險核驗 (Civic Strict)")
+          Text(l.docStrictTitle)
             .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(theme.textPrimary)
-          Text("強制升級至 Tier 2 Pro 並啟用 Fail-Closed 雙語衝突與歧義攔截")
+          Text(l.docStrictDesc)
             .font(.system(size: 12))
             .foregroundStyle(theme.textSecondary)
         }
@@ -329,10 +351,10 @@ struct DocumentTranslatorSheet: View {
             ProgressView()
               .controlSize(.small)
               .tint(theme.inverseText)
-            Text("正在解析與核驗 V1–V6…")
+            Text(l.docTranslating)
           } else {
             Image(systemName: "sparkles")
-            Text(inputMode == .paste ? "翻譯為 HKSL 結構化手語計劃" : "上載並翻譯文件")
+            Text(inputMode == .paste ? l.docTranslateButtonPaste : l.docTranslateButtonUpload)
           }
         }
         .font(.system(size: 15, weight: .bold))
@@ -379,7 +401,7 @@ struct DocumentTranslatorSheet: View {
       }
 
       HStack {
-        SectionLabel("分段手語計劃 (\(res.clauses.count) 句)", systemImage: "list.bullet.rectangle")
+        SectionLabel(l.docClausesHeading(count: res.clauses.count), systemImage: "list.bullet.rectangle")
         Spacer()
         Text(res.signLanguage.uppercased())
           .font(OpenDeafType.monoSmall)
@@ -401,20 +423,16 @@ struct DocumentTranslatorSheet: View {
         .frame(width: 36, height: 36)
         .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(theme.crimson))
       VStack(alignment: .leading, spacing: 4) {
-        Text(res.abstain ? "高風險內容已自動攔截（Fail-Closed）" : "高風險政務／醫療／法律文件提醒")
+        Text(res.abstain ? l.docHighStakesAbstainTitle : l.docHighStakesNoticeTitle)
           .font(.system(size: 14, weight: .heavy))
           .foregroundStyle(theme.crimsonInk)
         if res.abstain, let reason = res.abstainReason, !reason.isEmpty {
-          Text("攔截原因：\(reason)")
+          Text(l.t("攔截原因", "拦截原因", "Reason") + " · " + reason)
             .font(.system(size: 12, weight: .semibold, design: .monospaced))
             .foregroundStyle(theme.textPrimary)
             .fixedSize(horizontal: false, vertical: true)
         }
-        Text(
-          res.abstain
-            ? "為保障準確性，系統已停止輸出 3D 動畫影格（frames = 0）。請以文字核對原文並由香港註冊手語傳譯員確認。"
-            : "此文件屬高風險範疇（\(res.domain)），播放手語時請同時核對原文數值、日期及法律條款，必要時諮詢註冊手語傳譯員。"
-        )
+        Text(res.abstain ? l.interpreterReminderBody : l.criticalDetailsFootnote)
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(theme.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -434,10 +452,10 @@ struct DocumentTranslatorSheet: View {
         .frame(width: 32, height: 32)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.amber.opacity(0.16)))
       VStack(alignment: .leading, spacing: 2) {
-        Text("私隱保護已啟用 (PCPD)")
+        Text(l.docPiiBannerTitle)
           .font(.system(size: 13, weight: .bold))
           .foregroundStyle(theme.amberInk)
-        Text("已自動偵測並遮蔽 \(count) 處個人識別資料（如香港身份證、私人電話等），原文雜湊仍保留供核驗。")
+        Text(l.docPiiDetail(count: count))
           .font(.system(size: 12, weight: .medium))
           .foregroundStyle(theme.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -452,24 +470,24 @@ struct DocumentTranslatorSheet: View {
   private func summaryMetricsCard(_ res: DocTranslateResponse) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        SectionLabel("核驗摘要 · \(res.sourceFormat.uppercased())", systemImage: "checkmark.seal")
+        SectionLabel(l.t("核驗摘要", "核验摘要", "Verification") + " · " + res.sourceFormat.uppercased(), systemImage: "checkmark.seal")
         Spacer()
         TagChip(
-          res.verification.passed ? "V1–V6 通過" : "V1–V6 有違規",
+          res.verification.passed ? l.t("V1–V6 通過", "V1–V6 通过", "V1–V6 passed") : l.t("核驗未通過", "核验未通过", "Check failed"),
           systemImage: res.verification.passed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
           tint: res.verification.passed ? theme.personalInk : theme.crimsonInk
         )
       }
 
       LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
-        summaryStatTile(title: "分句數", value: "\(res.clauses.count)")
-        summaryStatTile(title: "耗時", value: String(format: "%.0f ms", res.latencyMs))
-        summaryStatTile(title: "規劃層", value: shortTierName(res.tierUsed))
-        summaryStatTile(title: "精確數量", value: "\(res.quantities.count)")
+        summaryStatTile(title: l.t("分句數", "分句数", "Clauses"), value: "\(res.clauses.count)")
+        summaryStatTile(title: l.t("耗時", "耗时", "Time"), value: String(format: "%.0f ms", res.latencyMs))
+        summaryStatTile(title: l.t("規劃層", "规划层", "Planner"), value: shortTierName(res.tierUsed))
+        summaryStatTile(title: l.t("精確數量", "精确数量", "Quantities"), value: "\(res.quantities.count)")
       }
 
       if let escReason = res.escalationReason, !escReason.isEmpty {
-        Text("已由 \(res.escalatedFrom ?? res.initialTier) 自動升級：\(escReason)")
+        Text(l.t("已升級", "已升级", "Escalated") + " · " + (res.escalatedFrom ?? res.initialTier) + " · " + escReason)
           .font(OpenDeafType.monoSmall)
           .foregroundStyle(theme.amberInk)
       }
@@ -496,7 +514,7 @@ struct DocumentTranslatorSheet: View {
 
   private func violationsCard(_ violations: [DocVerificationViolation]) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      SectionLabel("核驗違規項目", systemImage: "exclamationmark.octagon", tint: theme.crimsonInk)
+      SectionLabel(l.t("核驗違規項目", "核验违规项目", "Verification issues"), systemImage: "exclamationmark.octagon", tint: theme.crimsonInk)
       ForEach(violations) { v in
         VStack(alignment: .leading, spacing: 2) {
           Text("\(v.rule) · \(v.code)")
@@ -514,8 +532,8 @@ struct DocumentTranslatorSheet: View {
 
   private func clauseCard(_ clause: DocClausePlanV2, index: Int, response: DocTranslateResponse) -> some View {
     let statusTint = statusColor(clause.status6)
-    let canPlay = !response.abstain && clause.streamPayload != nil
-    let nmmCues = clause.nmmControls.activeCues
+    let canPlay = !response.abstain && response.verification.passed && clause.streamPayload != nil
+    let nmmCues = l.cues(clause.nmmControls)
 
     return VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 8) {
@@ -526,7 +544,7 @@ struct DocumentTranslatorSheet: View {
         HStack(spacing: 4) {
           Image(systemName: clause.status6.systemImage)
             .font(.system(size: 10, weight: .bold))
-          Text(clause.status6.badgeText)
+          Text(l.clauseStatus(clause.status6))
             .font(.system(size: 11, weight: .bold, design: .monospaced))
         }
         .foregroundStyle(statusTint)
@@ -557,7 +575,7 @@ struct DocumentTranslatorSheet: View {
           HStack(spacing: 6) {
             ForEach(clause.quantities) { q in
               HStack(spacing: 5) {
-                Text(q.kindLabel)
+                Text(l.quantityLabel(q.kind))
                   .font(.system(size: 10, weight: .bold))
                   .foregroundStyle(theme.inverseText)
                   .padding(.horizontal, 6)
@@ -579,7 +597,6 @@ struct DocumentTranslatorSheet: View {
             }
           }
         }
-        .scrollClipDisabled()
       }
 
       if !nmmCues.isEmpty || (clause.nmmControls.signLanguage == "hksl" && !clause.nmmControls.useHeadshake && clause.status6 != .asserted) {
@@ -589,11 +606,10 @@ struct DocumentTranslatorSheet: View {
               TagChip(cue, systemImage: "face.smiling", tint: theme.amberInk)
             }
             if clause.nmmControls.signLanguage == "hksl" && !clause.nmmControls.useHeadshake && clause.status6 != .asserted {
-              TagChip("HKSL 無搖頭安全 ✓", systemImage: "checkmark", tint: theme.personalInk)
+              TagChip(l.t("HKSL 無搖頭安全 ✓", "HKSL 无摇头", "HKSL · No headshake"), systemImage: "checkmark", tint: theme.personalInk)
             }
           }
         }
-        .scrollClipDisabled()
       }
 
       if !clause.directionalArcs.isEmpty {
@@ -621,12 +637,12 @@ struct DocumentTranslatorSheet: View {
         HStack(spacing: 6) {
           Image(systemName: canPlay ? "play.fill" : "hand.raised.slash")
             .font(.system(size: 12, weight: .bold))
-          Text(canPlay ? "用 3D 手語播放" : "已攔截 · 僅供文字閱覽")
+          Text(canPlay ? l.docPlayClauseButton : l.docBlockedClauseButton)
             .font(.system(size: 13, weight: .bold))
         }
         .foregroundStyle(canPlay ? theme.inverseText : theme.textTertiary)
         .frame(maxWidth: .infinity)
-        .frame(height: 40)
+        .frame(minHeight: 44)
         .background(
           RoundedRectangle(cornerRadius: 12, style: .continuous)
             .fill(canPlay ? (theme.isLight ? theme.textPrimary : theme.neural) : theme.cardRaised)
@@ -680,21 +696,22 @@ struct DocumentTranslatorSheet: View {
     switch selection {
     case .success(let urls):
       guard let url = urls.first else { return }
+      result = nil
       selectedFileURL = url
       selectedFileName = url.lastPathComponent
       let scoped = url.startAccessingSecurityScopedResource()
       defer { if scoped { url.stopAccessingSecurityScopedResource() } }
       let values = try? url.resourceValues(forKeys: [.fileSizeKey])
       selectedFileBytes = values?.fileSize
-      errorMessage = nil
+      translationError = nil
     case .failure(let error):
-      errorMessage = error.localizedDescription
+      translationError = error
     }
   }
 
   private func runTranslation() {
     translateTask?.cancel()
-    errorMessage = nil
+    translationError = nil
     isTranslating = true
 
     let serverURL = vm.serverURL
@@ -738,9 +755,150 @@ struct DocumentTranslatorSheet: View {
         return
       } catch {
         guard !Task.isCancelled else { return }
-        errorMessage = error.localizedDescription
+        translationError = error
         OpenDeafHaptics.notification(.error)
       }
+    }
+  }
+}
+
+struct ScanPhotoButton: View {
+  @EnvironmentObject private var vm: AppViewModel
+  @Environment(\.odTheme) private var theme
+  @Environment(\.odLang) private var lang
+  let onScan: (ScannedTextResult, Bool) -> Void
+  @State private var allowSpark = false
+  @State private var selection: PhotosPickerItem?
+  @State private var camera = false
+  @State private var library = false
+  @State private var busy = false
+  @State private var failure: String?
+  @State private var work: Task<Void, Never>?
+
+  private var l: L10n { L10n(lang) }
+
+  var body: some View {
+    Menu {
+      Section(l.scanOnDeviceSection) { sources(sendText: false) }
+      if vm.activeEngineMode == .sparkPro && vm.health.reachable {
+        Menu(l.scanSendToSparkMenu) { sources(sendText: true) }
+      }
+    } label: {
+      Group {
+        if busy {
+          ProgressView().controlSize(.mini)
+        } else {
+          Image(systemName: "camera.viewfinder")
+            .font(.system(size: 20, weight: .medium))
+            .foregroundStyle(theme.textPrimary)
+        }
+      }
+      .frame(width: 44, height: 44)
+      .contentShape(Rectangle())
+    }
+    .accessibilityLabel(l.scanTextTitle)
+    .disabled(busy)
+    .photosPicker(isPresented: $library, selection: $selection, matching: .images)
+    .onChange(of: selection) { _, item in
+      guard let item else { return }
+      selection = nil
+      read {
+        guard let data = try await item.loadTransferable(type: Data.self) else {
+          throw VisionTextScanner.ScanError.invalid
+        }
+        return try VisionTextScanner.scan(data)
+      }
+    }
+    .sheet(isPresented: $camera) {
+      TextCamera { image in
+        camera = false
+        if let image {
+          read {
+            guard let cgImage = image.cgImage else { throw VisionTextScanner.ScanError.invalid }
+            return try VisionTextScanner.scan(cgImage, orientation: image.exifOrientation)
+          }
+        }
+      }
+    }
+    .alert(l.scanTextTitle, isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+      Button(l.ok) { failure = nil }
+    } message: { Text(failure ?? "") }
+    .onDisappear { work?.cancel() }
+  }
+
+  @ViewBuilder private func sources(sendText: Bool) -> some View {
+    Button(l.choosePhoto, systemImage: "photo") {
+      allowSpark = sendText
+      library = true
+    }
+    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+      Button(l.takePhoto, systemImage: "camera") {
+        allowSpark = sendText
+        Task {
+          if await AVCaptureDevice.requestAccess(for: .video) {
+            camera = true
+          } else {
+            failure = l.scanCameraPermissionDenied
+          }
+        }
+      }
+    }
+  }
+
+  private func read(_ recognize: @escaping @Sendable () async throws -> ScannedTextResult) {
+    busy = true
+    work = Task { @MainActor in
+      defer { busy = false }
+      do {
+        let result = try await Task.detached(priority: .userInitiated, operation: recognize).value
+        guard !Task.isCancelled else { return }
+        onScan(result, allowSpark)
+      } catch {
+        if !Task.isCancelled {
+          failure = (error as? VisionTextScanner.ScanError) == .blank
+            ? l.t("未能辨識文字，請靠近再影。", "未能识别文字，请靠近重拍。", "No clear text. Move closer and try again.")
+            : l.t("未能讀取相片，請再試。", "无法读取照片，请重试。", "Couldn’t read this photo. Try again.")
+        }
+      }
+    }
+  }
+}
+
+private struct TextCamera: UIViewControllerRepresentable {
+  let finish: (UIImage?) -> Void
+
+  final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+    let finish: (UIImage?) -> Void
+    init(_ finish: @escaping (UIImage?) -> Void) { self.finish = finish }
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { finish(nil) }
+    func imagePickerController(_ picker: UIImagePickerController,
+                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+      finish(info[.originalImage] as? UIImage)
+    }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator(finish) }
+  func makeUIViewController(context: Context) -> UIImagePickerController {
+    let picker = UIImagePickerController()
+    picker.sourceType = .camera
+    picker.delegate = context.coordinator
+    return picker
+  }
+  func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
+}
+
+private extension UIImage {
+  var exifOrientation: CGImagePropertyOrientation {
+    switch imageOrientation {
+    case .up: .up
+    case .down: .down
+    case .left: .left
+    case .right: .right
+    case .upMirrored: .upMirrored
+    case .downMirrored: .downMirrored
+    case .leftMirrored: .leftMirrored
+    case .rightMirrored: .rightMirrored
+    @unknown default: .up
     }
   }
 }

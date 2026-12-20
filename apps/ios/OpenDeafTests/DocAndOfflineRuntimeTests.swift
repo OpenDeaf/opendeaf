@@ -550,6 +550,7 @@ final class DocAndOfflineRuntimeTests: XCTestCase {
       autoScan: true
     )
 
+    await manager.waitForScan()
     XCTAssertEqual(manager.installedBundles.count, 1)
     XCTAssertEqual(manager.activeBundle?.name, "OpenDeaf1-0.8B")
     XCTAssertTrue(manager.activeBundle?.isVerified == true)
@@ -734,12 +735,12 @@ final class DocAndOfflineRuntimeTests: XCTestCase {
     payload.append(Data(bytes: &hdrLen, count: 8))
     payload.append(headerBytes)
     for i in 0..<112 {
-      var v = Float(i) * 0.01
+      let v = Float(i) * 0.01
       var bits = v.bitPattern.littleEndian
       payload.append(Data(bytes: &bits, count: 4))
     }
     for i in 0..<112 {
-      var v = Float(1.0 + Double(i) * 0.005)
+      let v = Float(1.0 + Double(i) * 0.005)
       var bits = v.bitPattern.littleEndian
       payload.append(Data(bytes: &bits, count: 4))
     }

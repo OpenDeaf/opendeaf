@@ -100,7 +100,7 @@ def generate_xcodeproj() -> None:
     resources = sorted(
         p.relative_to(IOS_ROOT)
         for p in (APP_DIR / "Resources").iterdir()
-        if p.is_file() and p.suffix.lower() in {".json", ".vrm", ".od3m"}
+        if p.is_file() and p.suffix.lower() in {".json", ".vrm", ".od3m", ".xcstrings"}
     )
     assets_rel = Path("OpenDeaf/Assets.xcassets")
 
@@ -145,7 +145,7 @@ def generate_xcodeproj() -> None:
         register_in_group(rel, fid)
 
     for rel in resources:
-        ftype = "text.json" if rel.suffix.lower() == ".json" else "file"
+        ftype = {".json": "text.json", ".xcstrings": "text.json.xcstrings"}.get(rel.suffix.lower(), "file")
         fid = add_file_ref(rel, ftype)
         bid = add_build_file(rel, fid, "Resources")
         app_resources_ids.append((bid, rel.name))
@@ -384,6 +384,8 @@ def generate_xcodeproj() -> None:
 \t\t\thasScannedForEncodings = 0;
 \t\t\tknownRegions = (
 \t\t\t\ten,
+\t\t\t\t"zh-Hant",
+\t\t\t\t"zh-Hans",
 \t\t\t\tBase,
 \t\t\t);
 \t\t\tmainGroup = {main_group_id};

@@ -101,7 +101,7 @@ public final class OfflineLexiconBank: @unchecked Sendable {
 
   public init(directoryURL: URL) throws {
     let jsonURL = directoryURL.appendingPathComponent("hksl_lexicon_v3.json")
-    let rawJSON = try Data(contentsOf: jsonURL)
+    let rawJSON = try Data(contentsOf: jsonURL, options: .mappedIfSafe)
     let index = try JSONDecoder().decode(IndexPayload.self, from: rawJSON)
 
     let binURL = directoryURL.appendingPathComponent(index.binFile)
@@ -140,10 +140,15 @@ public final class OfflineLexiconBank: @unchecked Sendable {
 
   /// Convenience loader scanning `<bundleURL>/lexicon/` for `hksl_lexicon_v3.json`.
   public static func loadIfPresent(fromBundleAt bundleURL: URL) -> OfflineLexiconBank? {
+    try? openIfPresent(fromBundleAt: bundleURL)
+  }
+
+  /// An absent bank allows the CFM fallback. A malformed installed bank must surface an error.
+  static func openIfPresent(fromBundleAt bundleURL: URL) throws -> OfflineLexiconBank? {
     let lexDir = bundleURL.appendingPathComponent("lexicon", isDirectory: true)
     let jsonURL = lexDir.appendingPathComponent("hksl_lexicon_v3.json")
     guard FileManager.default.fileExists(atPath: jsonURL.path) else { return nil }
-    return try? OfflineLexiconBank(directoryURL: lexDir)
+    return try OfflineLexiconBank(directoryURL: lexDir)
   }
 
   /// Resolves a single surface token to one or more canonical `(matchedKey, clipID)` entries.

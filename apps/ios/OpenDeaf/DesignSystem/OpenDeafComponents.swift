@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - Section Label
 
-/// Small tracked mono instrument label used to title regions ("DAD'S CAPTION", "SPEED").
+
 public struct SectionLabel: View {
     var text: String
     var systemImage: String?
@@ -18,13 +18,13 @@ public struct SectionLabel: View {
     public var body: some View {
         HStack(spacing: 5) {
             if let systemImage {
-                Image(systemName: systemImage).font(.system(size: 10, weight: .bold))
+                Image(systemName: systemImage).font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(tint ?? theme.neuralInk)
             }
-            Text(text.uppercased())
-                .font(OpenDeafType.label)
-                .tracking(1.1)
+            Text(text)
+                .font(.system(size: 15, weight: .semibold))
         }
-        .foregroundStyle(tint ?? theme.textTertiary)
+        .foregroundStyle(tint ?? theme.textPrimary)
         .accessibilityAddTraits(.isHeader)
     }
 }
@@ -131,7 +131,7 @@ public struct SelectablePill: View {
             .foregroundStyle(isSelected ? selectedInk : theme.textSecondary)
             .padding(.horizontal, expands ? 5 : 10)
             .padding(.vertical, subtitle == nil ? 7 : 6)
-            .frame(maxWidth: expands ? .infinity : nil, minHeight: 32)
+            .frame(maxWidth: expands ? .infinity : nil, minHeight: expands ? 40 : 32)
             .background { highlight }
             .contentShape(Capsule())
         }
@@ -149,13 +149,11 @@ public struct SelectablePill: View {
         if isSelected {
             if let namespace {
                 Capsule()
-                    .fill(theme.isLight ? theme.textPrimary : accent)
+                    .fill(theme.isLight ? theme.actionFill : accent)
                     .matchedGeometryEffect(id: groupID, in: namespace)
-                    .shadow(color: accent.opacity(theme.isLight ? 0 : 0.35), radius: 8)
             } else {
                 Capsule()
-                    .fill(theme.isLight ? theme.textPrimary : accent)
-                    .shadow(color: accent.opacity(theme.isLight ? 0 : 0.35), radius: 8)
+                    .fill(theme.isLight ? theme.actionFill : accent)
             }
         } else {
             Capsule().fill(Color.clear)
@@ -214,7 +212,7 @@ public struct PillSegmentedControl<Item: Hashable>: View {
             }
         }
         .padding(3)
-        .background(Capsule().fill(theme.isLight ? theme.canvasDeep : theme.canvasDeep.opacity(0.8)))
+        .background(Capsule().fill(theme.isLight ? theme.canvasDeep : theme.canvasDeep.opacity(0.6)))
         .overlay(Capsule().strokeBorder(theme.stroke, lineWidth: 1))
     }
 }
@@ -286,6 +284,7 @@ public struct AmbientGlow: View {
 // MARK: - Confidence Ring
 
 public struct ConfidenceRing: View {
+    @Environment(\.odLang) private var language
     var value: Double
     var tint: Color
     var size: CGFloat
@@ -318,7 +317,8 @@ public struct ConfidenceRing: View {
         .frame(width: size, height: size)
         .animation(.spring(response: 0.6, dampingFraction: 0.8), value: clamped)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Confidence \(Int((clamped * 100).rounded())) percent")
+        .accessibilityLabel(L10n(language).t("信心度", "置信度", "Confidence"))
+        .accessibilityValue(Text(clamped, format: .percent.precision(.fractionLength(0))))
     }
 }
 
@@ -401,7 +401,7 @@ public struct StatusToast: View {
             Text(text)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(theme.textPrimary)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
         }
         .padding(.horizontal, 14)
@@ -413,6 +413,44 @@ public struct StatusToast: View {
         .overlay(Capsule().strokeBorder(theme.strokeStrong.opacity(0.7), lineWidth: 0.75))
         .shadow(color: theme.shadow, radius: 14, y: 6)
         .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Live Pulsing Ring (Continuous Mode Mic Indicator)
+
+/// Gentle animated concentric ring used around the microphone button in Continuous (`Live`) mode
+/// so users can feel calm, confident awareness of live listening state without visual harshness.
+public struct LivePulseRing: View {
+    var color: Color
+    var isRecording: Bool
+    var size: CGFloat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(color: Color, isRecording: Bool, size: CGFloat = 36) {
+        self.color = color
+        self.isRecording = isRecording
+        self.size = size
+    }
+
+    public var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { timeline in
+            let period = isRecording ? 1.35 : 2.6
+            let phase = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
+            ZStack {
+                if !reduceMotion {
+                    Circle()
+                        .stroke(color.opacity((isRecording ? 0.55 : 0.32) * (1 - phase)), lineWidth: isRecording ? 2.2 : 1.5)
+                        .frame(width: size + 2, height: size + 2)
+                        .scaleEffect(1.0 + (isRecording ? 0.38 : 0.22) * phase)
+                }
+                Circle()
+                    .stroke(color.opacity(isRecording ? 0.72 : 0.45), lineWidth: 1.4)
+                    .frame(width: size + 4, height: size + 4)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

@@ -196,6 +196,8 @@ private struct CameraStage: View {
 }
 
 private struct SimulatorHint: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     @Environment(\.odTheme) private var theme
 
     var body: some View {
@@ -203,10 +205,10 @@ private struct SimulatorHint: View {
             Image(systemName: "figure.wave")
                 .font(.system(size: 40, weight: .light))
                 .foregroundStyle(theme.neural.opacity(0.8))
-            Text("Studio mode")
+            Text(l.t("示範模式", "演示模式", "Studio mode"))
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(theme.textPrimary)
-            Text("No camera here. Tap **Demo Sign** to run the full pipeline instantly.")
+            Text(l.t("沒有可用的相機，請輕觸「示範手語」試用。", "没有可用的相机，请轻点“演示手语”试用。", "No camera here. Tap **Demo Sign** to run the full pipeline instantly."))
                 .font(.system(size: 14))
                 .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -220,6 +222,8 @@ private struct SimulatorHint: View {
 // MARK: Top HUD
 
 private struct CameraTopHUD: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
     var hasCamera: Bool
@@ -285,14 +289,14 @@ private struct CameraTopHUD: View {
                 }
             }
             .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
-            .accessibilityLabel("Conversation history, \(vm.messages.count) messages")
+            .accessibilityLabel(l.t("對話記錄", "对话记录", "History") + " · \(vm.messages.count)")
         }
         .padding(.top, 8)
     }
 
     private var readinessText: String {
-        if vm.isRecordingSign { return "Recording" }
-        return hasCamera ? "Camera ready" : "Studio mode"
+        if vm.isRecordingSign { return l.t("錄製中", "录制中", "Recording") }
+        return hasCamera ? l.t("相機已就緒", "相机已就绪", "Camera ready") : l.t("示範模式", "演示模式", "Studio mode")
     }
 }
 
@@ -312,6 +316,8 @@ private struct HUDPill<Content: View>: View {
 // MARK: Bottom Controls
 
 private struct CameraBottomControls: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
 
@@ -325,8 +331,8 @@ private struct CameraBottomControls: View {
 
             HStack(alignment: .center, spacing: 12) {
                 StudioActionPill(
-                    title: "Demo Sign",
-                    subtitle: "Instant test",
+                    title: l.t("示範手語", "演示手语", "Demo Sign"),
+                    subtitle: l.t("立即試用", "立即试用", "Instant test"),
                     systemImage: "wand.and.stars",
                     tint: theme.personal,
                     isBusy: false
@@ -348,7 +354,7 @@ private struct CameraBottomControls: View {
                 .disabled(vm.isRequestingSlt)
 
                 StudioActionPill(
-                    title: "Recognize",
+                    title: l.t("辨識手語", "识别手语", "Recognize"),
                     subtitle: "GB10 · OpenSign SLT",
                     systemImage: "text.viewfinder",
                     tint: theme.neural,
@@ -364,9 +370,9 @@ private struct CameraBottomControls: View {
     }
 
     private var hintText: String {
-        if vm.isRequestingSlt { return "Reading your signs on Spark GB10…" }
-        if vm.isRecordingSign { return "Signing… tap stop when you're done" }
-        return "Tap record and sign, or try Demo Sign"
+        if vm.isRequestingSlt { return l.t("正在使用 Spark GB10 辨識手語…", "正在使用 Spark GB10 识别手语…", "Reading your signs on Spark GB10…") }
+        if vm.isRecordingSign { return l.t("錄製中，完成後請輕觸停止。", "录制中，完成后请轻点停止。", "Signing… tap stop when you're done") }
+        return l.t("按錄製開始打手語，或試用示範。", "轻点录制开始打手语，或试用演示。", "Tap record and sign, or try Demo Sign")
     }
 }
 
@@ -419,6 +425,8 @@ private struct StudioActionPill: View {
 
 /// Big tactile record control: white ring with a teal core that morphs into an amber stop square.
 private struct RecordRingButton: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     var isRecording: Bool
     var action: () -> Void
     @Environment(\.odTheme) private var theme
@@ -449,13 +457,15 @@ private struct RecordRingButton: View {
         }
         .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.9, haptic: nil))
         .animation(.spring(response: 0.38, dampingFraction: 0.7), value: isRecording)
-        .accessibilityLabel(isRecording ? "Stop sign capture" : "Start sign capture")
+        .accessibilityLabel(isRecording ? l.t("停止錄製手語", "停止录制手语", "Stop sign capture") : l.t("開始錄製手語", "开始录制手语", "Start sign capture"))
     }
 }
 
 // MARK: History Drawer
 
 private struct HistoryDrawer: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
     @Binding var isOpen: Bool
@@ -473,13 +483,13 @@ private struct HistoryDrawer: View {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                SectionLabel("Conversation", systemImage: "bubble.left.and.bubble.right")
-                                Text("\(vm.messages.count) messages")
+                                SectionLabel(l.t("對話", "对话", "Conversation"), systemImage: "bubble.left.and.bubble.right")
+                                Text("\(vm.messages.count) " + l.t("則訊息", "条消息", "messages"))
                                     .font(.system(size: 20, weight: .bold))
                                     .foregroundStyle(theme.textPrimary)
                             }
                             Spacer()
-                            GlassIconButton(systemName: "xmark", size: 36, accessibilityLabel: "Close conversation") {
+                            GlassIconButton(systemName: "xmark", size: 36, accessibilityLabel: l.t("關閉對話", "关闭对话", "Close conversation")) {
                                 close()
                             }
                         }
@@ -492,7 +502,7 @@ private struct HistoryDrawer: View {
                                 Image(systemName: "bubble.left.and.text.bubble.right")
                                     .font(.system(size: 30, weight: .light))
                                     .foregroundStyle(theme.textTertiary)
-                                Text("Confirmed signs and AI replies appear here.")
+                                Text(l.t("已確認的手語和 AI 回覆會在此顯示。", "已确认的手语和 AI 回复会在这里显示。", "Confirmed signs and AI replies appear here."))
                                     .font(.system(size: 14))
                                     .foregroundStyle(theme.textSecondary)
                                     .multilineTextAlignment(.center)
@@ -552,6 +562,8 @@ private struct HistoryDrawer: View {
 }
 
 private struct MessageBubble: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     var message: ChatMessage
     @Environment(\.odTheme) private var theme
 
@@ -566,7 +578,7 @@ private struct MessageBubble: View {
                     } else if message.isAI {
                         Image(systemName: "sparkles").font(.system(size: 10, weight: .bold))
                     }
-                    Text(message.senderLabel.uppercased())
+                    Text(message.isAI ? l.t("AI 助手", "AI 助手", "AI assistant") : l.t("手語者", "手语者", "Signer"))
                         .font(OpenDeafType.label)
                         .tracking(0.8)
                     Text(message.timestamp, style: .time)
@@ -593,6 +605,8 @@ private struct MessageBubble: View {
 
 /// Mandatory review step: nothing recognized from Dad's signing is spoken or sent to AI until he confirms it.
 struct ConfirmBeforeSpeakSheet: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
     @State private var acknowledgedHighStakes = false
@@ -621,16 +635,16 @@ struct ConfirmBeforeSpeakSheet: View {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 6) {
-                        SectionLabel(review.isConfirmed ? "Confirmed" : "Confirm before speaking",
+                        SectionLabel(review.isConfirmed ? l.t("已確認", "已确认", "Confirmed") : l.t("朗讀前請確認", "朗读前请确认", "Confirm before speaking"),
                                      systemImage: review.isConfirmed ? "checkmark.seal.fill" : "hand.raised.fill",
                                      tint: review.isConfirmed ? theme.personalInk : nil)
                         Text(headline(review, awaitingRecognition: awaitingRecognition))
                             .font(.system(size: 26, weight: .bold))
                             .foregroundStyle(theme.textPrimary)
                         HStack(spacing: 6) {
-                            TagChip(review.status.uppercased(), systemImage: "waveform.path.ecg",
+                            TagChip(awaitingRecognition ? l.t("已錄製", "已录制", "Captured") : review.isConfirmed ? l.t("已確認", "已确认", "Confirmed") : l.t("請核對", "请核对", "Review"), systemImage: "waveform.path.ecg",
                                     tint: awaitingRecognition ? theme.textSecondary : confidenceTint)
-                            TagChip("\(review.capturedClip.frames.count) frames", systemImage: "film", tint: theme.textSecondary)
+                            TagChip("\(review.capturedClip.frames.count) " + l.t("格", "帧", "frames"), systemImage: "film", tint: theme.textSecondary)
                         }
                     }
                     Spacer(minLength: 0)
@@ -654,7 +668,7 @@ struct ConfirmBeforeSpeakSheet: View {
                 if review.isHighStakes {
                     HighStakesBanner(acknowledged: $acknowledgedHighStakes)
                 } else if !awaitingRecognition && !review.isConfirmed && review.confidence < 0.5 {
-                    Label("Low confidence — please read carefully and fix anything that's wrong.", systemImage: "exclamationmark.triangle.fill")
+                    Label(l.t("辨識結果未必準確，請逐字核對及修改。", "识别结果可能不准确，请逐字核对并修改。", "Low confidence — please read carefully and fix anything that's wrong."), systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(theme.amberInk)
                         .padding(12)
@@ -663,7 +677,7 @@ struct ConfirmBeforeSpeakSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    SectionLabel("Your captured signing", systemImage: "figure.wave")
+                    SectionLabel(l.t("已錄製的手語", "已录制的手语", "Your captured signing"), systemImage: "figure.wave")
                     VRMAvatarStageView(
                         clip: review.capturedClip,
                         isPlaying: $clipPlaying,
@@ -679,29 +693,29 @@ struct ConfirmBeforeSpeakSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    SectionLabel(awaitingRecognition ? "Or type what you signed" : "Recognized text · tap to edit", systemImage: "pencil")
-                    TextField("What did you sign?", text: textBinding, axis: .vertical)
+                    SectionLabel(awaitingRecognition ? l.t("或輸入你所表達的意思", "或输入你所表达的意思", "Or type what you signed") : l.t("辨識文字 · 輕觸修改", "识别文字 · 轻点修改", "Recognized text · tap to edit"), systemImage: "pencil")
+                    TextField(l.t("你的手語是甚麼意思？", "你的手语是什么意思？", "What did you sign?"), text: textBinding, axis: .vertical)
                         .font(.system(size: 26, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1...6)
                         .focused($textFocused)
                         .disabled(review.isConfirmed)
                         .glassCard(cornerRadius: 20, padding: 16, tint: textFocused ? theme.neural : nil, raised: true)
-                        .accessibilityLabel("Recognized text, editable")
+                        .accessibilityLabel(l.t("可修改的辨識文字", "可修改的识别文字", "Recognized text, editable"))
                 }
 
                 VStack(spacing: 10) {
                     if review.isConfirmed {
-                        ReviewActionButton(title: "Ask AI about this", systemImage: "sparkles", style: .secondary(theme.neural)) {
+                        ReviewActionButton(title: l.t("向 AI 查詢", "向 AI 提问", "Ask AI about this"), systemImage: "sparkles", style: .secondary(theme.neural)) {
                             vm.askAIWithConfirmedSlt()
                         }
-                        ReviewActionButton(title: "Done", systemImage: "checkmark", style: .primary(theme.personal)) {
+                        ReviewActionButton(title: l.done, systemImage: "checkmark", style: .primary(theme.personal)) {
                             vm.dismissPendingSlt()
                         }
                     } else {
                         if awaitingRecognition {
                             ReviewActionButton(
-                                title: vm.isRequestingSlt ? "Recognizing on GB10…" : "Recognize Sign · GB10 SLT",
+                                title: vm.isRequestingSlt ? l.t("正在使用 GB10 辨識…", "正在使用 GB10 识别…", "Recognizing on GB10…") : l.t("手語辨識 · GB10 SLT", "手语识别 · GB10 SLT", "Recognize Sign · GB10 SLT"),
                                 systemImage: "text.viewfinder",
                                 style: .primary(theme.neural)
                             ) {
@@ -712,7 +726,7 @@ struct ConfirmBeforeSpeakSheet: View {
                             .disabled(vm.isRequestingSlt)
                         }
 
-                        ReviewActionButton(title: "Confirm & Speak Aloud", systemImage: "speaker.wave.2.fill",
+                        ReviewActionButton(title: l.t("確認並朗讀", "确认并朗读", "Confirm & Speak Aloud"), systemImage: "speaker.wave.2.fill",
                                            style: awaitingRecognition ? .secondary(theme.personal) : .primary(theme.personal)) {
                             textFocused = false
                             OpenDeafHaptics.notification(.success)
@@ -720,7 +734,7 @@ struct ConfirmBeforeSpeakSheet: View {
                         }
                         .disabled(!canConfirm)
 
-                        ReviewActionButton(title: "Confirm & Ask AI", systemImage: "sparkles", style: .secondary(theme.neural)) {
+                        ReviewActionButton(title: l.t("確認並詢問 AI", "确认并询问 AI", "Confirm & Ask AI"), systemImage: "sparkles", style: .secondary(theme.neural)) {
                             textFocused = false
                             OpenDeafHaptics.notification(.success)
                             vm.confirmPendingSlt(speakAloud: false)
@@ -728,7 +742,7 @@ struct ConfirmBeforeSpeakSheet: View {
                         }
                         .disabled(!canConfirm)
 
-                        ReviewActionButton(title: "Discard · Re-sign", systemImage: "arrow.uturn.backward", style: .tertiary) {
+                        ReviewActionButton(title: l.t("捨棄並重新錄製", "放弃并重新录制", "Discard · Re-sign"), systemImage: "arrow.uturn.backward", style: .tertiary) {
                             OpenDeafHaptics.impact(.light)
                             vm.dismissPendingSlt()
                         }
@@ -755,13 +769,15 @@ struct ConfirmBeforeSpeakSheet: View {
     }
 
     private func headline(_ review: PendingSltReview, awaitingRecognition: Bool) -> String {
-        if review.isConfirmed { return "Sent to the family" }
-        if awaitingRecognition { return vm.isRequestingSlt ? "Reading your signs…" : "Signing captured" }
-        return "Is this what you signed?"
+        if review.isConfirmed { return l.t("已確認文字", "已确认文字", "Text confirmed") }
+        if awaitingRecognition { return vm.isRequestingSlt ? l.t("正在辨識手語…", "正在识别手语…", "Reading your signs…") : l.t("已錄製手語", "已录制手语", "Signing captured") }
+        return l.t("這是你想表達的意思嗎？", "这是你想表达的意思吗？", "Is this what you signed?")
     }
 }
 
 private struct HighStakesBanner: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     @Binding var acknowledged: Bool
     @Environment(\.odTheme) private var theme
 
@@ -774,17 +790,17 @@ private struct HighStakesBanner: View {
                     .frame(width: 34, height: 34)
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.crimson))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("High-stakes content")
+                    Text(l.t("重要內容", "重要内容", "High-stakes content"))
                         .font(.system(size: 16, weight: .heavy))
                         .foregroundStyle(theme.crimsonInk)
-                    Text("Medication, dosage, money or emergency details. Double-check every word — use a human interpreter when it matters.")
+                    Text(l.t("用藥、劑量、金額或緊急資料需逐字核對，必要時請聯絡合資格手語傳譯員。", "用药、剂量、金额或紧急信息需逐字核对，必要时请联系合资格手语翻译员。", "Medication, dosage, money or emergency details. Double-check every word — use a human interpreter when it matters."))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(theme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Toggle(isOn: $acknowledged) {
-                Text("I've checked this text carefully")
+                Text(l.t("我已仔細核對文字", "我已仔细核对文字", "I've checked this text carefully"))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
             }

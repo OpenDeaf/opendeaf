@@ -2,6 +2,8 @@ import SwiftUI
 
 /// Private on-device Family Sign Bank: Dad's own recorded signs always win over generated ones.
 struct PersonalStudioView: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
 
@@ -45,12 +47,12 @@ struct PersonalStudioView: View {
                                 Button {
                                     previewing = phrase
                                 } label: {
-                                    Label("Preview", systemImage: "play.circle")
+                                    Label(l.t("預覽", "预览", "Preview"), systemImage: "play.circle")
                                 }
                                 Button(role: .destructive) {
                                     pendingDelete = phrase
                                 } label: {
-                                    Label("Delete", systemImage: "trash")
+                                    Label(l.t("刪除", "删除", "Delete"), systemImage: "trash")
                                 }
                             }
                             .transition(.scale(scale: 0.9).combined(with: .opacity))
@@ -73,7 +75,7 @@ struct PersonalStudioView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "plus").font(.system(size: 16, weight: .bold))
-                    Text("Record Personal Sign").font(.system(size: 15, weight: .semibold))
+                    Text(l.t("錄製家庭手語", "录制家庭手语", "Record Personal Sign")).font(.system(size: 15, weight: .semibold))
                 }
                 .foregroundStyle(theme.inverseText)
                 .padding(.horizontal, 20)
@@ -84,7 +86,7 @@ struct PersonalStudioView: View {
             .buttonStyle(TactileSpringButtonStyle(pressedScale: 0.94, haptic: nil))
             .padding(.trailing, 20)
             .padding(.bottom, OpenDeafLayout.tabBarClearance - 16)
-            .accessibilityHint("Opens personal sign enrollment")
+            .accessibilityHint(l.t("開啟家庭手語錄製", "打开家庭手语录制", "Opens personal sign enrollment"))
         }
         .sheet(item: $previewing) { phrase in
             PhrasePreviewSheet(phrase: phrase)
@@ -101,21 +103,21 @@ struct PersonalStudioView: View {
                 .odPresentationChrome(theme)
         }
         .confirmationDialog(
-            "Delete this personal sign?",
+            l.t("刪除此家庭手語？", "删除此家庭手语？", "Delete this personal sign?"),
             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
             titleVisibility: .visible,
             presenting: pendingDelete
         ) { phrase in
-            Button("Delete “\(phrase.label(for: vm.writtenScript))”", role: .destructive) {
+            Button(l.t("刪除", "删除", "Delete") + " “\(phrase.label(for: vm.writtenScript))”", role: .destructive) {
                 OpenDeafHaptics.notification(.warning)
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                     vm.deletePhrase(phrase)
                 }
                 pendingDelete = nil
             }
-            Button("Cancel", role: .cancel) { pendingDelete = nil }
+            Button(l.cancel, role: .cancel) { pendingDelete = nil }
         } message: { _ in
-            Text("The recording is removed from this iPhone. This can't be undone.")
+            Text(l.t("此錄製將從 iPhone 永久刪除。", "此录制将从 iPhone 永久删除。", "The recording is removed from this iPhone. This can't be undone."))
         }
     }
 
@@ -125,8 +127,8 @@ struct PersonalStudioView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .lastTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    SectionLabel("Studio", systemImage: "square.grid.2x2.fill")
-                    Text("Family Sign Bank")
+                    SectionLabel(l.t("工作室", "工作室", "Studio"), systemImage: "square.grid.2x2.fill")
+                    Text(l.t("家庭手語庫", "家庭手语库", "Family Sign Bank"))
                         .font(.system(size: 30, weight: .bold))
                         .foregroundStyle(theme.textPrimary)
                 }
@@ -135,13 +137,13 @@ struct PersonalStudioView: View {
                     .font(.system(size: 30, weight: .bold, design: .monospaced))
                     .foregroundStyle(theme.personalInk)
                     .contentTransition(.numericText())
-                    .accessibilityLabel("\(vm.phrases.count) personal signs")
+                    .accessibilityLabel(l.savedPhrasesSubtitle(count: vm.phrases.count))
             }
 
             HStack(spacing: 8) {
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: 12, weight: .bold))
-                Text("100% Private · Stored locally on this iPhone")
+                Text(l.t("私密儲存於此 iPhone", "私密保存在此 iPhone", "100% Private · Stored locally on this iPhone"))
                     .font(.system(size: 13, weight: .semibold))
             }
             .foregroundStyle(theme.personalInk)
@@ -156,7 +158,7 @@ struct PersonalStudioView: View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(theme.textTertiary)
-            TextField("Search 粵 · 普 · English · gloss", text: $searchText)
+            TextField(l.t("搜尋粵語、普通話、英語或詞彙", "搜索粤语、普通话、英语或词汇", "Search 粵 · 普 · English · gloss"), text: $searchText)
                 .font(.system(size: 16))
                 .foregroundStyle(theme.textPrimary)
                 .autocorrectionDisabled()
@@ -168,7 +170,7 @@ struct PersonalStudioView: View {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(theme.textTertiary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
+                .accessibilityLabel(l.t("清除搜尋", "清除搜索", "Clear search"))
             }
         }
         .padding(.horizontal, 14)
@@ -180,12 +182,12 @@ struct PersonalStudioView: View {
     private var filterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                SelectablePill(title: "All", isSelected: languageFilter == nil, tint: theme.personal,
+                SelectablePill(title: l.t("全部", "全部", "All"), isSelected: languageFilter == nil, tint: theme.personal,
                                namespace: filterNamespace, groupID: "studioFilter") {
                     select(nil)
                 }
                 ForEach(SignLanguage.allCases) { language in
-                    SelectablePill(title: language.nativeBadge, isSelected: languageFilter == language, tint: theme.personal,
+                    SelectablePill(title: l.signBadge(language), isSelected: languageFilter == language, tint: theme.personal,
                                    namespace: filterNamespace, groupID: "studioFilter") {
                         select(language)
                     }
@@ -212,12 +214,12 @@ struct PersonalStudioView: View {
                     .font(.system(size: 32, weight: .light))
                     .foregroundStyle(theme.personalInk)
             }
-            Text(vm.phrases.isEmpty ? "Teach OpenDeaf Dad's signs" : "No matching signs")
+            Text(vm.phrases.isEmpty ? l.t("儲存家人的手語", "保存家人的手语", "Save your family’s signs") : l.t("找不到手語", "找不到手语", "No matching signs"))
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(theme.textPrimary)
             Text(vm.phrases.isEmpty
-                 ? "Record the home signs your family already uses. They play first — before any generated signing — and never leave this phone."
-                 : "Try another word or language filter.")
+                 ? l.t("錄製家人常用的手語，播放時會優先使用。", "录制家人常用的手语，播放时会优先使用。", "Record your family’s signs. Matching recordings play first.")
+                 : l.t("請試用其他字詞或語言。", "请尝试其他字词或语言。", "Try another word or language filter."))
                 .font(.system(size: 15))
                 .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -231,6 +233,8 @@ struct PersonalStudioView: View {
 // MARK: - Phrase Card
 
 private struct PhraseCard: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     var phrase: PersonalPhrase
     var script: WrittenScript
     @Environment(\.odTheme) private var theme
@@ -238,13 +242,13 @@ private struct PhraseCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                TagChip(phrase.signLanguage.nativeBadge, tint: theme.personalInk)
+                TagChip(l.signBadge(phrase.signLanguage), tint: theme.personalInk)
                 Spacer(minLength: 0)
                 if phrase.isHighStakes {
                     Image(systemName: "shield.lefthalf.filled")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(theme.crimsonInk)
-                        .accessibilityLabel("High-stakes phrase")
+                        .accessibilityLabel(l.t("重要內容", "重要内容", "High-stakes phrase"))
                 }
             }
 
@@ -279,7 +283,7 @@ private struct PhraseCard: View {
         .frame(maxWidth: .infinity, minHeight: 176, alignment: .topLeading)
         .glassCard(cornerRadius: 22, padding: 14)
         .accessibilityElement(children: .combine)
-        .accessibilityHint("Opens preview")
+        .accessibilityHint(l.t("開啟預覽", "打开预览", "Opens preview"))
     }
 
     @ViewBuilder
@@ -308,6 +312,8 @@ private struct PhraseCard: View {
 // MARK: - Preview Sheet
 
 private struct PhrasePreviewSheet: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     var phrase: PersonalPhrase
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
@@ -327,7 +333,7 @@ private struct PhrasePreviewSheet: View {
                             .foregroundStyle(theme.textPrimary)
                     }
                     Spacer()
-                    GlassIconButton(systemName: "xmark", size: 38, accessibilityLabel: "Close") { dismiss() }
+                    GlassIconButton(systemName: "xmark", size: 38, accessibilityLabel: l.close) { dismiss() }
                 }
 
                 ZStack {
@@ -352,11 +358,11 @@ private struct PhrasePreviewSheet: View {
                         size: 46,
                         tint: theme.personal,
                         filled: true,
-                        accessibilityLabel: isPlaying ? "Pause" : "Play"
+                        accessibilityLabel: isPlaying ? l.pauseA11y : l.playA11y
                     ) {
                         isPlaying.toggle()
                     }
-                    GlassIconButton(systemName: "gobackward", size: 40, accessibilityLabel: "Replay") {
+                    GlassIconButton(systemName: "gobackward", size: 40, accessibilityLabel: l.replayButton) {
                         progress = 0
                         isPlaying = true
                     }
@@ -372,16 +378,16 @@ private struct PhrasePreviewSheet: View {
                 )
 
                 VStack(alignment: .leading, spacing: 10) {
-                    meaningRow("廣東話", phrase.meaningYue)
-                    meaningRow("普通話", phrase.meaningZh)
+                    meaningRow(l.spokenLanguageShort(.yue), phrase.meaningYue)
+                    meaningRow(l.spokenLanguageShort(.zh), phrase.meaningZh)
                     meaningRow("English", phrase.meaningEn)
                     if !phrase.glossHint.isEmpty {
-                        meaningRow("Gloss", phrase.glossHint, mono: true)
+                        meaningRow(l.t("詞彙", "词汇", "Gloss"), phrase.glossHint, mono: true)
                     }
                 }
                 .glassCard(cornerRadius: 20, padding: 14)
 
-                ReviewActionButton(title: "Play on Sign stage", systemImage: "hand.wave.fill", style: .primary(theme.personal)) {
+                ReviewActionButton(title: l.t("在舞台播放", "在舞台播放", "Play on Sign stage"), systemImage: "hand.wave.fill", style: .primary(theme.personal)) {
                     OpenDeafHaptics.impact(.medium)
                     vm.previewPhrase(phrase)
                     dismiss()
@@ -416,6 +422,8 @@ private struct PhrasePreviewSheet: View {
 
 /// Capture (live or demo) → label in 粵 / 普 / English → save on-device.
 private struct EnrollmentSheet: View {
+    @Environment(\.odLang) private var uiLanguage
+    private var l: L10n { L10n(uiLanguage) }
     @EnvironmentObject private var vm: AppViewModel
     @Environment(\.odTheme) private var theme
     @Environment(\.dismiss) private var dismiss
@@ -440,25 +448,25 @@ private struct EnrollmentSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    stepHeader(number: 1, title: "Capture the sign", done: capturedClip != nil)
+                    stepHeader(number: 1, title: l.t("錄製手語", "录制手语", "Capture the sign"), done: capturedClip != nil)
                     captureArea
                     captureControls
 
-                    stepHeader(number: 2, title: "Label it", done: canSave)
+                    stepHeader(number: 2, title: l.t("填寫意思", "填写意思", "Label it"), done: canSave)
                     labelsCard
 
-                    stepHeader(number: 3, title: "Sign language", done: true)
+                    stepHeader(number: 3, title: l.signLanguageLabel, done: true)
                     PillSegmentedControl(
                         items: SignLanguage.allCases,
                         selection: language,
                         tint: theme.personal,
-                        title: { $0.nativeBadge },
+                        title: { l.signBadge($0) },
                         onSelect: { language = $0 }
                     )
 
                     HStack(spacing: 8) {
                         Image(systemName: "lock.fill").font(.system(size: 11, weight: .bold))
-                        Text("Saved only on this iPhone. Never uploaded.")
+                        Text(l.t("只儲存於此 iPhone。", "仅保存在此 iPhone。", "Saved only on this iPhone. Never uploaded."))
                             .font(.system(size: 13, weight: .medium))
                     }
                     .foregroundStyle(theme.personalInk)
@@ -472,18 +480,18 @@ private struct EnrollmentSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(theme.canvas.ignoresSafeArea())
-            .navigationTitle("Record Personal Sign")
+            .navigationTitle(l.t("錄製家庭手語", "录制家庭手语", "Record Personal Sign"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    Button(l.cancel) {
                         if vm.isRecordingSign { vm.stopSignCapture() }
                         dismiss()
                     }
                     .foregroundStyle(theme.textSecondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }
+                    Button(l.t("儲存", "保存", "Save")) { save() }
                         .fontWeight(.semibold)
                         .foregroundStyle(canSave ? theme.personalInk : theme.textTertiary)
                         .disabled(!canSave)
@@ -515,7 +523,7 @@ private struct EnrollmentSheet: View {
                 )
                 VStack {
                     HStack {
-                        TagChip("Captured · \(clip.frames.count) frames", systemImage: "checkmark", tint: theme.personalInk)
+                        TagChip(l.t("已錄製", "已录制", "Captured") + " · \(clip.frames.count) " + l.t("格", "帧", "frames"), systemImage: "checkmark", tint: theme.personalInk)
                         Spacer()
                     }
                     Spacer()
@@ -535,7 +543,7 @@ private struct EnrollmentSheet: View {
                         HStack {
                             HStack(spacing: 4) {
                                 PulseStatusDot(color: theme.amber, size: 6).frame(width: 14, height: 14)
-                                Text("REC · F\(vm.liveOverlay.frameCount)")
+                                Text(l.t("錄製中", "录制中", "Recording") + " · F\(vm.liveOverlay.frameCount)")
                                     .font(OpenDeafType.monoSmall)
                                     .foregroundStyle(Color.white)
                             }
@@ -562,14 +570,14 @@ private struct EnrollmentSheet: View {
     @ViewBuilder
     private var captureControls: some View {
         if capturedClip != nil {
-            ReviewActionButton(title: "Re-capture", systemImage: "arrow.counterclockwise", style: .tertiary) {
+            ReviewActionButton(title: l.t("重新錄製", "重新录制", "Re-capture"), systemImage: "arrow.counterclockwise", style: .tertiary) {
                 capturedClip = nil
             }
         } else {
             VStack(spacing: 10) {
                 HStack(spacing: 10) {
                     ReviewActionButton(
-                        title: vm.isRecordingSign ? "Stop" : "Record live",
+                        title: vm.isRecordingSign ? l.t("停止", "停止", "Stop") : l.t("開始錄製", "开始录制", "Record live"),
                         systemImage: vm.isRecordingSign ? "stop.fill" : "record.circle",
                         style: .primary(vm.isRecordingSign ? theme.amber : theme.personal)
                     ) {
@@ -581,7 +589,7 @@ private struct EnrollmentSheet: View {
                             vm.startSignCapture()
                         }
                     }
-                    ReviewActionButton(title: "Demo clip", systemImage: "wand.and.stars", style: .secondary(theme.personal)) {
+                    ReviewActionButton(title: l.t("示範片段", "演示片段", "Demo clip"), systemImage: "wand.and.stars", style: .secondary(theme.personal)) {
                         OpenDeafHaptics.impact(.medium)
                         vm.runDemoSignCapture()
                     }
@@ -592,7 +600,7 @@ private struct EnrollmentSheet: View {
                     Button {
                         adopt(stageClip, suggestedText: nil)
                     } label: {
-                        Label("Use the clip currently on the Sign stage", systemImage: "hand.wave")
+                        Label(l.t("使用舞台上的手語片段", "使用舞台上的手语片段", "Use the clip currently on the Sign stage"), systemImage: "hand.wave")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(theme.textSecondary)
                     }
@@ -608,13 +616,13 @@ private struct EnrollmentSheet: View {
 
     private var labelsCard: some View {
         VStack(spacing: 0) {
-            labelField("廣東話", placeholder: "例如：屋企食飯", text: $meaningYue, field: .yue)
+            labelField(l.spokenLanguageShort(.yue), placeholder: l.t("例如：屋企食飯", "例如：屋企食饭", "e.g. 屋企食飯"), text: $meaningYue, field: .yue)
             divider
-            labelField("普通话", placeholder: "例如：在家吃饭", text: $meaningZh, field: .zh)
+            labelField(l.spokenLanguageShort(.zh), placeholder: l.t("例如：在家吃飯", "例如：在家吃饭", "e.g. 在家吃饭"), text: $meaningZh, field: .zh)
             divider
-            labelField("English", placeholder: "e.g. dinner at home", text: $meaningEn, field: .en)
+            labelField("English", placeholder: l.t("例如：dinner at home", "例如：dinner at home", "e.g. dinner at home"), text: $meaningEn, field: .en)
             divider
-            labelField("Gloss", placeholder: "optional · HOME EAT", text: $glossHint, field: .gloss, mono: true)
+            labelField(l.t("詞彙", "词汇", "Gloss"), placeholder: l.t("選填 · HOME EAT", "选填 · HOME EAT", "optional · HOME EAT"), text: $glossHint, field: .gloss, mono: true)
         }
         .glassCard(cornerRadius: 20, padding: 4)
     }

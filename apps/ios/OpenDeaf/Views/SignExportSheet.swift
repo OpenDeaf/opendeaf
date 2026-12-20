@@ -8,6 +8,8 @@ import UIKit
 ///   2) WhatsApp GIF / Loop Video (silent H.264 MP4)
 ///   3) Standalone Animated `.gif` (Photos, iMessage, Telegram, WeChat, AirDrop)
 struct SignExportSheet: View {
+  @Environment(\.odLang) private var uiLanguage
+  private var l: L10n { L10n(uiLanguage) }
   @EnvironmentObject private var vm: AppViewModel
   @Environment(\.odTheme) private var theme
   @Environment(\.dismiss) private var dismiss
@@ -73,7 +75,7 @@ struct SignExportSheet: View {
         .padding(.bottom, 26)
       }
       .background(theme.canvas.ignoresSafeArea())
-      .navigationTitle("Export Sign")
+      .navigationTitle(l.t("匯出手語", "导出手语", "Export Sign"))
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
@@ -88,7 +90,7 @@ struct SignExportSheet: View {
           }
         }
         ToolbarItem(placement: .topBarTrailing) {
-          Button("Done") {
+          Button(l.done) {
             exportTask?.cancel()
             dismiss()
           }
@@ -139,10 +141,10 @@ struct SignExportSheet: View {
         items: SignExportFormat.allCases,
         selection: format,
         tint: theme.neural,
-        title: { $0.shortTitle },
+        title: { $0 == .whatsappSticker ? l.t("貼圖", "贴纸", "Sticker") : $0.shortTitle },
         onSelect: { format = $0 }
       )
-      Text(format.detailSubtitle)
+      Text(l.exportDescription(format))
         .font(OpenDeafType.monoSmall)
         .foregroundStyle(theme.textSecondary)
         .frame(maxWidth: .infinity, alignment: .center)
@@ -194,7 +196,7 @@ struct SignExportSheet: View {
             .foregroundStyle(theme.textSecondary)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 24)
-          Button("Try Again") {
+          Button(l.t("再試", "重试", "Try Again")) {
             startExport()
           }
           .font(.system(size: 14, weight: .semibold))
@@ -222,12 +224,12 @@ struct SignExportSheet: View {
           }
           Text(
             format == .whatsappSticker
-              ? "Encoding 512×512 Animated Sticker…"
-              : "Rendering 3D sign \(format.fileExtension.uppercased())…"
+              ? l.t("正在製作 512×512 動態貼圖…", "正在制作 512×512 动态贴纸…", "Encoding 512×512 Animated Sticker…")
+              : l.t("正在製作手語", "正在制作手语", "Rendering sign") + " \(format.fileExtension.uppercased())…"
           )
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(theme.textPrimary)
-          Text("Capturing crisp frames from the 3D avatar")
+          Text(l.t("正在擷取手語畫面", "正在采集手语画面", "Capturing crisp frames from the 3D avatar"))
             .font(.system(size: 12))
             .foregroundStyle(theme.textSecondary)
         }
@@ -242,10 +244,10 @@ struct SignExportSheet: View {
     VStack(spacing: 10) {
       Toggle(isOn: $includeCaption) {
         VStack(alignment: .leading, spacing: 2) {
-          Text("Include Caption Subtitle")
+          Text(l.t("加入字幕", "添加字幕", "Include Caption Subtitle"))
             .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(theme.textPrimary)
-          Text(activeCaption.isEmpty ? "No caption text" : "Shows \"\(activeCaption)\" on the card")
+          Text(activeCaption.isEmpty ? l.t("沒有字幕", "没有字幕", "No caption text") : "“\(activeCaption)”")
             .font(.system(size: 12))
             .foregroundStyle(theme.textSecondary)
             .lineLimit(1)
@@ -258,10 +260,10 @@ struct SignExportSheet: View {
         Divider().overlay(theme.stroke)
         Toggle(isOn: $fitForWhatsAppGIF) {
           VStack(alignment: .leading, spacing: 2) {
-            Text("Fit ≤ 6s for WhatsApp GIF Toggle")
+            Text(l.t("調整至 6 秒內作 WhatsApp GIF", "调整至 6 秒内用作 WhatsApp GIF", "Fit ≤ 6s for WhatsApp GIF Toggle"))
               .font(.system(size: 14, weight: .semibold))
               .foregroundStyle(theme.textPrimary)
-            Text("WhatsApp unlocks its looping GIF button for clips under 6s")
+            Text(l.t("WhatsApp 支援將短於 6 秒的影片轉為循環 GIF。", "WhatsApp 支持将短于 6 秒的视频转为循环 GIF。", "WhatsApp unlocks its looping GIF button for clips under 6s"))
               .font(.system(size: 12))
               .foregroundStyle(theme.textSecondary)
           }
@@ -283,8 +285,8 @@ struct SignExportSheet: View {
             .font(.system(size: 17, weight: .bold))
           Text(
             savedToStickerPack
-              ? "Saved to Sticker Pack"
-              : "Save \"\(activeCaption.isEmpty ? "Sign" : activeCaption)\" to Pack"
+              ? l.t("已存入貼圖包", "已存入贴纸包", "Saved to Sticker Pack")
+              : l.t("加入貼圖包", "添加到贴纸包", "Save to Pack")
           )
           .font(.system(size: 16, weight: .bold))
           .lineLimit(1)
@@ -339,7 +341,7 @@ struct SignExportSheet: View {
         HStack(spacing: 10) {
           Image(systemName: "square.and.arrow.up")
             .font(.system(size: 16, weight: .bold))
-          Text(format == .whatsappMP4 ? "Share to WhatsApp / Apps" : "Share Animated GIF")
+          Text(format == .whatsappMP4 ? l.t("分享到 WhatsApp 或其他 App", "分享到 WhatsApp 或其他应用", "Share to WhatsApp / Apps") : l.t("分享動態 GIF", "分享动态 GIF", "Share Animated GIF"))
             .font(.system(size: 16, weight: .bold))
         }
         .foregroundStyle(Color.white)
@@ -363,7 +365,7 @@ struct SignExportSheet: View {
             Image(systemName: savedToPhotos ? "checkmark.circle.fill" : "photo.on.rectangle.angled")
               .font(.system(size: 15, weight: .semibold))
           }
-          Text(savedToPhotos ? "Saved to Photos" : "Save to Photos")
+          Text(savedToPhotos ? l.t("已儲存到相簿", "已保存到相册", "Saved to Photos") : l.t("儲存到相簿", "保存到相册", "Save to Photos"))
             .font(.system(size: 15, weight: .semibold))
         }
         .foregroundStyle(savedToPhotos ? Color.green : theme.textPrimary)
@@ -416,11 +418,11 @@ struct SignExportSheet: View {
   private var tipText: String {
     switch format {
     case .whatsappSticker:
-      return "WhatsApp Sticker Pack: Save any 3+ signs (e.g. 食飯, 屋企, 多謝晒) into your pack, then tap \"Add Pack to WhatsApp\" — WhatsApp imports all of them straight into your native animated sticker keyboard!"
+      return l.t("儲存至少三個貼圖，再加入 WhatsApp。", "保存至少三个贴纸，再添加到 WhatsApp。", "Save at least three signs, then add the pack to WhatsApp.")
     case .whatsappMP4:
-      return "WhatsApp tip: Pick WhatsApp from Share, tap the \"GIF\" toggle in the top-right corner before sending, then long-press the sent GIF → Star / Add to Favorites to save it permanently in WhatsApp."
+      return l.t("分享至 WhatsApp 後，傳送前選擇 GIF。", "分享至 WhatsApp 后，发送前选择 GIF。", "Choose WhatsApp and select GIF before sending.")
     case .animatedGIF:
-      return "GIF tip: \"Save to Photos\" keeps the full looping animation in your Photos app, or share directly to WhatsApp, iMessage, Telegram, WeChat & AirDrop."
+      return l.t("儲存到相簿或直接分享動態 GIF。", "保存到相册或直接分享动态 GIF。", "Save the looping GIF to Photos or share it directly.")
     }
   }
 
@@ -436,7 +438,7 @@ struct SignExportSheet: View {
     let options = SignExportOptions(
       format: format,
       caption: activeCaption,
-      languageBadge: vm.signLanguage.nativeBadge,
+      languageBadge: l.signBadge(vm.signLanguage),
       includeCaption: includeCaption,
       fitForWhatsAppGIF: fitForWhatsAppGIF,
       isLightSurface: theme.isLight,
@@ -456,7 +458,7 @@ struct SignExportSheet: View {
       } catch {
         guard !Task.isCancelled else { return }
         isRendering = false
-        errorMessage = error.localizedDescription
+        errorMessage = l.t("匯出失敗，請再試。", "导出失败，请重试。", "Couldn’t export this sign. Try again.")
       }
     }
   }
@@ -475,13 +477,13 @@ struct SignExportSheet: View {
       savedToStickerPack = true
       OpenDeafHaptics.impact(.medium)
       if stickerStore.canSendToWhatsApp {
-        stickerStatusMessage = "Added \(saved.emoji) \(saved.caption)! Ready to add pack to WhatsApp."
+        stickerStatusMessage = "\(saved.emoji) \(saved.caption) · " + l.t("可加入 WhatsApp", "可添加到 WhatsApp", "Ready for WhatsApp")
       } else {
         let need = WhatsAppStickerPackStore.minStickersForWhatsApp - stickerStore.stickers.count
-        stickerStatusMessage = "Added \(saved.emoji) \(saved.caption)! Save \(need) more sign\(need == 1 ? "" : "s") to unlock WhatsApp Pack."
+        stickerStatusMessage = l.moreStickers(need)
       }
     } catch {
-      stickerErrorMessage = error.localizedDescription
+      stickerErrorMessage = l.t("貼圖操作失敗，請檢查貼圖包及 WhatsApp。", "贴纸操作失败，请检查贴纸包及 WhatsApp。", "Check the sticker pack and WhatsApp and try again.")
     }
   }
 
@@ -491,9 +493,9 @@ struct SignExportSheet: View {
     do {
       try stickerStore.sendPackToWhatsApp(packName: "OpenDeaf HKSL", publisher: "OpenDeaf")
       OpenDeafHaptics.impact(.medium)
-      stickerStatusMessage = "Opening WhatsApp… tap Save to add your HKSL sticker pack!"
+      stickerStatusMessage = l.t("正在開啟 WhatsApp，請按儲存加入貼圖包。", "正在打开 WhatsApp，请点保存添加贴纸包。", "Opening WhatsApp… tap Save to add your HKSL sticker pack!")
     } catch {
-      stickerErrorMessage = error.localizedDescription
+      stickerErrorMessage = l.t("貼圖操作失敗，請檢查貼圖包及 WhatsApp。", "贴纸操作失败，请检查贴纸包及 WhatsApp。", "Check the sticker pack and WhatsApp and try again.")
     }
   }
 
@@ -509,7 +511,7 @@ struct SignExportSheet: View {
         OpenDeafHaptics.impact(.light)
       } catch {
         isSavingPhotos = false
-        photosError = error.localizedDescription
+        photosError = l.t("未能儲存，請檢查相簿權限。", "无法保存，请检查相册权限。", "Couldn’t save. Check Photos access.")
       }
     }
   }
@@ -518,6 +520,8 @@ struct SignExportSheet: View {
 // MARK: - WhatsApp Sticker Pack Tray
 
 private struct WhatsAppStickerPackTrayView: View {
+  @Environment(\.odLang) private var uiLanguage
+  private var l: L10n { L10n(uiLanguage) }
   @ObservedObject var store: WhatsAppStickerPackStore
   @Environment(\.odTheme) private var theme
   let onSendToWhatsApp: () -> Void
@@ -527,7 +531,7 @@ private struct WhatsAppStickerPackTrayView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
-        Label("My WhatsApp Sticker Pack", systemImage: "face.smiling.inverse")
+        Label(l.t("我的 WhatsApp 貼圖包", "我的 WhatsApp 贴纸包", "My WhatsApp Sticker Pack"), systemImage: "face.smiling.inverse")
           .font(.system(size: 14, weight: .bold))
           .foregroundStyle(theme.textPrimary)
         Spacer()
@@ -540,7 +544,7 @@ private struct WhatsAppStickerPackTrayView: View {
       }
 
       if store.stickers.isEmpty {
-        Text("No stickers yet — tap \"Save to Pack\" above on any 3+ signs (e.g. 食飯, 屋企, 多謝晒) to create your personal animated WhatsApp sticker pack.")
+        Text(l.t("儲存至少三個手語貼圖以建立貼圖包。", "保存至少三个手语贴纸以创建贴纸包。", "Save at least three signs to create your sticker pack."))
           .font(.system(size: 12.5))
           .foregroundStyle(theme.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -591,8 +595,8 @@ private struct WhatsAppStickerPackTrayView: View {
             .font(.system(size: 15, weight: .bold))
           Text(
             store.canSendToWhatsApp
-              ? "Add Pack to WhatsApp (\(store.stickers.count) stickers)"
-              : "Add to WhatsApp (Need \(max(0, 3 - store.stickers.count)) more)"
+              ? l.t("加入 WhatsApp", "添加到 WhatsApp", "Add Pack to WhatsApp") + " (\(store.stickers.count))"
+              : l.moreStickers(max(0, 3 - store.stickers.count))
           )
           .font(.system(size: 15, weight: .bold))
         }

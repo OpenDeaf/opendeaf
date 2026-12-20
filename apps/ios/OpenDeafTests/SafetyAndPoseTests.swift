@@ -588,74 +588,95 @@ extension SafetyAndPoseTests {
     XCTAssertLessThan(simd_distance(try XCTUnwrap(bridgedTailPose.right?[8]),
                                     try XCTUnwrap(expectedTailPose.right?[8])), 1e-6)
 
-    // 3. Lossless FIFO queue with fake bridge: 10 clauses play in order 1..10, backpressure pauses at 8,
-    //    never skips at 92-99% progress, pause != completion, same-length ASR revision & double-stop safe!
+    // V3 backpressure waits for the renderer's displayed end. No second clip is
+    // requested while the first is paused, even if the stream has already finished.
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [BridgeFixture.self]
     let session = URLSession(configuration: config)
+    let requests = MotionSocketRequests()
+    let oldServer = UserDefaults.standard.object(forKey: "OpenDeaf.bridge")
+    BridgeFixture.advertisesColdMotion = true
     defer {
-      BridgeFixture.recordedSlgTexts.removeAll()
-      BridgeFixture.recordedSlgMaxSteps.removeAll()
+      BridgeFixture.advertisesColdMotion = false
+      UserDefaults.standard.set(oldServer, forKey: "OpenDeaf.bridge")
       session.invalidateAndCancel()
     }
-    BridgeFixture.recordedSlgTexts.removeAll()
-    BridgeFixture.recordedSlgMaxSteps.removeAll()
-
-    let vm = AppViewModel(bridge: BridgeClient(session: session), autoScheduleInitialPlan: false)
+    let id = UUID()
+    let start = try MotionWireV3.encodeControlMessage(.start(.init(streamID: id, t0Us: 0)))
+    let bytes = try MotionWireV3.encodeChunk(.init(
+      streamID: id, firstFrameIndex: 0, metadataRevision: 0, final: true, frames: [.init()]))
+    let bridge = BridgeClient(session: session) { _, command in
+      _ = requests.recordCommand(command)
+      let socket = ScriptedMotionSocket([.string(String(decoding: start, as: UTF8.self)), .data(bytes)])
+      return MotionStream(command: command, send: { _ in }, receive: { try await socket.receive() },
+                          close: { requests.recordClose() })
+    }
+    let vm = AppViewModel(bridge: bridge, autoScheduleInitialPlan: false)
     vm.updateServerURL("http://bridge.invalid")
     vm.unrestrictedLiveMode = true
-    vm.updateText("")
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(3))
+    while vm.motionV3Status == nil && clock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(vm.motionV3Status?.canSynthesize, true)
 
-    for idx in 1...10 {
-      vm.enqueueCommittedClause("第\(idx)句")
+    func waitForClause(_ number: Int) async throws -> MotionPlayback {
+      let deadline = clock.now.advanced(by: .seconds(3))
+      while vm.activeClauseSequence != number || vm.activeMotionV3?.final != true {
+        guard clock.now < deadline else { throw URLError(.timedOut) }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      return try XCTUnwrap(vm.activeMotionV3)
+    }
+
+    let clauses = (1...10).map { "第\($0)句" }
+    for text in clauses { vm.enqueueCommittedClause(text) }
+    var playedOrder = [Int]()
+    for sequence in 1...10 {
+      let playback = try await waitForClause(sequence)
+      vm.playbackReady(generation: playback.generation)
+      if sequence == 1 {
+        vm.playbackProgress = 0.95
+        vm.isPlaying = false
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(vm.activeClauseSequence, 1)
+        XCTAssertEqual(requests.snapshot.commands.count, 1)
+        vm.isPlaying = true
+      }
+      XCTAssertEqual(vm.pendingClauseCount, 10 - sequence)
+      playedOrder.append(vm.activeClauseSequence ?? -1)
+      vm.playbackDisplayedEnd(generation: playback.generation)
     }
     await vm.waitForLiveWorkerTurn()
-    // Clause #1 is playing, clauses #2..#9 are buffered (capacity 8), clause #10 waits in pendingClauses!
-    XCTAssertEqual(vm.activeClauseSequence, 1)
-    XCTAssertEqual(vm.readyQueueCount, 8)
-    XCTAssertEqual(vm.pendingClauseCount, 1)
-    XCTAssertEqual(vm.liveQueueState, .pausedAtCapacity)
-
-    // Pause mid-clip at 0.95 progress: MUST NOT skip or pop clause #2!
-    vm.playbackProgress = 0.95
-    vm.isPlaying = false
-    XCTAssertEqual(vm.activeClauseSequence, 1)
-    XCTAssertEqual(vm.readyQueueCount, 8)
-
-    // Resume and naturally complete all 10 clauses in strict FIFO order 1..10
-    var playedOrder = [vm.activeClauseSequence ?? -1]
-    vm.isPlaying = true
-    for _ in 2...10 {
-      vm.completeCurrentClipPlayback()
-      await vm.waitForLiveWorkerTurn()
-      playedOrder.append(vm.activeClauseSequence ?? -1)
-    }
     XCTAssertEqual(playedOrder, Array(1...10))
+    XCTAssertEqual(requests.snapshot.commands.compactMap { $0["text"] }, clauses)
     XCTAssertEqual(vm.readyQueueCount, 0)
     XCTAssertEqual(vm.pendingClauseCount, 0)
 
-    // Same-length partial revision + double-stop flushes exactly once (revisable text never prematurely dispatched!)
-    BridgeFixture.recordedSlgTexts.removeAll()
-    vm.updateText("")
+    // The same-length revision and double stop must dispatch only the revised clauses.
+    vm.clearStage()
     vm.receiveLiveTranscript("去街市買菜", isFinal: false)
-    vm.receiveLiveTranscript("去街市買魚", isFinal: false)  // same length, revised word before commit!
+    vm.receiveLiveTranscript("去街市買魚", isFinal: false)
     XCTAssertEqual(vm.revisableLiveText, "去街市買魚")
-    XCTAssertTrue(BridgeFixture.recordedSlgTexts.isEmpty)
+    XCTAssertEqual(requests.snapshot.commands.count, 10)
     vm.receiveLiveTranscript("去街市買魚，番屋企", isFinal: true)
-    vm.flushRemainingLiveTailOnce()  // explicit second stop must be a no-op
+    vm.flushRemainingLiveTailOnce()
+    for sequence in 1...2 {
+      let playback = try await waitForClause(sequence)
+      vm.playbackReady(generation: playback.generation)
+      vm.playbackDisplayedEnd(generation: playback.generation)
+    }
     await vm.waitForLiveWorkerTurn()
-    XCTAssertFalse(BridgeFixture.recordedSlgTexts.contains("去街市買菜"))
-    XCTAssertTrue(BridgeFixture.recordedSlgTexts.contains("去街市買魚，"))
-    XCTAssertEqual(BridgeFixture.recordedSlgTexts.filter { $0 == "番屋企" }.count, 1)
+    XCTAssertEqual(requests.snapshot.commands.dropFirst(10).compactMap { $0["text"] }, ["去街市買魚，", "番屋企"])
 
-    // Stale prior-session clause enqueue is rejected after language change
+    // Stale prior-session clause enqueue is rejected after language change.
     let oldSession = vm.currentLiveSessionID
     vm.selectSignLanguage(.asl)
     XCTAssertNotEqual(vm.currentLiveSessionID, oldSession)
-    BridgeFixture.recordedSlgTexts.removeAll()
     vm.enqueueCommittedClause("stale clause", sessionID: oldSession)
     await vm.waitForLiveWorkerTurn()
-    XCTAssertTrue(BridgeFixture.recordedSlgTexts.isEmpty)
+    XCTAssertEqual(requests.snapshot.commands.count, 12)
   }
 
   func testAnatomicalFingerRetargeterRejectsWild2DFingerNoise() throws {
@@ -830,6 +851,63 @@ extension SafetyAndPoseTests {
   }
 
   @MainActor
+  func testSignerOrbitLimitsReadoutAndReset() {
+    let orbit = SignerOrbit()
+    orbit.drag(yaw: 6, pitch: -5)
+    XCTAssertFalse(orbit.readout.showsReset)
+    orbit.drag(scale: 1.1)
+    XCTAssertTrue(orbit.readout.showsReset)
+    orbit.drag(yaw: 300, pitch: 100, scale: 4)
+    XCTAssertEqual(orbit.pose, [85, 20, 1.45])
+    orbit.drag(yaw: -300, pitch: -100, scale: 0.2)
+    XCTAssertEqual(orbit.pose, [-85, -16, 0.82])
+    orbit.release(yaw: -900, pitch: -100, zoom: -3)
+    orbit.advance(dt: 1.0 / 60)
+    XCTAssertEqual(orbit.pose, [-85, -16, 0.82])
+    orbit.present()
+    orbit.advance(dt: 1.0 / 60)
+    XCTAssertTrue((-85..<0).contains(orbit.pose.x))
+    orbit.advance(dt: 1)
+    XCTAssertEqual(orbit.pose, [0, 0, 1])
+    XCTAssertFalse(orbit.readout.showsReset)
+  }
+
+  @MainActor
+  func testSignerOrbitInterruptsPresetAndSettlesAtDifferentRefreshRates() {
+    let orbit = SignerOrbit()
+    orbit.togglePreset()
+    orbit.advance(dt: 1)
+    XCTAssertEqual(orbit.pose, [45, 0, 1])
+    orbit.togglePreset()
+    orbit.advance(dt: 0.05)
+    let yaw = orbit.pose.x
+    orbit.drag(yaw: -10)
+    orbit.advance(dt: 1)
+    XCTAssertEqual(orbit.pose.x, yaw - 10, accuracy: 0.001)
+    orbit.release(yaw: 180)
+    for _ in 0..<60 { orbit.advance(dt: 1.0 / 60) }
+    XCTAssertEqual(orbit.pose.x, yaw, accuracy: 0.001)
+    let reference = SignerOrbit(yaw: -45)
+    let highRefresh = SignerOrbit(yaw: -45)
+    reference.present()
+    highRefresh.present()
+    for _ in 0..<12 { reference.advance(dt: 1.0 / 60) }
+    for _ in 0..<24 { highRefresh.advance(dt: 1.0 / 120) }
+    XCTAssertEqual(reference.pose.x, highRefresh.pose.x, accuracy: 0.001)
+  }
+
+  func testSignerCycleAndResources() {
+    XCTAssertEqual(SignerAvatar.sam.next, .amy)
+    XCTAssertEqual(SignerAvatar.amy.next, .sam)
+    XCTAssertEqual(SignerAvatar.sam.resourceName, "OpenDeaf_Sam")
+    XCTAssertEqual(SignerAvatar.amy.resourceName, "OpenDeaf_Amy")
+    for avatar in SignerAvatar.allCases {
+      XCTAssertEqual(avatar.modelURL, Bundle.main.url(forResource: avatar.resourceName, withExtension: "vrm")
+        ?? Bundle.main.url(forResource: "OpenDeafHuman", withExtension: "vrm"))
+    }
+  }
+
+  @MainActor
   func testListingEyesUnilateralBlinkSmileAndJawProfile() {
     let torsion = simd_quatf(angle: 8 * .pi / 180, axis: SIMD3<Float>(0, 0, 1))
     let direction = simd_normalize(SIMD3<Float>(0.40, 0.29, 0.86))
@@ -854,6 +932,11 @@ extension SafetyAndPoseTests {
     XCTAssertEqual(verifiedV2?.calibrationVersion, "openDeaf-rig-v2.0")
     XCTAssertNil(RigCapabilityManifest.verified(digest: rigV2.assetSHA256, boundCount: 54, hasJaw: false))
     XCTAssertNil(RigCapabilityManifest.verified(digest: "teeth-only", boundCount: 55, hasJaw: true))
+    XCTAssertNil(RigCapabilityManifest.verified(digest: "unregistered", boundCount: 54, hasJaw: false))
+    for signer in RigCapabilityManifest.builtIn.dropFirst(2) {
+      XCTAssertNotNil(RigCapabilityManifest.verified(digest: signer.assetSHA256, boundCount: 55, hasJaw: true))
+      XCTAssertNil(RigCapabilityManifest.verified(digest: signer.assetSHA256, boundCount: 54, hasJaw: false))
+    }
   }
 
   func testUnqualifiedASFistsAndLegacyPinchIntentGate() throws {
