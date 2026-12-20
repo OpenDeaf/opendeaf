@@ -1,19 +1,18 @@
 <p align="center">
   <a href="https://opendeaf.ai">
-    <img src="https://opendeaf.ai/brand/opendeaf-logo-1024.png" width="104" height="104" alt="OpenDeaf" />
+    <img src="https://opendeaf.ai/brand/opendeaf-logo-1024.png" width="96" height="96" alt="OpenDeaf" />
   </a>
 </p>
 
 <h1 align="center">OpenDeaf</h1>
 
 <p align="center">
-  <strong>The World's First Open-Weights Foundation Model Family for 3D Sign Language.</strong><br/>
-  OpenDeaf1 is built to scale to every sign language on Earth.<br/>
-  Hong Kong Sign Language (HKSL) is our flagship release and first benchmark.
+  <strong>An open-weights foundation model family that turns text, voice, and documents into continuous 3D sign-language video.</strong><br/>
+  Starting deeply with Hong Kong Sign Language (HKSL) — designed to scale to every sign language.
 </p>
 
 <p align="center">
-  <a href="https://opendeaf.ai"><strong>Website &amp; 3D Demos</strong></a> ·
+  <a href="https://opendeaf.ai"><strong>Website &amp; Demos</strong></a> ·
   <a href="https://huggingface.co/OpenDeaf"><strong>Hugging Face Models</strong></a> ·
   <a href="https://opendeaf.ai/charter/"><strong>Data &amp; Ethics Charter</strong></a> ·
   <a href="https://opendeaf.ai/eval/"><strong>Deaf Blind Eval</strong></a> ·
@@ -29,26 +28,20 @@
 
 ---
 
-OpenDeaf is a frontier AI research lab building models that turn language into continuous 3D signing. Our shared semantic backbone handles **60+ input languages**. A common motion representation captures **55 bones in `rot6d`** and **ARKit-52 facial controls**. Extending it to ASL, CSL, BSL, JSL, LSF, Auslan and beyond means working with Deaf communities on each language’s grammar and vocabulary.
+### Why OpenDeaf
 
-## Offline Local Edge (0.8B)
+Written captions are not a first language for many Deaf signers. Sign languages are full 3D visual languages with their own syntax, negation, spatial references, and facial grammar.
 
-[**OpenDeaf1-0.8B Edge**](https://huggingface.co/OpenDeaf/OpenDeaf1-0.8B) runs **100% offline** on iPhone and Apple Silicon Macs, even in airplane mode. One **588 MB** package combines a 4-bit MLX planner with CoreML 3D motion at **~85 ms** end to end. Everyday conversations stay on your device. No cloud, telemetry or subscription. Free forever for personal use.
+OpenDeaf is an open-weights attempt to build practical infrastructure for that gap: decoupling language planning (**60+ input languages**) from continuous 3D kinematic motion (**55-bone `rot6d` + ARKit-52 facial controls**). We start with **Hong Kong Sign Language (HKSL)** and Cantonese because solving one under-resourced, high-nuance language thoroughly is the most honest path toward supporting ASL, CSL, BSL, JSL, LSF, Auslan, and other sign languages with local Deaf communities.
 
-[Build the iOS app](apps/ios/README.md)
+### Two Ways to Run
 
-## Cloud & On-Prem 3D Translation API (35B-A3B Pro / 4B)
-
-Use the [hosted cloud API](https://opendeaf.ai/api/) for high-throughput apps and broadcasts, or run an [air-gapped workstation](https://opendeaf.ai/enterprise/) inside an enterprise, hospital or public agency.
-
-- **OpenDeaf1-4B** streams 3D signing into developer apps and live broadcasts.
-- **OpenDeaf1-35B-A3B Pro** processes complex official PDFs with deterministic parsing and V1–V6 safety checks. Parsing took **20.6 ms** on a four-page government document.
-
-Pro scored **360/360** on Cantonese grammatical status, **356/360** across 60 input languages and **0.8059 F1** on directed events.
+- **Offline Local Edge (`OpenDeaf1-0.8B`)** — Runs **100% offline** on iPhone and Apple Silicon Macs in a **588 MB** bundle (~85 ms end-to-end, MLX 4-bit planner + CoreML 3D motion). Everyday conversations stay private on-device. ([Build the iOS app](apps/ios/README.md))
+- **Streaming & Document Translation Engine (`OpenDeaf1-4B` / `35B-A3B-Pro`)** — Built for apps, broadcasts, hospitals, and public agencies via [hosted API](https://opendeaf.ai/api/) or [air-gapped on-premise deployment](https://opendeaf.ai/enterprise/). `35B-A3B-Pro` combines deterministic PDF/DOCX parsing (`20.6 ms` on a four-page HKSAR government notice) with V1–V6 safety verification (`360/360` Cantonese grammatical status, `356/360` across 60 languages, `0.8059` directed-event F1).
 
 > **Research preview** · `"human_or_deaf_validation": false`
 >
-> These are automated benchmarks. Use qualified interpreters in medical, legal, financial and emergency settings. [Help evaluate HKSL clips without captions →](https://opendeaf.ai/eval/)
+> Current metrics are automated benchmarks, not clinical or linguistic certification. Always use qualified human interpreters for medical, legal, financial, and emergency communication. [Help evaluate HKSL clips without captions →](https://opendeaf.ai/eval/)
 
 ---
 
@@ -210,9 +203,15 @@ Read the full charter at **[opendeaf.ai/charter](https://opendeaf.ai/charter/)**
 
 ---
 
-## Contributing & Community
+## Acknowledgments
 
-We especially welcome Hong Kong Deaf signers, certified HKSL interpreters, Deaf NGOs, linguists, and accessibility engineers. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md), or try our [caption-hidden blind evaluation](https://opendeaf.ai/eval/).
+OpenDeaf would not exist without the open-source, 3D, and sign-linguistics work we build upon:
+
+- **Base Language Models**: The Alibaba Qwen team (`Qwen3.5` and `Qwen4` open-weights families).
+- **Sign-Language Linguistics & Open Motion Research**: Hong Kong Sign Language linguistic scholarship (including Felix Sze's work on HKSL non-manual markers), the SignVerse and open 3D sign-motion research community, and open civic corpora from the HKSAR Government (`info.gov.hk`, `data.gov.hk`, LegCo).
+- **On-Device & 3D Infrastructure**: Apple MLX and CoreML, VRM Consortium (`opensign.vrm55.v1`), Three.js, RealityKit, and the broader open 3D graphics ecosystem.
+
+Most importantly, sign language belongs to Deaf communities. We welcome Hong Kong Deaf signers, certified HKSL interpreters, Deaf NGOs, linguists, and engineers to critique, test, and shape where this goes next — see [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), or our [caption-hidden blind evaluation](https://opendeaf.ai/eval/).
 
 ## License
 
