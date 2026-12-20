@@ -1,6 +1,6 @@
 # OpenDeaf iOS App (`apps/ios`)
 
-Native SwiftUI + RealityKit + CoreML / Apple MLX iOS client for **OpenDeaf1** — designed to translate spoken and written Cantonese (and 60+ languages) into continuous 55-bone 3D Hong Kong Sign Language (HKSL) **100% offline in airplane mode**, or optionally connect to a self-hosted `services/bridge` server on your LAN.
+Native SwiftUI + RealityKit + CoreML / Apple MLX iOS client for **OpenDeaf** — designed to translate spoken and written Cantonese (and 60+ languages) into continuous 55-bone 3D Hong Kong Sign Language (HKSL) **100% offline in airplane mode**, or optionally connect to a self-hosted `services/bridge` server on your LAN.
 
 ## Requirements
 

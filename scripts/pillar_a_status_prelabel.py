@@ -26,7 +26,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn.functional as F
 
-from opensign_v3.cache_embeddings import (
+from opendeaf_motion.cache_embeddings import (
     BackboneType,
     CaptionEncoder,
     apply_qwen_mlp_lora,
@@ -34,14 +34,14 @@ from opensign_v3.cache_embeddings import (
     resolve_device,
     strip_qwen_visual_tower,
 )
-from opensign_v3.cfm import (
+from opendeaf_motion.cfm import (
     HKSL_NMM_CONTROL_TAGS,
     HKSL_NMM_FLAG_NAMES,
     STATUS_CONTROL_TAGS,
     STATUS_TAGS,
     encode_status_discourse_vector,
 )
-from opensign_v3.dataset import index_clips
+from opendeaf_motion.dataset import index_clips
 
 # Exact 6-class Cantonese event-status prompt template
 CANTONESE_STATUS_SYS: str = (
@@ -123,8 +123,8 @@ def extract_deterministic_discourse_features(
     relation = "NONE"
 
     try:
-        from opensign_v3.clause_compiler import compile_hksl_utterance
-        from opensign_v3.discourse_grammar import DiscourseState, analyze_clause_discourse
+        from opendeaf_motion.clause_compiler import compile_hksl_utterance
+        from opendeaf_motion.discourse_grammar import DiscourseState, analyze_clause_discourse
 
         compiled = compile_hksl_utterance(clean) if clean else None
         if compiled is not None and compiled.clauses:
@@ -442,8 +442,8 @@ def rebuild_lexicon_echo_index(
     batch_size: int = 64,
 ) -> dict[str, Any]:
     """Rebuild Layer-24 (0.75 * 32) Echo semantic index for ``hksl_lexicon_bank_4234_v3_civic.pt``."""
-    from opensign_v3.lexicon_bank import HKSLLexiconBank
-    from opensign_v3.semantic_retriever import QwenSemanticRetriever
+    from opendeaf_motion.lexicon_bank import HKSLLexiconBank
+    from opendeaf_motion.semantic_retriever import QwenSemanticRetriever
 
     src = Path(bank_path)
     bank = HKSLLexiconBank.load(src)

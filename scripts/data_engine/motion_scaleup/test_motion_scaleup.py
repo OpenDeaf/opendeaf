@@ -3,7 +3,7 @@
 Verifies:
   1. LicenseFirewall(BuildMode.OPEN_WEIGHTS_COMMERCIAL) fail-closed blocking of CC-BY-NC,
      SMPL-X, MANO, WiLoR, share-alike, and unverified broadcast scrapes; allowlist of
-     opensign.vrm55.v1, Meta MHR, NAVER Anny, VRM 1.0 + capture_protocol.yaml validation.
+     opendeaf.vrm55.v1, Meta MHR, NAVER Anny, VRM 1.0 + capture_protocol.yaml validation.
   2. Exact SO(3) Gram-Schmidt conversion, Lie exp/log, and velocity-continuous cubic
      ease-in/out SLERP geodesic blending continuity.
   3. Authentic HKSL Sze (2022) non-manual grammar profiles across NEGATED / NOT_YET /
@@ -11,7 +11,7 @@ Verifies:
      pure manual negation.
   4. Spatial locus retargeting (L1/R1/L2/R2) & temporal speed warping (0.85x-1.15x).
   5. Zero NaN & 0.0 mm torso/head self-penetration invariant + active penetration rejection.
-  6. OD3M + 128-D discourse_state + status_label compatibility with opensign_v3.
+  6. OD3M + 128-D discourse_state + status_label compatibility with opendeaf_motion.
   7. Real 4,234-sign lexicon bank PoseQCGate acceptance & generated 250-clip pilot pack integrity.
 """
 
@@ -31,8 +31,8 @@ import torch
 
 _TEST_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _TEST_DIR.parent.parent.parent
-_OPENSIGN_V3_ROOT = _REPO_ROOT / "models" / "opensign-v3"
-for _p in (str(_REPO_ROOT), str(_OPENSIGN_V3_ROOT)):
+_OPENDEAF_MOTION_ROOT = _REPO_ROOT / "models" / "opendeaf-motion"
+for _p in (str(_REPO_ROOT), str(_OPENDEAF_MOTION_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -201,14 +201,14 @@ class TestSourceCatalogAndProtocol(unittest.TestCase):
             attribution="Example Studio",
             kind="hksl_studio_capture",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             consent_verified=False,
         )
         with self.assertRaises(LicenseViolationError):
             registry.check_source(unconsented, raise_on_violation=True)
 
         # Verify explicit rig helper allowlist vs blocklist
-        for ok_rig in ("opensign.vrm55.v1", "Meta MHR", "NAVER Anny", "VRM 1.0"):
+        for ok_rig in ("opendeaf.vrm55.v1", "Meta MHR", "NAVER Anny", "VRM 1.0"):
             self.assertTrue(is_commercial_safe_rig(ok_rig))
         for bad_rig in ("SMPL-X", "SMPL", "MANO", "WiLoR", "", None, "UnknownRig"):
             self.assertFalse(is_commercial_safe_rig(bad_rig))
@@ -217,7 +217,7 @@ class TestSourceCatalogAndProtocol(unittest.TestCase):
         spec = load_capture_protocol()
         summary = validate_capture_protocol(spec)
         self.assertTrue(summary["valid"])
-        self.assertEqual(set(summary["allowed_commercial_rigs"]), {"opensign.vrm55.v1", "Meta MHR", "NAVER Anny", "VRM 1.0"})
+        self.assertEqual(set(summary["allowed_commercial_rigs"]), {"opendeaf.vrm55.v1", "Meta MHR", "NAVER Anny", "VRM 1.0"})
         self.assertIn("SMPL-X", summary["forbidden_rigs_hard_block"])
         self.assertIn("MANO", summary["forbidden_rigs_hard_block"])
         self.assertIn("WILOR", summary["forbidden_rigs_hard_block"])
@@ -405,7 +405,7 @@ class TestZeroPenetrationAndOD3M(unittest.TestCase):
     """Tests 0.0 mm self-penetration invariant, rejection of collisions, and OD3M/128D parity."""
 
     def test_penetration_detection_rejection_and_resolution(self) -> None:
-        from opensign_v3.losses import body_penetration_and_contact_loss
+        from opendeaf_motion.losses import body_penetration_and_contact_loss
 
         # 1. Clean neutral pose has 0.0 mm penetration
         seg = _make_neutral_segment("clean", 20)
@@ -440,8 +440,8 @@ class TestZeroPenetrationAndOD3M(unittest.TestCase):
         self.assertTrue(torch.isfinite(fixed_rot).all())
 
     def test_discourse_state_128d_and_collate_od3m_batch(self) -> None:
-        from opensign_v3.cfm import encode_status_discourse_vector
-        from opensign_v3.dataset import collate_od3m_batch
+        from opendeaf_motion.cfm import encode_status_discourse_vector
+        from opendeaf_motion.dataset import collate_od3m_batch
 
         for st in STATUS_TAGS:
             ref = encode_status_discourse_vector(
@@ -492,7 +492,7 @@ class TestRealLexiconAndPilotOutputs(unittest.TestCase):
         if not DEFAULT_LEXICON_PATH.is_file() or not DEFAULT_VAE_DIR.is_dir():
             self.skipTest("External SSD lexicon bank or VAE checkpoint not mounted")
 
-        from opensign_v3._pipeline import load_vae
+        from opendeaf_motion._pipeline import load_vae
 
         bank = torch.load(DEFAULT_LEXICON_PATH, map_location="cpu", weights_only=False)
         vae = load_vae(DEFAULT_VAE_DIR, device="cpu")

@@ -194,7 +194,7 @@ def get_tier_runtime_config() -> dict[str, Any]:
     """Read env-configured OpenDeaf two-tier model metadata & optional live Pro35 endpoint."""
     pro35_endpoint = (os.environ.get("OPENDEAF_PRO35_ENDPOINT") or "").strip() or None
     return {
-        "tier0_model_id": "OpenDeaf1-Deterministic-Tier0",
+        "tier0_model_id": "OpenDeaf-Deterministic-Tier0",
         "edge4b_model_id": (os.environ.get("OPENDEAF_EDGE4B_MODEL_ID") or "OpenDeaf1-4B").strip(),
         "edge4b_adapter": (os.environ.get("OPENDEAF_EDGE4B_ADAPTER") or "taopd4bv2").strip(),
         "pro35_model_id": (os.environ.get("OPENDEAF_PRO35_MODEL_ID") or "OpenDeaf1-35B-A3B-Pro").strip(),
@@ -222,7 +222,7 @@ def _call_live_pro35_status6(
     *,
     timeout_s: float = 20.0,
 ) -> dict[str, Any] | None:
-    """Invoke live OpenDeaf1-35B-A3B Pro `/v1/status6` endpoint (graceful None on network error)."""
+    """Invoke live OpenDeaf1-35B-A3B-Pro `/v1/status6` endpoint (graceful None on network error)."""
     if not clauses:
         return None
     payload = json.dumps(

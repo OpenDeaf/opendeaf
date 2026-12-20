@@ -1,5 +1,5 @@
 {
-  "rig_id": "opensign.vrm55.v1",
+  "rig_id": "opendeaf.vrm55.v1",
   "version": 1,
   "coordinate_frame": {
     "handedness": "right",
@@ -141,5 +141,5 @@
     "jaw": "jaw bone only; jaw* weights may deform soft tissue only",
     "eyes": "leftEye/rightEye bones only; eyeLook* weights may deform soft tissue only"
   },
-  "rig_hash": "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de"
+  "rig_hash": "16b1a8583485545b7cd46d462481ab5419e791d28249488b3a4fba916fc0a738"
 }

@@ -165,7 +165,7 @@ describe("motion control JSON", () => {
       forearm_twist_owner: ["renderer", "renderer"],
       source_jaw_encoding: "scalar_derived",
       source_jaw_gain_rad: 0.25,
-      calibration_version: "opensign.vrm55.v1",
+      calibration_version: "opendeaf.vrm55.v1",
       controls_applied: [],
       pinch_intent_active: [false, false],
       thumb_index_relation: ["unknown", "unknown"],

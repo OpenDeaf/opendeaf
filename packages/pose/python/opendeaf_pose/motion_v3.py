@@ -20,8 +20,8 @@ from pydantic import (
 
 SCHEMA_ID = "opendeaf.motion.v3"
 PROVENANCE_SCHEMA_ID = "opendeaf.provenance.v1"
-RIG_ID = "opensign.vrm55.v1"
-RIG_HASH = "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de"
+RIG_ID = "opendeaf.vrm55.v1"
+RIG_HASH = "16b1a8583485545b7cd46d462481ab5419e791d28249488b3a4fba916fc0a738"
 FPS = 30
 FRAME_SIZE = 800
 HEADER = struct.Struct("<4sHH16sIHHII")
@@ -336,8 +336,8 @@ class _Control(BaseModel):
 
 class StartMessage(_Control):
     type: Literal["start"]
-    rig_id: Literal["opensign.vrm55.v1"]
-    rig_hash: Literal["b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de"]
+    rig_id: Literal["opendeaf.vrm55.v1"]
+    rig_hash: Literal["16b1a8583485545b7cd46d462481ab5419e791d28249488b3a4fba916fc0a738"]
     fps: Fps30
     t0_us: TimestampUs
 

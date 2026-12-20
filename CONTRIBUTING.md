@@ -9,7 +9,7 @@ Thank you for helping build open, offline, Deaf-first 3D sign language accessibi
 2. **Engineering & Research Pull Requests:**
    - Document translator improvements (`packages/doc_translator`)
    - Clean-room Tier-A civic datasets & regional sign-language configs (`scripts/data_engine/configs/country_template.yaml`)
-   - OpenSign V3 motion generation, biomechanics, & CoreML/MLX speedups (`models/opensign-v3`)
+   - OpenDeaf Motion generation, biomechanics, & CoreML/MLX speedups (`models/opendeaf-motion`)
    - Offline iOS / SwiftUI / RealityKit accessibility UX (`apps/ios`)
 
 ## Clean-Room Licensing Rules (Mandatory)
@@ -30,14 +30,14 @@ Before opening a pull request, run the offline test suites from the repository r
 pytest packages/doc_translator/tests
 
 # 2. Clean-room data engine (LicenseFirewall, HKSAR civic ingest, counterfactual gen, pose QC)
-PYTHONPATH=.:packages/pose/python:models/opensign-v3 \
+PYTHONPATH=.:packages/pose/python:models/opendeaf-motion \
   pytest scripts/data_engine/test_data_engine.py
 
-# 3. OpenSign V3 (DiT-LoRA, Shortcut CFM, 128D discourse conditioning, ridge warm-start)
-PYTHONPATH=packages/pose/python:models/opensign-v3:scripts \
-  pytest models/opensign-v3/tests/test_pillar_a_native_cfm.py
+# 3. OpenDeaf Motion (rig, kinematics, motion losses and flow matching)
+PYTHONPATH=packages/pose/python:models/opendeaf-motion:scripts \
+  pytest models/opendeaf-motion/tests/test_opendeaf_motion.py
 
 # 4. Pose wire codec & Bridge API tests
-PYTHONPATH=packages/pose/python:packages/doc_translator:models/opensign-v3:services/bridge \
+PYTHONPATH=packages/pose/python:packages/doc_translator:models/opendeaf-motion:services/bridge \
   pytest packages/pose/python/tests services/bridge/tests/test_doc_api.py
 ```

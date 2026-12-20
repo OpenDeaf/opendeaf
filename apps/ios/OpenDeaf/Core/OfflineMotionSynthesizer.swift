@@ -646,7 +646,7 @@ public actor OfflineMotionSynthesizer {
       controlsApplied: plan.controlTags,
       pinchIntentActive: [false, false],
       thumbIndexRelation: [.unknown, .unknown],
-      sourceID: manifest?.modelName ?? "OpenDeaf1-0.8B-v2",
+      sourceID: manifest?.modelName ?? "OpenDeaf1-0.8B",
       lineage: "offline-coreml-ane",
       measurementSupport: .generated
     )
@@ -664,7 +664,7 @@ public actor OfflineMotionSynthesizer {
     return OfflineMotionSynthesisResult(
       streamID: streamID,
       plan: plan,
-      modelName: manifest?.modelName ?? "OpenDeaf1-0.8B-v2",
+      modelName: manifest?.modelName ?? "OpenDeaf1-0.8B",
       startMessage: startMessage,
       provenance: provenance,
       chunk: chunk,
@@ -833,7 +833,7 @@ public actor OfflineMotionSynthesizer {
       frames: combinedFrames,
       plan: plan,
       matchedControls: controls,
-      modelLabel: "OpenDeaf1-0.8B-Offline-Lexicon4235",
+      modelLabel: "OpenDeaf Offline Lexicon (4235)",
       stage1Ms: stitchMs,
       vaeMs: vaeLatencyMs,
       totalT0: totalT0,

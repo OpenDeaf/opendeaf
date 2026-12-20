@@ -1,6 +1,6 @@
 # OpenDeaf motion wire v3
 
-`opendeaf.motion.v3` streams 30 Hz signer motion using rig `opensign.vrm55.v1`.
+`opendeaf.motion.v3` streams 30 Hz signer motion using rig `opendeaf.vrm55.v1`.
 One WebSocket text message carries one UTF-8 JSON control object. One binary
 message carries one complete OD3M chunk. The endpoint is `/api/v3/motion/stream`.
 A chunk of four frames occupies 3,240 bytes. Six frames occupy 4,840 bytes.
@@ -59,7 +59,7 @@ The face array follows the exact `ARKIT_BLENDSHAPE_NAMES` order in
 
 ### Rig fingerprint
 
-The v1 digest is `b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de`.
+The v1 digest is `16b1a8583485545b7cd46d462481ab5419e791d28249488b3a4fba916fc0a738`.
 To reproduce it, parse the rig JSON and remove the top-level `rig_hash` member.
 Recursively sort object keys by ascending ASCII, preserve array order, serialize
 compact UTF-8 JSON with no whitespace or terminal newline, and take SHA-256.
@@ -193,7 +193,7 @@ examples.
 | `schema_id` | `"opendeaf.motion.v3"` | Same |
 | `stream_id` | Lowercase UUID with hyphens at positions 8, 13, 18, 23 (zero-based) | Same stream |
 | `metadata_revision` | Initial u32 revision | u32 snapshot revision |
-| `rig_id` | `"opensign.vrm55.v1"` | — |
+| `rig_id` | `"opendeaf.vrm55.v1"` | — |
 | `rig_hash` | Exact v1 digest above | — |
 | `fps` | Integer 30 | — |
 | `t0_us` | Integer in [0, 2⁵³ − 1], timestamp of frame zero in microseconds | — |
@@ -243,7 +243,7 @@ the 800-byte frame, or the closed `start` and `loci` schemas. Python exposes
 | `forearm_twist_owner` | 2-element `[left, right]` tuple of `"producer" \| "renderer" \| "none"` | Yes |
 | `source_jaw_encoding` | `"measured_rotation" \| "scalar_derived"` | Yes |
 | `source_jaw_gain_rad` | Finite non-negative number (radians per unit scalar, e.g. `0.25`) | Yes |
-| `calibration_version` | Nonempty string (e.g. `"opensign.vrm55.v1"`, `"openDeaf-rig-v2.0"`, `"legacy_valid_v1"`) | Yes |
+| `calibration_version` | Nonempty string (e.g. `"opendeaf.vrm55.v1"`, `"openDeaf-rig-v2.0"`, `"legacy_valid_v1"`) | Yes |
 | `controls_applied` | Array of nonempty canonical control strings applied by the checkpoint (empty `[]` when unsupported) | Yes |
 | `pinch_intent_active` | 2-element `[left, right]` boolean tuple | Yes |
 | `thumb_index_relation` | 2-element `[left, right]` tuple of `"unknown" \| "contact" \| "observed_separation"` | Yes |

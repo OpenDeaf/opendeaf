@@ -3,8 +3,8 @@
     "schema_id": "opendeaf.motion.v3",
     "stream_id": "00112233-4455-4677-8899-aabbccddeeff",
     "type": "start",
-    "rig_id": "opensign.vrm55.v1",
-    "rig_hash": "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de",
+    "rig_id": "opendeaf.vrm55.v1",
+    "rig_hash": "16b1a8583485545b7cd46d462481ab5419e791d28249488b3a4fba916fc0a738",
     "fps": 30,
     "t0_us": 1700000000012345,
     "metadata_revision": 0

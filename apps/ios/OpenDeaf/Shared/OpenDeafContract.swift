@@ -151,7 +151,7 @@ public enum PlaybackTier: String, Equatable, Sendable {
     public var badgeTitle: String {
         switch self {
         case .personalClip: return "Personal recording"
-        case .neuralBiLM: return "OpenSign V3 (3D)"
+        case .neuralBiLM: return "OpenDeaf Motion (3D)"
         case .composedPreview: return "Gloss preview (illustrative)"
         case .captionOnly: return "Caption only"
         case .verifying: return "Caption only · Verifying plan"

@@ -5,8 +5,8 @@ import simd
 /// The opendeaf.motion.v3 binary contract. All byte offsets are relative to the Data slice.
 public enum MotionWireV3 {
   public static let schemaID = "opendeaf.motion.v3"
-  public static let rigID = "opensign.vrm55.v1"
-  public static let rigHash = "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de"
+  public static let rigID = "opendeaf.vrm55.v1"
+  public static let rigHash = "16b1a8583485545b7cd46d462481ab5419e791d28249488b3a4fba916fc0a738"
   public static let fps = 30
   public static let frameSize = 800
   public static let headerSize = 40
@@ -330,7 +330,7 @@ public enum MotionWireV3 {
 
   // MARK: - Bind-Frame VRM Retargeting Math (Section 3 of v4.0 Spec)
 
-  /// Exact parent indices in `opensign.vrm55.v1` (`-1` for `hips`).
+  /// Exact parent indices in `opendeaf.vrm55.v1` (`-1` for `hips`).
   public static let parentIndices: [Int] = [
     -1, 0, 1, 2, 3, 4,
     3, 6, 7, 8,
@@ -418,7 +418,7 @@ public enum MotionWireV3 {
     return (simd_normalize(lower * twist), simd_normalize(twist.inverse * hand))
   }
 
-  /// Canonical `opensign.vrm55.v1` upper-body rest offsets (indices 0..13, meters, Y-up +Z-forward).
+  /// Canonical `opendeaf.vrm55.v1` upper-body rest offsets (indices 0..13, meters, Y-up +Z-forward).
   public static let canonicalUpperRestOffsets: [SIMD3<Float>] = [
     SIMD3<Float>(0.0, 0.0, 0.0),      // 0 hips
     SIMD3<Float>(0.0, 0.10, 0.0),     // 1 spine
@@ -501,7 +501,7 @@ public enum MotionWireV3 {
   }
 
   /// Minimal-arc world-space thumb rest calibration mapping avatar's bind thumb axis onto
-  /// canonical `opensign.vrm55.v1` `(±0.8, 0, 0.6)` (`36.8699°`, e.g., `+8.1301°` on OpenDeafHuman.vrm).
+  /// canonical `opendeaf.vrm55.v1` `(±0.8, 0, 0.6)` (`36.8699°`, e.g., `+8.1301°` on OpenDeafHuman.vrm).
   public static func thumbCalibrationQuaternion(
     avatarThumbDir: SIMD3<Float>, isLeft: Bool
   ) -> simd_quatf {
@@ -615,7 +615,7 @@ public enum MotionWireV3 {
     return (word & (UInt16(1) << channel)) != 0
   }
 
-  /// Canonical `opensign.vrm55.v1` parent-local anatomical finger rotation `B_j · R_anat · B_j^T`
+  /// Canonical `opendeaf.vrm55.v1` parent-local anatomical finger rotation `B_j · R_anat · B_j^T`
   /// for flexion (positive toward palm `-Y`), radial/ulnar abduction, and thumb CMC opposition.
   public static func canonicalFingerDelta(
     isLeft: Bool, isThumb: Bool, flex: Float, abd: Float = 0, opp: Float = 0

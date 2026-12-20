@@ -21,14 +21,14 @@ packages = [
     "opendeaf_doc_translator.ingest",
     "opendeaf_doc_translator.planners",
     "opendeaf_pose",
-    "opensign_v3",
+    "opendeaf_motion",
     "opendeaf_bridge",
 ]
 
 [tool.setuptools.package-dir]
 opendeaf_doc_translator = "packages/doc_translator/opendeaf_doc_translator"
 opendeaf_pose = "packages/pose/python/opendeaf_pose"
-opensign_v3 = "models/opensign-v3/opensign_v3"
+opendeaf_motion = "models/opendeaf-motion/opendeaf_motion"
 opendeaf_bridge = "services/bridge/opendeaf_bridge"
 
 [project.optional-dependencies]
@@ -61,7 +61,7 @@ pythonpath = [
     ".",
     "packages/pose/python",
     "packages/doc_translator",
-    "models/opensign-v3",
+    "models/opendeaf-motion",
     "scripts",
     "services/bridge",
 ]
@@ -69,6 +69,6 @@ testpaths = [
     "packages/doc_translator/tests",
     "packages/pose/python/tests",
     "scripts/data_engine",
-    "models/opensign-v3/tests",
+    "models/opendeaf-motion/tests",
     "services/bridge/tests",
 ]

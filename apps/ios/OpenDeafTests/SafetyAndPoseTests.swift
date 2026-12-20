@@ -443,7 +443,7 @@ extension SafetyAndPoseTests {
     XCTAssertEqual(try MotionWireV3.decodeControlMessage(loci4Data), .loci(loci4))
 
     // Reject uppercase UUID, bool-as-int, and unexpected keys
-    let upperUUID = #"{"type":"start","schema_id":"opendeaf.motion.v3","stream_id":"00112233-4455-4677-8899-AABBCCDDEEFF","metadata_revision":0,"rig_id":"opensign.vrm55.v1","rig_hash":"b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de","fps":30,"t0_us":0}"#
+    let upperUUID = #"{"type":"start","schema_id":"opendeaf.motion.v3","stream_id":"00112233-4455-4677-8899-AABBCCDDEEFF","metadata_revision":0,"rig_id":"opendeaf.vrm55.v1","rig_hash":"16b1a8583485545b7cd46d462481ab5419e791d28249488b3a4fba916fc0a738","fps":30,"t0_us":0}"#
     XCTAssertThrowsError(try MotionWireV3.decodeControlMessage(Data(upperUUID.utf8)))
 
     // Redistributing the tracked twist preserves lower' × hand' == lower × hand.

@@ -19,7 +19,7 @@ import {
 } from "@opendeaf/pose";
 import type { ArmLengths, RigPose } from "./motion.js";
 
-/** Exact wire-order humanoid bone list for `opensign.vrm55.v1` (indices 0..54). */
+/** Exact wire-order humanoid bone list for `opendeaf.vrm55.v1` (indices 0..54). */
 export const VRM55_BONE_NAMES: readonly VRMHumanBoneName[] = [
   "hips",
   "spine",
@@ -78,7 +78,7 @@ export const VRM55_BONE_NAMES: readonly VRMHumanBoneName[] = [
   "rightLittleDistal",
 ];
 
-/** Exact parent indices in `opensign.vrm55.v1` (`-1` for `hips`). */
+/** Exact parent indices in `opendeaf.vrm55.v1` (`-1` for `hips`). */
 export const VRM55_PARENTS: readonly number[] = [
   -1, 0, 1, 2, 3, 4,
   3, 6, 7, 8,

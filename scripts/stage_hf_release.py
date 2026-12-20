@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Stage and SHA-256 verify all 5 OpenDeaf1 Hugging Face release repositories.
+"""Stage and SHA-256 verify all 5 OpenDeaf Hugging Face release repositories.
 
 Safety guarantees:
   - Strictly DRY-RUN / LOCAL STAGING by default (writes to `./artifacts/hf-staging/`
@@ -95,7 +95,7 @@ def build_default_specs(release_root: Path = DEFAULT_RELEASE_ROOT) -> tuple[Repo
             eval_receipt_candidates=(
                 exp_dir / "pro35-v1/audit/results.json",
             ),
-            description="OpenDeaf1-35B-A3B Pro MoE Flagship (PDF, News, Civic & High-Stakes Discourse)",
+            description="OpenDeaf1-35B-A3B-Pro MoE Flagship (PDF, News, Civic & High-Stakes Discourse)",
         ),
         RepoStageSpec(
             repo_name="OpenDeaf1-Motion-32M-Fast",
@@ -106,7 +106,7 @@ def build_default_specs(release_root: Path = DEFAULT_RELEASE_ROOT) -> tuple[Repo
                 release_root / "releases/OpenDeaf1-0.8B-v2-Apple.opendeaf/edge_runtimes/coreml/MotionCFMStep.mlpackage",
             ),
             eval_receipt_candidates=(),
-            description="4-Step Shortcut CFM DiT 3D Sign Motion Generator (32M params, opensign.vrm55.v1)",
+            description="4-Step Shortcut CFM DiT 3D Sign Motion Generator (32M params, opendeaf.vrm55.v1)",
         ),
         RepoStageSpec(
             repo_name="OpenDeaf1-VAE-10M",
@@ -264,13 +264,13 @@ def upload_staged_repos(
             folder_path=item["staged_dir"],
             repo_id=repo_id,
             repo_type="model",
-            commit_message=f"Release {item['repo_name']} (OpenDeaf1 Apache-2.0)",
+            commit_message=f"Release {item['repo_name']} (OpenDeaf Apache-2.0)",
         )
         print(f"[HF] Uploaded {repo_id} OK.", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Stage & verify OpenDeaf1 Hugging Face release repos.")
+    parser = argparse.ArgumentParser(description="Stage & verify OpenDeaf Hugging Face release repos.")
     parser.add_argument("--cards-dir", type=Path, default=DEFAULT_CARDS_DIR)
     parser.add_argument("--staging-dir", type=Path, default=DEFAULT_STAGING_DIR)
     parser.add_argument("--release-root", type=Path, default=DEFAULT_RELEASE_ROOT)

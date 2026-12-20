@@ -64,7 +64,7 @@ from scripts.data_engine.license_guard import (
 )
 from scripts.data_engine.pose_qc_gate import (
     LEFT_WRIST_BONE_INDEX,
-    OPENSIGN_VRM55_PARENT_INDICES,
+    OPENDEAF_VRM55_PARENT_INDICES,
     RIGHT_WRIST_BONE_INDEX,
     PoseClipInput,
     PoseQCGate,
@@ -975,11 +975,11 @@ def _make_sharp_frame(h: int = 32, w: int = 32) -> np.ndarray:
 
 def _make_clean_vrm55_joints(num_frames: int = 100) -> np.ndarray:
     """Build a synthetic 55-bone rig trajectory with exact constant bone lengths & smooth wrist motion."""
-    num_bones = len(OPENSIGN_VRM55_PARENT_INDICES)
+    num_bones = len(OPENDEAF_VRM55_PARENT_INDICES)
     base = np.zeros((num_bones, 3), dtype=np.float64)
     # Place every child 0.15m offset along deterministic direction from parent
     for idx in range(1, num_bones):
-        parent = OPENSIGN_VRM55_PARENT_INDICES[idx]
+        parent = OPENDEAF_VRM55_PARENT_INDICES[idx]
         angle = idx * 0.37
         offset = np.array([0.15 * np.cos(angle), 0.15 * np.sin(angle), 0.05], dtype=np.float64)
         base[idx] = base[parent] + offset

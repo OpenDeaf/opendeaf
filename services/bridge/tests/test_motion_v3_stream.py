@@ -114,7 +114,7 @@ def test_sample_mode_rechunks_diagnostic(client):
 def test_configured_but_unavailable_model_preserves_sample_preview(client, monkeypatch):
     monkeypatch.setenv("OPENDEAF_V3_VAE_CKPT", "vae")
     monkeypatch.setenv("OPENDEAF_V3_CFM_CKPT", "cfm")
-    monkeypatch.setitem(sys.modules, "opensign_v3.inference", None)
+    monkeypatch.setitem(sys.modules, "opendeaf_motion.inference", None)
     assert client.get("/health").status_code == 200
     assert client.get("/api/v3/status").json()["v3_model_ready"] is False
     command = {"type": "synthesize", "text": "we eat dinner at home"}
@@ -143,9 +143,9 @@ def test_synthesis_uses_configured_engine_and_applies_safety_first(client, monke
             calls.append(("synthesize", text, options))
             return expected
 
-    inference = ModuleType("opensign_v3.inference")
-    inference.OpenSignV3Engine = FakeEngine
-    monkeypatch.setitem(sys.modules, "opensign_v3.inference", inference)
+    inference = ModuleType("opendeaf_motion.inference")
+    inference.OpenDeafMotionEngine = FakeEngine
+    monkeypatch.setitem(sys.modules, "opendeaf_motion.inference", inference)
     monkeypatch.setenv("OPENDEAF_V3_VAE_CKPT", "vae")
     monkeypatch.setenv("OPENDEAF_V3_CFM_CKPT", "cfm")
     monkeypatch.setenv("OPENDEAF_V3_TEXT_ENCODER", "text-encoder")
@@ -530,9 +530,9 @@ def test_status_never_loads_and_failed_config_can_retry(monkeypatch):
         def info(self):
             return {"device": "cpu", "cfm_dir": self.cfm_dir}
 
-    inference = ModuleType("opensign_v3.inference")
-    inference.OpenSignV3Engine = FlakyEngine
-    monkeypatch.setitem(sys.modules, "opensign_v3.inference", inference)
+    inference = ModuleType("opendeaf_motion.inference")
+    inference.OpenDeafMotionEngine = FlakyEngine
+    monkeypatch.setitem(sys.modules, "opendeaf_motion.inference", inference)
     monkeypatch.setenv("OPENDEAF_V3_VAE_CKPT", "vae")
     monkeypatch.setenv("OPENDEAF_V3_CFM_CKPT", "cfm-v1")
 
@@ -602,9 +602,9 @@ def test_abi_gated_plan_forwarding_and_type_error_not_retried(monkeypatch):
             legacy_seen.append((text, seed, sign_language))
             return [frame]
 
-    inference = ModuleType("opensign_v3.inference")
-    inference.OpenSignV3Engine = LegacyEngine
-    monkeypatch.setitem(sys.modules, "opensign_v3.inference", inference)
+    inference = ModuleType("opendeaf_motion.inference")
+    inference.OpenDeafMotionEngine = LegacyEngine
+    monkeypatch.setitem(sys.modules, "opendeaf_motion.inference", inference)
     monkeypatch.setenv("OPENDEAF_V3_VAE_CKPT", "vae")
     monkeypatch.setenv("OPENDEAF_V3_CFM_CKPT", "cfm-legacy")
 
@@ -630,9 +630,9 @@ def test_abi_gated_plan_forwarding_and_type_error_not_retried(monkeypatch):
             plan_seen.append((text, plan, seed, sign_language))
             return [frame]
 
-    inference2 = ModuleType("opensign_v3.inference")
-    inference2.OpenSignV3Engine = PlanAwareEngine
-    monkeypatch.setitem(sys.modules, "opensign_v3.inference", inference2)
+    inference2 = ModuleType("opendeaf_motion.inference")
+    inference2.OpenDeafMotionEngine = PlanAwareEngine
+    monkeypatch.setitem(sys.modules, "opendeaf_motion.inference", inference2)
     rt_plan = MotionV3Runtime()
     yn_plan = build_clause_plans("we eat dinner at home", sign_language="hksl", nmm_tags=["[BROW_UP_YN_Q]"])
     wh_plan = build_clause_plans("we eat dinner at home", sign_language="hksl", nmm_tags=["[BROW_FURROW_WH_Q]"])
@@ -658,9 +658,9 @@ def test_abi_gated_plan_forwarding_and_type_error_not_retried(monkeypatch):
             type_err_calls += 1
             raise TypeError("internal bug inside model forward")
 
-    inference3 = ModuleType("opensign_v3.inference")
-    inference3.OpenSignV3Engine = BrokenTypeErrorEngine
-    monkeypatch.setitem(sys.modules, "opensign_v3.inference", inference3)
+    inference3 = ModuleType("opendeaf_motion.inference")
+    inference3.OpenDeafMotionEngine = BrokenTypeErrorEngine
+    monkeypatch.setitem(sys.modules, "opendeaf_motion.inference", inference3)
     rt_broken = MotionV3Runtime()
     with pytest.raises(TypeError, match="internal bug"):
         rt_broken.synthesize("we eat dinner at home", plan=yn_plan, seed=7)
@@ -683,9 +683,9 @@ def test_both_synthesis_routes_gate_before_model_or_fallback(client, monkeypatch
             producer_calls.append((text, plan, options))
             return expected
 
-    inference = ModuleType("opensign_v3.inference")
-    inference.OpenSignV3Engine = CountingEngine
-    monkeypatch.setitem(sys.modules, "opensign_v3.inference", inference)
+    inference = ModuleType("opendeaf_motion.inference")
+    inference.OpenDeafMotionEngine = CountingEngine
+    monkeypatch.setitem(sys.modules, "opendeaf_motion.inference", inference)
     monkeypatch.setenv("OPENDEAF_V3_VAE_CKPT", "vae")
     monkeypatch.setenv("OPENDEAF_V3_CFM_CKPT", "cfm")
 
@@ -752,7 +752,7 @@ def test_both_synthesis_routes_gate_before_model_or_fallback(client, monkeypatch
     assert len(producer_calls) == 2
 
     # 3. Sample fallback keeps actual sample origin (`diagnostic_sample`) and sets `sample_fallback=True`.
-    monkeypatch.setitem(sys.modules, "opensign_v3.inference", None)
+    monkeypatch.setitem(sys.modules, "opendeaf_motion.inference", None)
     monkeypatch.setattr(main, "motion_v3_runtime", MotionV3Runtime())
     with client.websocket_connect(SOCKET) as socket:
         socket.send_json(

@@ -1,7 +1,7 @@
 """Deterministic 30 Hz `.od3m` handshape and forearm-twist proof fixtures.
 
 Generates four 60-frame (2.0 s @ 30 Hz) `opendeaf.motion.v3` binary chunks in canonical
-`opensign.vrm55.v1` space (`+X` signer-left, `+Y` up, `+Z` forward):
+`opendeaf.vrm55.v1` space (`+X` signer-left, `+Y` up, `+Z` forward):
 
 1. `diag_open_hands.od3m`
    Both hands raised in signing space with fingers spread neutrally open, proving zero
@@ -301,7 +301,7 @@ def _finger_delta(
     abd_deg: float = 0.0,
     opp_deg: float = 0.0,
 ) -> Mat3:
-    """Canonical opensign.vrm55.v1 parent-local finger rotation B_j @ R_anat @ B_j^T."""
+    """Canonical opendeaf.vrm55.v1 parent-local finger rotation B_j @ R_anat @ B_j^T."""
     b = _hand_anatomical_basis(side_sign, is_thumb)
     r_anat = _matmul(
         _matmul(_rx(math.radians(flex_deg)), _ry(-side_sign * math.radians(abd_deg))),

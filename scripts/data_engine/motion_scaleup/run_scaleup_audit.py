@@ -35,8 +35,8 @@ import torch
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parent.parent.parent
-_OPENSIGN_V3_ROOT = _REPO_ROOT / "models" / "opensign-v3"
-for _p in (str(_REPO_ROOT), str(_OPENSIGN_V3_ROOT)):
+_OPENDEAF_MOTION_ROOT = _REPO_ROOT / "models" / "opendeaf-motion"
+for _p in (str(_REPO_ROOT), str(_OPENDEAF_MOTION_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -1039,7 +1039,7 @@ def generate_compositional_pilot_pack(
         clips_storage.append(stored)
 
     # Verify collate_od3m_batch compatibility on sample batch
-    from opensign_v3.dataset import collate_od3m_batch
+    from opendeaf_motion.dataset import collate_od3m_batch
 
     test_batch = collate_od3m_batch(
         [
@@ -1081,7 +1081,7 @@ def generate_compositional_pilot_pack(
     pilot_pt_path = output_dir / "compositional_pilot_250.pt"
     payload = {
         "schema_version": "opendeaf.motion_scaleup.pilot.v1",
-        "rig_id": "opensign.vrm55.v1",
+        "rig_id": "opendeaf.vrm55.v1",
         "motion_schema_id": "opendeaf.motion.v3",
         "fps": 30,
         "discourse_dim": 128,
@@ -1157,7 +1157,7 @@ def run_full_scaleup_audit(
     seed: int = 20261219,
 ) -> dict[str, Any]:
     """Run the complete Track 4 audit + 250-clip pilot pack generation and write all outputs to SSD."""
-    from opensign_v3._pipeline import load_vae
+    from opendeaf_motion._pipeline import load_vae
 
     t0 = time.monotonic()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1198,7 +1198,7 @@ def run_full_scaleup_audit(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="OpenDeaf1 Track 4 HKSL 3D Motion Scale-Up Audit & 250-Clip Pilot Generator")
+    parser = argparse.ArgumentParser(description="OpenDeaf Track 4 HKSL 3D Motion Scale-Up Audit & 250-Clip Pilot Generator")
     parser.add_argument("--lexicon", type=Path, default=DEFAULT_LEXICON_PATH)
     parser.add_argument("--vae-dir", type=Path, default=DEFAULT_VAE_DIR)
     parser.add_argument("--training-root", type=Path, default=DEFAULT_TRAINING_ROOT)

@@ -98,7 +98,7 @@ public protocol OfflineSemanticPlanner: Sendable {
 
 // MARK: - Pillar-A 128D Discourse State & Conditioning Encoder
 
-/// Exact Swift implementation of `models/opensign-v3/opensign_v3/cfm.py:encode_status_discourse_vector`.
+/// Exact Swift implementation of `models/opendeaf-motion/opendeaf_motion/cfm.py:encode_status_discourse_vector`.
 public enum OfflineDiscourseEncoder {
   /// Exact trained index ordering in `cfm.py:STATUS_TAGS`:
   /// `0: ASSERTED, 1: NEGATED, 2: NOT_YET, 3: PROHIBITED, 4: UNSPECIFIED, 5: NOT_REQUIRED`.
@@ -245,7 +245,7 @@ public enum OfflineDiscourseEncoder {
     return out
   }
 
-  /// Estimates natural 30 Hz signing frame count matching `opensign_v3/inference.py:estimate_clause_frames`,
+  /// Estimates natural 30 Hz signing frame count matching `opendeaf_motion/inference.py:estimate_clause_frames`,
   /// clamped cleanly to the exported CoreML static frame window `[24, maxFrames]` (default `90`).
   public static func estimateTargetFrames(for text: String, maxFrames: Int = 90) -> Int {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)

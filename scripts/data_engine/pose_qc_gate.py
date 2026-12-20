@@ -1,6 +1,6 @@
 """Deterministic Section 3.4 Video & 3D Pose Quality Control Gate (Keep / Quarantine / Reject).
 
-Evaluates rig-agnostic 3D sign language motion captures (opensign.vrm55.v1: rot6d + ARKit-52 NMMs)
+Evaluates rig-agnostic 3D sign language motion captures (opendeaf.vrm55.v1: rot6d + ARKit-52 NMMs)
 and source video frames without external CV/PyTorch runtime dependencies (pure NumPy):
   1. Video resolution (min(width, height) >= 192px)
   2. Frame rate (FPS >= 24 Keep, [20, 24) Quarantine, < 20 Reject)
@@ -25,8 +25,8 @@ import numpy as np
 import yaml
 
 
-# Exact 55-bone parent hierarchy matching models/opensign-v3/opensign_v3/rig.py
-OPENSIGN_VRM55_PARENT_INDICES: tuple[int, ...] = (
+# Exact 55-bone parent hierarchy matching models/opendeaf-motion/opendeaf_motion/rig.py
+OPENDEAF_VRM55_PARENT_INDICES: tuple[int, ...] = (
     -1, 0, 1, 2, 3, 4,          # 0..5: hips..head
     3, 6, 7, 8,                 # 6..9: left arm (9 = leftHand/wrist)
     3, 10, 11, 12,              # 10..13: right arm (13 = rightHand/wrist)
@@ -44,9 +44,9 @@ OPENSIGN_VRM55_PARENT_INDICES: tuple[int, ...] = (
     13, 49, 50,                 # 49..51: right ring
     13, 52, 53,                 # 52..54: right little
 )
-OPENSIGN_VRM55_BONE_EDGES: tuple[tuple[int, int], ...] = tuple(
+OPENDEAF_VRM55_BONE_EDGES: tuple[tuple[int, int], ...] = tuple(
     (parent, child)
-    for child, parent in enumerate(OPENSIGN_VRM55_PARENT_INDICES)
+    for child, parent in enumerate(OPENDEAF_VRM55_PARENT_INDICES)
     if parent >= 0
 )
 LEFT_WRIST_BONE_INDEX = 9
@@ -225,7 +225,7 @@ class PoseClipInput:
     wrist_rotations: np.ndarray | None = None
     # Optional SignCLIP subtitle/audio-to-sign alignment lag in seconds
     signclip_lag_sec: float | None = None
-    rig_format: str = "opensign.vrm55.v1 (rot6d+ARKit-52)"
+    rig_format: str = "opendeaf.vrm55.v1 (rot6d+ARKit-52)"
 
 
 @dataclass(frozen=True)
@@ -322,8 +322,8 @@ def compute_bone_length_cv(
 
     num_joints = pts.shape[1]
     if bone_edges is None:
-        if num_joints == len(OPENSIGN_VRM55_PARENT_INDICES):
-            edges = OPENSIGN_VRM55_BONE_EDGES
+        if num_joints == len(OPENDEAF_VRM55_PARENT_INDICES):
+            edges = OPENDEAF_VRM55_BONE_EDGES
         else:
             edges = tuple((i, i + 1) for i in range(num_joints - 1))
     else:

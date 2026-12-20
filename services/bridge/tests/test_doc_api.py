@@ -564,7 +564,7 @@ def test_doc_tiers_catalog_and_pro35_aliases(
     assert body["tiers"]["tier2_pro_doc"]["backend_mode"] == "verified_deterministic_fallback"
     assert body["offline_mobile_bundle"]["target_size_mb"] == 590
 
-    # New OpenDeaf1 model-name tier hints route cleanly and surface model_used provenance
+    # New OpenDeaf model-name tier hints route cleanly and surface model_used provenance
     r_pro = client.post(
         "/api/v3/doc/translate",
         json={"text": "今日天氣幾好。", "format": "txt", "domain": "general", "tier_hint": "pro35"},

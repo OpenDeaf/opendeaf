@@ -23,11 +23,11 @@ import numpy as np
 import torch
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_OPENSIGN_DIR = _REPO_ROOT / "models" / "opensign-v3"
-if str(_OPENSIGN_DIR) not in sys.path:
-    sys.path.insert(0, str(_OPENSIGN_DIR))
+_OPENDEAF_MOTION_DIR = _REPO_ROOT / "models" / "opendeaf-motion"
+if str(_OPENDEAF_MOTION_DIR) not in sys.path:
+    sys.path.insert(0, str(_OPENDEAF_MOTION_DIR))
 
-from opensign_v3.lexicon_bank import (  # noqa: E402
+from opendeaf_motion.lexicon_bank import (  # noqa: E402
     HKSL_CANONICAL_ALIASES,
     HKSL_MULTI_GLOSS_EXPANSIONS,
     _HKSL_NEGATION_KEYS,

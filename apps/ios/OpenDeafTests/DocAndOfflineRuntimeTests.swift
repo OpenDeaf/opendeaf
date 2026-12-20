@@ -576,7 +576,7 @@ final class DocAndOfflineRuntimeTests: XCTestCase {
     let json = """
     {
       "schema": "opendeaf.edge.bundle.v1",
-      "model_name": "OpenDeaf1-0.8B-v2",
+      "model_name": "OpenDeaf1-0.8B",
       "runtime_format": "apple_mlx_coreml",
       "offline_100pct": true,
       "components": {
@@ -649,7 +649,7 @@ final class DocAndOfflineRuntimeTests: XCTestCase {
     """
     let manifest = try JSONDecoder().decode(OfflineBundleManifest.self, from: Data(json.utf8))
     XCTAssertTrue(manifest.isAppleNativeBundle)
-    XCTAssertEqual(manifest.modelName, "OpenDeaf1-0.8B-v2")
+    XCTAssertEqual(manifest.modelName, "OpenDeaf1-0.8B")
     XCTAssertNil(manifest.components.planner.quantizationConfig)
     XCTAssertEqual(manifest.components.planner.quantization?.format, "mlx_int4")
     XCTAssertEqual(manifest.diskBudget.effectivePlannerMb, 423.5162, accuracy: 0.001)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Live OpenDeaf1-35B-A3B Pro (od1pro35) vLLM Neural Status & Discourse Server.
+"""Live OpenDeaf1-35B-A3B-Pro (od1pro35) vLLM Neural Status & Discourse Server.
 
 Serves the shadow-merged ``OpenDeaf1-35B-A3B-v1`` checkpoint on NVIDIA DGX Spark
 using the exact proven offline vLLM configuration (native engram disk offload,
@@ -162,7 +162,7 @@ class _Pro35Engine:
 
 
 ENGINE = _Pro35Engine()
-app = FastAPI(title="OpenDeaf1-35B-A3B Pro Server", version="1.0.0")
+app = FastAPI(title="OpenDeaf1-35B-A3B-Pro Server", version="1.0.0")
 
 
 @app.on_event("startup")

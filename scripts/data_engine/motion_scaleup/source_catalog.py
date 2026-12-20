@@ -7,7 +7,7 @@ Wired directly to ``LicenseFirewall(BuildMode.OPEN_WEIGHTS_COMMERCIAL)`` from
   2. Strict rejection of CC-BY-NC*, academic/MOU-only corpora, unverified broadcast scrapes,
      and all Tier-D unlicensed/unknown sources.
   3. Strict commercial-safe 3D rig allowlist when ``contains_pose_mesh=True``:
-     ONLY ``opensign.vrm55.v1``, ``Meta MHR``, ``NAVER Anny``, and ``VRM 1.0`` are permitted;
+     ONLY ``opendeaf.vrm55.v1``, ``Meta MHR``, ``NAVER Anny``, and ``VRM 1.0`` are permitted;
      ``SMPL-X``, ``SMPL``, ``MANO``, ``WiLoR``, and any unknown/unverified mesh rig fail closed.
 """
 
@@ -43,7 +43,7 @@ DEFAULT_CAPTURE_PROTOCOL_PATH: Path = Path(__file__).resolve().parent / "capture
 # Exact allowlist of commercial-safe 3D human/avatar rig formats (Apache-2.0 / MIT)
 COMMERCIAL_SAFE_RIGS: frozenset[str] = frozenset(
     {
-        "OPENSIGN.VRM55.V1",
+        "OPENDEAF.VRM55.V1",
         "META MHR",
         "NAVER ANNY",
         "VRM 1.0",
@@ -52,7 +52,7 @@ COMMERCIAL_SAFE_RIGS: frozenset[str] = frozenset(
 
 # Canonical display names mapped from normalized prefix tokens
 _ALLOWED_RIG_PREFIXES: tuple[str, ...] = (
-    "OPENSIGN.VRM55.V1",
+    "OPENDEAF.VRM55.V1",
     "META MHR",
     "NAVER ANNY",
     "VRM 1.0",
@@ -87,7 +87,7 @@ class MotionSourceSpec:
     kind: str = "sign_3d_motion"
     sign_language: str = "hks"
     contains_pose_mesh: bool = True
-    rig_backend: str | None = "opensign.vrm55.v1"
+    rig_backend: str | None = "opendeaf.vrm55.v1"
     rig_license_spdx: str = "Apache-2.0"
     canonical_fps: float = 30.0
     estimated_clips: int = 0
@@ -336,7 +336,7 @@ def build_default_hksl_motion_catalog(
     build_mode: BuildMode = BuildMode.OPEN_WEIGHTS_COMMERCIAL,
     config_path: str | Path | None = DEFAULT_HK_CONFIG_PATH,
 ) -> MotionSourceRegistry:
-    """Build the canonical OpenDeaf1 Track 4 HKSL 3D motion source registry (Tiers A/B/C/D)."""
+    """Build the canonical OpenDeaf Track 4 HKSL 3D motion source registry (Tiers A/B/C/D)."""
     specs: tuple[MotionSourceSpec, ...] = (
         # ---------------- TIER A: Commercial-Safe Open-Weights Sources ----------------
         MotionSourceSpec(
@@ -349,7 +349,7 @@ def build_default_hksl_motion_catalog(
             kind="hksl_studio_capture",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             rig_license_spdx="Apache-2.0",
             canonical_fps=30.0,
             estimated_clips=12000,
@@ -381,7 +381,7 @@ def build_default_hksl_motion_catalog(
             kind="hksl_community_capture",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             rig_license_spdx="Apache-2.0",
             canonical_fps=30.0,
             estimated_clips=6000,
@@ -432,7 +432,7 @@ def build_default_hksl_motion_catalog(
             consent_verified=True,
             is_continuous_signing=False,
             has_arkit52_nmm=True,
-            notes="Dual-angle 60 FPS capture retargeted from NAVER Anny (Apache-2.0) to opensign.vrm55.v1.",
+            notes="Dual-angle 60 FPS capture retargeted from NAVER Anny (Apache-2.0) to opendeaf.vrm55.v1.",
         ),
         MotionSourceSpec(
             dataset_id="opendeaf_vrm1_retarget_calibration_cc0",
@@ -457,15 +457,15 @@ def build_default_hksl_motion_catalog(
         ),
         MotionSourceSpec(
             dataset_id="popsign_asl_transfer_vrm55",
-            name="PopSign ASL Isolated Sign Transfer Corpus (Retargeted opensign.vrm55.v1)",
+            name="PopSign ASL Isolated Sign Transfer Corpus (Retargeted opendeaf.vrm55.v1)",
             license_spdx="CC-BY-4.0",
             declared_tier=LicenseTier.A,
             source_url="https://www.popsign.org/",
-            attribution="Georgia Tech PopSign ASL (CC BY 4.0) retargeted via RTMW-133 -> opensign.vrm55.v1",
+            attribution="Georgia Tech PopSign ASL (CC BY 4.0) retargeted via RTMW-133 -> opendeaf.vrm55.v1",
             kind="sign_video_pose",
             sign_language="ase",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             rig_license_spdx="Apache-2.0",
             canonical_fps=30.0,
             estimated_clips=210000,
@@ -508,7 +508,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_video_pose",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             rig_license_spdx="Apache-2.0",
             canonical_fps=30.0,
             estimated_clips=450,
@@ -530,7 +530,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_video_pose",
             sign_language="multi",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=24.0,
             estimated_clips=40,
             estimated_hours=0.13,
@@ -548,7 +548,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_video_pose",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=25.0,
             estimated_clips=6,
             estimated_hours=0.01,
@@ -566,7 +566,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_lexicon",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=30.0,
             estimated_clips=569,
             estimated_hours=0.35,
@@ -585,7 +585,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_video_pose",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=30.0,
             estimated_clips=3000,
             estimated_hours=25.0,
@@ -606,7 +606,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_video_pose",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=30.0,
             estimated_clips=1200,
             estimated_hours=15.0,
@@ -627,7 +627,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_video_pose",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=30.0,
             estimated_clips=800,
             estimated_hours=12.0,
@@ -648,7 +648,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_video_pose",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=30.0,
             estimated_clips=600,
             estimated_hours=8.0,
@@ -669,7 +669,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_video_pose",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=30.0,
             estimated_clips=500,
             estimated_hours=6.0,
@@ -690,7 +690,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_lexicon",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=30.0,
             estimated_clips=1800,
             estimated_hours=3.0,
@@ -711,7 +711,7 @@ def build_default_hksl_motion_catalog(
             kind="sign_lexicon",
             sign_language="mzs",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             canonical_fps=30.0,
             estimated_clips=1500,
             estimated_hours=2.5,
@@ -775,7 +775,7 @@ def build_default_hksl_motion_catalog(
             kind="blocked_scrape",
             sign_language="hks",
             contains_pose_mesh=True,
-            rig_backend="opensign.vrm55.v1",
+            rig_backend="opendeaf.vrm55.v1",
             notes="Unconditionally blocked in all modes (Tier D red-line).",
         ),
     )

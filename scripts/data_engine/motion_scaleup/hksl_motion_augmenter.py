@@ -1,6 +1,6 @@
 """Pure PyTorch/NumPy 3D HKSL Motion Augmenter & Compositional Continuous-Sentence Synthesizer.
 
-Operates directly on canonical ``opensign.vrm55.v1`` motion tensors:
+Operates directly on canonical ``opendeaf.vrm55.v1`` motion tensors:
   - ``root_xyz``     : ``FloatTensor[T, 3]``   (right-handed meters, +X signer-left, +Y up, +Z forward)
   - ``rot6d``        : ``FloatTensor[T, 55, 6]`` (first two columns of local 3x3 SO(3) matrices)
   - ``face_weights`` : ``FloatTensor[T, 52]``  (ARKit-52 blendshape weights in [0, 1])
@@ -21,7 +21,7 @@ Core capabilities:
   5. Exact 55-bone Forward Kinematics + torso elliptic-cylinder & head/neck ellipsoid SDF
      collision/self-penetration check & fail-closed ``0.0 mm`` penetration invariant.
   6. Emits exact ``OD3M``-compatible training clips + ``128-D discourse_state`` +
-     ``status_label`` ready for ``opensign_v3/train_cfm.py`` & ``collate_od3m_batch``.
+     ``status_label`` ready for ``opendeaf_motion/train_cfm.py`` & ``collate_od3m_batch``.
 """
 
 from __future__ import annotations
@@ -35,11 +35,11 @@ import torch
 import torch.nn.functional as F
 
 # ---------------------------------------------------------------------------
-# Canonical opensign.vrm55.v1 Rig & Pillar-A Discourse Schema Constants
-# (Matches models/opensign-v3/opensign_v3/rig.py & cfm.py bit-for-bit)
+# Canonical opendeaf.vrm55.v1 Rig & Pillar-A Discourse Schema Constants
+# (Matches models/opendeaf-motion/opendeaf_motion/rig.py & cfm.py bit-for-bit)
 # ---------------------------------------------------------------------------
 SCHEMA_ID: str = "opendeaf.motion.v3"
-RIG_ID: str = "opensign.vrm55.v1"
+RIG_ID: str = "opendeaf.vrm55.v1"
 CANONICAL_FPS: int = 30
 NUM_BONES: int = 55
 NUM_FACE_CHANNELS: int = 52
@@ -407,7 +407,7 @@ class SelfPenetrationError(ValueError):
 
 @dataclass(frozen=True)
 class SignSegment:
-    """Single isolated 3D HKSL sign tensor segment in canonical ``opensign.vrm55.v1`` format."""
+    """Single isolated 3D HKSL sign tensor segment in canonical ``opendeaf.vrm55.v1`` format."""
 
     gloss: str
     root_xyz: torch.Tensor       # [T, 3]
@@ -626,7 +626,7 @@ def forward_kinematics(
     *,
     return_world_rotations: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Exact 55-bone Forward Kinematics for ``opensign.vrm55.v1`` (matches ``opensign_v3/rig.py``)."""
+    """Exact 55-bone Forward Kinematics for ``opendeaf.vrm55.v1`` (matches ``opendeaf_motion/rig.py``)."""
     wd = _work_dtype(root_xyz, rot)
     root_f = root_xyz.to(wd)
     if rot.ndim >= 3 and rot.shape[-2:] == (3, 3):
@@ -657,7 +657,7 @@ def forward_kinematics(
 
 
 def _exact_ellipse_2d_sdf(x: torch.Tensor, z: torch.Tensor, rx: float, rz: float, num_iters: int = 16) -> torch.Tensor:
-    """Exact 2D ellipse Euclidean SDF via shifted safeguarded Newton (matches ``opensign_v3/losses.py``)."""
+    """Exact 2D ellipse Euclidean SDF via shifted safeguarded Newton (matches ``opendeaf_motion/losses.py``)."""
     wd = x.dtype
     device = x.device
     radii_t = torch.tensor((rx, rz), device=device, dtype=wd)
@@ -793,7 +793,7 @@ def _exact_ellipsoid_3d_sdf(
 
 
 def _limb_query_points(positions: torch.Tensor, world_rotations: torch.Tensor) -> torch.Tensor:
-    """Compute the exact 22 arm/hand/fingertip query points matching ``opensign_v3/losses.py``."""
+    """Compute the exact 22 arm/hand/fingertip query points matching ``opendeaf_motion/losses.py``."""
     wd = positions.dtype
     dev = positions.device
     l_elbow = positions[..., LEFT_LOWER_ARM_IDX, :]
@@ -844,7 +844,7 @@ def _per_frame_penetration_m(
     positions, world_rotations = forward_kinematics(root_xyz.float(), rot6d.float(), return_world_rotations=True)
     all_pts = _limb_query_points(positions, world_rotations)  # [T, 22, 3]
 
-    # Torso capped elliptic cylinder (exact params from opensign_v3/losses.py)
+    # Torso capped elliptic cylinder (exact params from opendeaf_motion/losses.py)
     chest_pos = positions[..., CHEST_IDX, :]
     chest_rot = world_rotations[..., CHEST_IDX, :, :]
     torso_local = torch.einsum("...ji,...nj->...ni", chest_rot, all_pts - chest_pos.unsqueeze(-2))
@@ -1517,7 +1517,7 @@ def encode_discourse_state_128d(
     relation: str = "NONE",
     discourse_dim: int = DISCOURSE_DIM,
 ) -> torch.Tensor:
-    """Pack Pillar A 128-D ``discourse_state`` matching ``opensign_v3.cfm.encode_status_discourse_vector`` bit-for-bit.
+    """Pack Pillar A 128-D ``discourse_state`` matching ``opendeaf_motion.cfm.encode_status_discourse_vector`` bit-for-bit.
 
     Layout:
       - ``0:6``   : hard 6-way ``STATUS_TAGS`` one-hot
@@ -1590,7 +1590,7 @@ def build_od3m_training_clip(
     t_len = int(root_xyz.shape[0])
     if root_xyz.shape != (t_len, 3) or rot6d.shape != (t_len, NUM_BONES, 6) or face_weights.shape != (t_len, NUM_FACE_CHANNELS):
         raise ValueError(
-            f"Invalid opensign.vrm55.v1 shapes: root={tuple(root_xyz.shape)}, "
+            f"Invalid opendeaf.vrm55.v1 shapes: root={tuple(root_xyz.shape)}, "
             f"rot6d={tuple(rot6d.shape)}, face={tuple(face_weights.shape)}"
         )
 
@@ -1623,7 +1623,7 @@ def build_od3m_training_clip(
         all_captions["gloss"] = " ".join(gloss_sequence)
 
     return {
-        # Exact MOTION_KEYS expected by opensign_v3/dataset.py collate_od3m_batch
+        # Exact MOTION_KEYS expected by opendeaf_motion/dataset.py collate_od3m_batch
         "root_xyz": root_xyz.detach().cpu().float().contiguous(),
         "rot6d": rot6d.detach().cpu().float().contiguous(),
         "face_weights": face_weights.detach().cpu().float().clamp(0.0, 1.0).contiguous(),

@@ -2,7 +2,7 @@
 """OpenDeaf Wave 3: CFG-Distilled Anchored Shortcut Flow Matching Distiller.
 
 Implements anchored Shortcut Flow Matching distillation (Frans et al., ICLR 2025 Shortcut Models +
-OpenSign V3 `compute_anchored_shortcut_loss` with `h=1.0` supervision):
+OpenDeaf Motion `compute_anchored_shortcut_loss` with `h=1.0` supervision):
   - Initializes Shortcut Student (`use_shortcut_step_embed=True`, `shortcut_distilled_cfg=True`,
     `shortcut_default_steps=4`) directly from our frozen Phase 3 Teacher checkpoint with
     zero-init `step_size_mlp[2]` => 0.000000 drift at step 0!
@@ -31,7 +31,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 
-from opensign_v3._pipeline import (
+from opendeaf_motion._pipeline import (
     CFG_SCALES,
     autocast,
     load_cfm,
@@ -41,16 +41,16 @@ from opensign_v3._pipeline import (
     resolve_checkpoint_dir,
     save_checkpoint,
 )
-from opensign_v3.cache_embeddings import CaptionEncoder, resolve_device
-from opensign_v3.cfm import (
+from opendeaf_motion.cache_embeddings import CaptionEncoder, resolve_device
+from opendeaf_motion.cfm import (
     CFMConfig,
     ChunkFlowMatchingHead,
     compute_anchored_shortcut_loss,
     compute_c1_channel_mask,
 )
-from opensign_v3.dataset import OD3MShardDataset, collate_od3m_batch
-from opensign_v3.inference import OpenSignV3Engine, canonical_controls
-from opensign_v3.rig import (
+from opendeaf_motion.dataset import OD3MShardDataset, collate_od3m_batch
+from opendeaf_motion.inference import OpenDeafMotionEngine, canonical_controls
+from opendeaf_motion.rig import (
     HEAD_IDX,
     LEFT_HAND_IDX,
     RIG_ID,
@@ -60,9 +60,9 @@ from opensign_v3.rig import (
     rot6d_to_matrix,
     so3_log,
 )
-from opensign_v3.train_cfm import ConditionalDataset, TrainingCFMConfig
-from opensign_v3.train_vae import encode_batch
-from opensign_v3.vae import build_explicit_chunk_ids
+from opendeaf_motion.train_cfm import ConditionalDataset, TrainingCFMConfig
+from opendeaf_motion.train_vae import encode_batch
+from opendeaf_motion.vae import build_explicit_chunk_ids
 
 
 def freeze_student_duration_predictor(student: ChunkFlowMatchingHead) -> list[torch.nn.Parameter]:
@@ -302,13 +302,13 @@ def benchmark_teacher_vs_student(
     )
     bank = None
     if bank_path and Path(bank_path).is_file():
-        from opensign_v3.lexicon_bank import HKSLLexiconBank
+        from opendeaf_motion.lexicon_bank import HKSLLexiconBank
 
         bank = HKSLLexiconBank.load(bank_path)
 
     vae_meta = json.loads((resolve_checkpoint_dir(vae_dir) / "vae_config.json").read_text(encoding="utf-8"))
     cal_ver = t_cfg_data.get("calibration_version", vae_meta.get("calibration_version", RIG_ID))
-    teacher_eng = OpenSignV3Engine(
+    teacher_eng = OpenDeafMotionEngine(
         teacher_vae,
         teacher_head,
         encoder,
@@ -321,7 +321,7 @@ def benchmark_teacher_vs_student(
     )
     # Reuse the already-loaded encoder + VAE + lexicon bank so benchmark uses 0 extra VRAM!
     student_head, _ = load_cfm(student_dir, teacher_eng.device, vae=raw_vae, dtype="bfloat16")
-    student_eng = OpenSignV3Engine(
+    student_eng = OpenDeafMotionEngine(
         teacher_eng.vae,
         student_head,
         teacher_eng.encoder,
@@ -364,7 +364,7 @@ def benchmark_teacher_vs_student(
             head.sample_chunk_cached = orig_sample  # type: ignore[method-assign]
             head.predict_duration = orig_dur  # type: ignore[method-assign]
 
-    def _run_suite(eng: OpenSignV3Engine, num_steps: int, solver: str, cfg_scales: tuple[float, ...]) -> dict[str, Any]:
+    def _run_suite(eng: OpenDeafMotionEngine, num_steps: int, solver: str, cfg_scales: tuple[float, ...]) -> dict[str, Any]:
         def _exec():
             # Warmup once
             _ = list(eng.stream_chunks("56", sign_language="hksl", num_steps=num_steps, solver=solver, cfg_scales=cfg_scales, seed=42))

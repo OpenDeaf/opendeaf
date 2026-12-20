@@ -175,7 +175,7 @@ extension PlaybackTier {
 
     public var shortTitle: String {
         switch self {
-        case .neuralBiLM: return "OpenSign V3"
+        case .neuralBiLM: return "OpenDeaf Motion"
         case .personalClip: return "Dad's own sign"
         case .composedPreview: return "Gloss preview"
         case .captionOnly: return "Caption only"

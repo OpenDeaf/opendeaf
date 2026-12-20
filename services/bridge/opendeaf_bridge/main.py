@@ -133,7 +133,7 @@ def asr_backend() -> str:
 @app.get("/health")
 def health():
     active_neural = (
-        "opensign-v3"
+        "opendeaf-motion"
         if motion_v3_runtime.status().get("can_synthesize")
         else neural_backend()
     )
@@ -780,7 +780,7 @@ def motion_v3_civic_verify(req: CivicVerifyRequest):
             is_high_stakes=bool(elig.get("is_high_stakes", False) or req.is_high_stakes),
         )
     except ModelBusyError as exc:
-        raise HTTPException(503, "The OpenSign V3 worker is busy.", headers={"Retry-After": "1"}) from exc
+        raise HTTPException(503, "The OpenDeaf Motion worker is busy.", headers={"Retry-After": "1"}) from exc
     receipt["eligibility_status"] = elig.get("status")
     return receipt
 
@@ -1017,7 +1017,7 @@ def _motion_v3_synthesis_payload(
         start, loci = motion_stream_metadata(stream_id, source_span_ids=source_span_ids, loci_revision=0)
     else:
         if not motion:
-            raise ValueError("OpenSign V3 returned no motion frames")
+            raise ValueError("OpenDeaf Motion returned no motion frames")
         start, loci, chunks = motion_v3_runtime.stream_frames_as_od3m_chunks(
             motion, chunk_size=steady_size, first_chunk_frames=first_size,
             source_span_ids=source_span_ids,
@@ -1259,15 +1259,15 @@ async def motion_v3_stream(websocket: WebSocket):
                 except WebSocketDisconnect:
                     raise
                 except ModelUnavailableError:
-                    await fail("v3_model_unavailable", "OpenSign V3 checkpoints are unavailable.")
+                    await fail("v3_model_unavailable", "OpenDeaf Motion checkpoints are unavailable.")
                 except ModelBusyError:
-                    await fail("v3_model_busy", "The OpenSign V3 worker is busy. Try again shortly.")
+                    await fail("v3_model_busy", "The OpenDeaf Motion worker is busy. Try again shortly.")
                 except MotionPlanRejected as exc:
                     await fail("learned_plan_unrenderable", str(exc))
                 except SampleNotFoundError:
                     await fail("sample_not_found", "OD3M sample not found.")
                 except Exception as exc:
-                    logging.warning("OpenSign V3 stream failed (%s)", type(exc).__name__)
+                    logging.warning("OpenDeaf Motion stream failed (%s)", type(exc).__name__)
                     await fail("motion_failed", "Could not prepare V3 motion.")
                 else:
                     await websocket.close()

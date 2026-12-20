@@ -1,8 +1,8 @@
 // opendeaf.motion.v3 uses local rotation deltas in signer space. See spec/motion-v3/wire.md.
 export const MOTION_SCHEMA_ID = "opendeaf.motion.v3";
 export const PROVENANCE_SCHEMA_ID = "opendeaf.provenance.v1";
-export const MOTION_RIG_ID = "opensign.vrm55.v1";
-export const MOTION_RIG_HASH = "b879a2ad1a7405ee5ff22e4da811a7b67e0d48468c55419d5bceb7c95849e6de";
+export const MOTION_RIG_ID = "opendeaf.vrm55.v1";
+export const MOTION_RIG_HASH = "16b1a8583485545b7cd46d462481ab5419e791d28249488b3a4fba916fc0a738";
 export const MOTION_FPS = 30;
 export const MOTION_FRAME_SIZE = 800;
 export const MOTION_HEADER_SIZE = 40;

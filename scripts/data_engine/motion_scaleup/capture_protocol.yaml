@@ -1,4 +1,4 @@
-# OpenDeaf1 Track 4 — Commercial-Safe Tier-A HKSL 3D Motion Capture & Ingestion Protocol
+# OpenDeaf Track 4 — Commercial-Safe Tier-A HKSL 3D Motion Capture & Ingestion Protocol
 # Target: Scale clean-room continuous 3D HKSL motion to push 3D signing accuracy
 # from 84.11 mm MPJPE / 42.3% R@1 toward <50 mm MPJPE / >70% R@1.
 
@@ -9,7 +9,7 @@ sign_language:
   name: "Hong Kong Sign Language (HKSL)"
   spoken_pair_bcp47: "yue-Hant-HK"
   coordinate_frame: "right_handed_meters_y_up_z_forward"
-  canonical_rig_id: "opensign.vrm55.v1"
+  canonical_rig_id: "opendeaf.vrm55.v1"
   canonical_motion_schema: "opendeaf.motion.v3"
 
 # ---------------------------------------------------------------------------
@@ -74,7 +74,7 @@ pose_extraction_and_lifting_qc:
     min_hand_conf_reject: 0.35
   lifting_and_retargeting:
     allowed_commercial_rigs:
-      - rig_id: "opensign.vrm55.v1"
+      - rig_id: "opendeaf.vrm55.v1"
         license_spdx: "Apache-2.0"
         representation: "root_xyz[3] + rot6d[55,6] + ARKit-52[52]"
       - rig_id: "Meta MHR"

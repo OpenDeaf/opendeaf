@@ -180,7 +180,7 @@ sources:
     declared_tier: "A"
     attribution: "Georgia Tech PopSign ASL (CC BY 4.0)"
     contains_pose_mesh: true
-    rig_backend: "opensign.vrm55.v1"
+    rig_backend: "opendeaf.vrm55.v1"
 
   - dataset_id: "global_signbank"
     name: "Global Signbank Lexical Metadata"
@@ -209,7 +209,7 @@ sources:
     declared_tier: "C"
     attribution: "TVB-HKSL-News Research Corpus (Restricted — Requires De-Identified 3D Pose CC-BY MOU)"
     contains_pose_mesh: true
-    rig_backend: "opensign.vrm55.v1"
+    rig_backend: "opendeaf.vrm55.v1"
 
   - dataset_id: "cuhk_cslds_hksl"
     name: "CUHK CSLDS HKSL Linguistic Bank"
@@ -275,7 +275,7 @@ relid:
 # ---------------------------------------------------------------------------
 pose_format:
   schema_id: "opendeaf.motion.v3"
-  rig_id: "opensign.vrm55.v1"
+  rig_id: "opendeaf.vrm55.v1"
   rig_agnostic_representation:
     rotation_encoding: "rot6d"
     num_bones: 55

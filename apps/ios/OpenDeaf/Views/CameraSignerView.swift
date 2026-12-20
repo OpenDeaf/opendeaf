@@ -355,7 +355,7 @@ private struct CameraBottomControls: View {
 
                 StudioActionPill(
                     title: l.t("辨識手語", "识别手语", "Recognize"),
-                    subtitle: "GB10 · OpenSign SLT",
+                    subtitle: "GB10 · OpenDeaf SLT",
                     systemImage: "text.viewfinder",
                     tint: theme.neural,
                     isBusy: vm.isRequestingSlt

@@ -1,4 +1,4 @@
-"""Optional OpenSign V3 inference and OD3M sample streaming."""
+"""Optional OpenDeaf Motion inference and OD3M sample streaming."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from opendeaf_pose.motion_v3 import (
 )
 
 _GOLDEN_DIR = _REPO_ROOT / "packages/pose/spec/motion-v3/golden"
-_ENGINE_DIR = _REPO_ROOT / "models/opensign-v3"
+_ENGINE_DIR = _REPO_ROOT / "models/opendeaf-motion"
 MAX_CHUNK_FRAMES = 0xffff
 _MAX_SAMPLE_BYTES = HEADER.size + MAX_CHUNK_FRAMES * FRAME_SIZE
 DEFAULT_SAMPLE = "diag_thumb_index_pinch"
@@ -62,7 +62,7 @@ class MotionPlanRejected(ValueError):
 def _prepare_schedule(engine, text, **kwargs):
     if not getattr(engine, "planner_adapter", None):
         return engine.prepare_anchor_schedule(text, **kwargs)
-    from opensign_v3.learned_plan_handoff import LearnedPlanRejected
+    from opendeaf_motion.learned_plan_handoff import LearnedPlanRejected
 
     try:
         return engine.prepare_anchor_schedule(text, **kwargs)
@@ -177,11 +177,11 @@ def pack_incremental_chunks(
     first = 0
     for frames in chunks:
         if not frames:
-            raise ValueError("OpenSign V3 returned an empty motion chunk")
+            raise ValueError("OpenDeaf Motion returned an empty motion chunk")
         yield pack_chunk(MotionChunk(stream_id, first, 0, False, tuple(frames)))
         first += len(frames)
     if first == 0:
-        raise ValueError("OpenSign V3 returned no motion frames")
+        raise ValueError("OpenDeaf Motion returned no motion frames")
     yield pack_chunk(MotionChunk(stream_id, first, 0, True, ()))
 
 
@@ -282,17 +282,17 @@ class MotionV3Runtime:
             try:
                 if str(_ENGINE_DIR) not in sys.path:
                     sys.path.insert(0, str(_ENGINE_DIR))
-                from opensign_v3.inference import OpenSignV3Engine
+                from opendeaf_motion.inference import OpenDeafMotionEngine
 
                 if vae_dir == "__unified__":
-                    engine = OpenSignV3Engine.from_unified(
+                    engine = OpenDeafMotionEngine.from_unified(
                         cfm_dir,
                         device=device,
                         dtype=dtype,
                         lexicon_bank_path=text_encoder_model,
                     )
                 else:
-                    engine = OpenSignV3Engine.from_checkpoints(
+                    engine = OpenDeafMotionEngine.from_checkpoints(
                         vae_dir, cfm_dir, text_encoder_model=text_encoder_model,
                         device=device, dtype=dtype, **planner_options,
                     )
@@ -307,7 +307,7 @@ class MotionV3Runtime:
                     next_retry_at=failed_at + backoff,
                     attempts=prev_attempts + 1,
                 )
-                logger.warning("OpenSign V3 model unavailable (%s)", type(exc).__name__)
+                logger.warning("OpenDeaf Motion model unavailable (%s)", type(exc).__name__)
                 return None, None
 
             # Commit loaded state atomically ONLY after both from_checkpoints() and info() succeeded.
@@ -554,8 +554,8 @@ class MotionV3Runtime:
             controls_applied=list(controls_applied),
             pinch_intent_active=(False, False),
             thumb_index_relation=("unknown", "unknown"),
-            source_id=str(info.get("cfm_mode") or "opensign-v3"),
-            lineage="opensign_v3_generated",
+            source_id=str(info.get("cfm_mode") or "opendeaf-motion"),
+            lineage="opendeaf_motion_generated",
             measurement_support="generated",
         )
         return msg.model_dump(mode="json")
@@ -606,7 +606,7 @@ class MotionV3Runtime:
             violations.append("active_schedule_issuer_unavailable")
             schedule = None
         elif schedule is not None and loaded is not None and getattr(loaded.engine, "planner_adapter", None):
-            from opensign_v3.learned_plan_handoff import LearnedPlanRejected
+            from opendeaf_motion.learned_plan_handoff import LearnedPlanRejected
             try:
                 if sign_language.strip().lower() != "hksl":
                     raise LearnedPlanRejected("A learned HKSL schedule requires an HKSL receipt")

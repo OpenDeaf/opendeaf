@@ -2,7 +2,7 @@
 
 FastAPI service providing the local/on-premise API for **OpenDeaf**:
 
-- **Live Sign Motion Streaming** (`/api/v3/motion/...`, WebSocket & REST `opendeaf.motion.v3` 55-bone `opensign.vrm55.v1` binary chunks)
+- **Live Sign Motion Streaming** (`/api/v3/motion/...`, WebSocket & REST `opendeaf.motion.v3` 55-bone `opendeaf.vrm55.v1` binary chunks)
 - **Universal Clean-Room Document Translation** (`/api/v3/doc/translate`, `/api/v3/doc/upload`, `/api/v3/doc/health`) backed by `packages/doc_translator` (PDF / DOCX / HTML / Markdown / Plain Text -> `SourceLedger` -> `ClausePlanV2` -> V1–V6 Verifier & High-Stakes Abstention Gate)
 - **Optional 35B-A3B Pro vLLM Status Server** (`opendeaf_bridge/pro35_server.py`) for batched 6-way Hong Kong Cantonese event-status scoring
 
@@ -11,7 +11,7 @@ FastAPI service providing the local/on-premise API for **OpenDeaf**:
 From the repository root:
 
 ```sh
-PYTHONPATH=packages/pose/python:packages/doc_translator:models/opensign-v3:services/bridge \
+PYTHONPATH=packages/pose/python:packages/doc_translator:models/opendeaf-motion:services/bridge \
   python -m uvicorn opendeaf_bridge.main:app --host 127.0.0.1 --port 8731
 ```
 
@@ -24,7 +24,7 @@ curl -s http://127.0.0.1:8731/api/v3/doc/health
 
 ## Optional Backends (Zero Keys Required by Default)
 
-The bridge runs cleanly without API keys or cloud accounts. Configure optional local LLM, ASR, or OpenSign V3 checkpoints via environment variables:
+The bridge runs cleanly without API keys or cloud accounts. Configure optional local LLM, ASR, or OpenDeaf Motion checkpoints via environment variables:
 
 | Environment variable | Purpose |
 | :--- | :--- |
@@ -41,6 +41,6 @@ The bridge runs cleanly without API keys or cloud accounts. Configure optional l
 ## Tests
 
 ```sh
-PYTHONPATH=packages/pose/python:packages/doc_translator:models/opensign-v3:services/bridge \
+PYTHONPATH=packages/pose/python:packages/doc_translator:models/opendeaf-motion:services/bridge \
   pytest services/bridge/tests/test_doc_api.py services/bridge/tests/test_civic_wave2.py
 ```
