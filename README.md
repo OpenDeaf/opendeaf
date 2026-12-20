@@ -7,7 +7,7 @@
 <h1 align="center">OpenDeaf</h1>
 
 <p align="center">
-  <strong>An open-weights foundation model family that turns text, voice, and documents into continuous 3D sign-language video.</strong><br/>
+  <strong>An open-weights foundation model family for real-time 3D sign language generation from text, speech, and documents.</strong><br/>
   Starting deeply with Hong Kong Sign Language (HKSL) — designed to scale to every sign language.
 </p>
 
